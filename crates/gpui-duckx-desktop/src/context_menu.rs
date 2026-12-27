@@ -403,6 +403,7 @@ impl ContextMenu {
         let sizes = density.sizes();
         let small_r = px(theme.frame.radius(FrameTier::Small));
         let hover_bg = to_hsla(theme.button_hover_bg());
+        let hover_border = to_hsla(theme.button.border_hover);
         let danger_hover = to_hsla(theme.button.danger_hover_bg);
         let danger_active = to_hsla(theme.button.danger_active_bg);
 
@@ -510,6 +511,8 @@ impl ContextMenu {
                                     .items_center()
                                     .justify_center()
                                     .rounded(small_r)
+                                    .border_1()
+                                    .border_color(gpui::transparent_black())
                                     .when(action.disabled, |d| d.opacity(0.42))
                                     .when(!action.disabled, |d| {
                                         let bg = if action.danger {
@@ -520,7 +523,13 @@ impl ContextMenu {
                                         let mut d = d
                                             .group(act_group)
                                             .cursor_pointer()
-                                            .hover(move |s| s.bg(bg));
+                                            .hover(move |s| {
+                                                if action.danger {
+                                                    s.bg(bg)
+                                                } else {
+                                                    s.bg(bg).border_color(hover_border)
+                                                }
+                                            });
                                         if action.danger {
                                             d = d.active(move |s| s.bg(danger_active));
                                         }
@@ -696,11 +705,23 @@ impl ContextMenu {
                     .items_center()
                     .justify_between()
                     .rounded(small_r)
+                    .border_1()
+                    .border_color(if is_sub_open {
+                        hover_border
+                    } else {
+                        gpui::transparent_black()
+                    })
                     .when(is_sub_open, |d| d.bg(hover_bg))
                     .when(disabled, |d| d.opacity(0.42))
                     .when(!disabled, |d| {
                         let bg = if danger { danger_hover } else { hover_bg };
-                        let mut d = d.cursor_pointer().hover(move |s| s.bg(bg));
+                        let mut d = d.cursor_pointer().hover(move |s| {
+                            if danger {
+                                s.bg(bg)
+                            } else {
+                                s.bg(bg).border_color(hover_border)
+                            }
+                        });
                         if danger {
                             d = d
                                 .group(row_group.clone())

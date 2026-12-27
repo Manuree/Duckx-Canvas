@@ -222,6 +222,37 @@ impl Session {
         }
     }
 
+    /// Overwrites a canvas [`crate::Svg`]'s backing bytes and dimensions from a connected node
+    /// (such as [`crate::NodeKind::CreateOutline`]) without recording undo history.
+    ///
+    /// Returns `Some(asset)` when the stored asset or dimensions changed (and marks dirty).
+    pub fn overwrite_svg_bytes_from_node(
+        &mut self,
+        id: ObjectId,
+        bytes: &[u8],
+        width: f32,
+        height: f32,
+    ) -> Option<AssetId> {
+        if self.is_payload_locked_by_modal(id) || bytes.is_empty() {
+            return None;
+        }
+        if !matches!(self.document.object_payload(id), Some(Payload::Svg(_))) {
+            return None;
+        }
+        let width = width.max(1.0);
+        let height = height.max(1.0);
+        let asset = self.document.insert_asset_bytes(bytes);
+        let res = self.document.set_svg_asset(id, asset, width, height);
+        self.document.release_asset(asset);
+        match res {
+            Ok(true) => {
+                self.mark_dirty();
+                Some(asset)
+            }
+            Ok(false) | Err(_) => None,
+        }
+    }
+
     /// Stores encoded preview cache bytes for an `ImageOutput` node without recording history or marking dirty.
     pub fn set_output_preview_bytes(&mut self, id: ObjectId, bytes: &[u8]) -> Option<AssetId> {
         if self.is_payload_locked_by_modal(id) {

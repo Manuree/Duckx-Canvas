@@ -29,6 +29,22 @@ fn sanitize_bento_gap(gap: f32) -> f32 {
     }
 }
 
+/// Default camera glide smoothness (`0.0` = instant, `1.0` = cinematic).
+pub const DEFAULT_CAMERA_SMOOTHNESS: f32 = 0.5;
+
+fn default_camera_smoothness() -> f32 {
+    DEFAULT_CAMERA_SMOOTHNESS
+}
+
+/// Clamps persisted/input camera smoothness to `0.0..=1.0`, falling back to default on non-finite values.
+pub fn sanitize_camera_smoothness(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_CAMERA_SMOOTHNESS
+    }
+}
+
 /// User preference for UI animations (DESIGN.md §10, §11).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,6 +151,8 @@ pub struct AppConfig {
     pub bento_gap: f32,
     #[serde(default)]
     pub motion_preference: MotionPreference,
+    #[serde(default = "default_camera_smoothness")]
+    pub camera_smoothness: f32,
 }
 
 impl Default for AppConfig {
@@ -150,6 +168,7 @@ impl Default for AppConfig {
             snap_to_grid: false,
             bento_gap: default_bento_gap(),
             motion_preference: MotionPreference::System,
+            camera_smoothness: DEFAULT_CAMERA_SMOOTHNESS,
         }
     }
 }
@@ -170,6 +189,7 @@ impl AppConfig {
         };
         let mut cfg: Self = serde_json::from_str(&text).unwrap_or_default();
         cfg.bento_gap = sanitize_bento_gap(cfg.bento_gap);
+        cfg.camera_smoothness = sanitize_camera_smoothness(cfg.camera_smoothness);
         cfg
     }
 
@@ -209,6 +229,7 @@ mod tests {
         assert!(!cfg.snap_to_grid);
         assert_eq!(cfg.bento_gap, crate::scale::layout::CANVAS_BENTO_GAP);
         assert_eq!(cfg.motion_preference, MotionPreference::System);
+        assert_eq!(cfg.camera_smoothness, DEFAULT_CAMERA_SMOOTHNESS);
     }
 
     #[test]
@@ -252,6 +273,7 @@ mod tests {
             snap_to_grid: true,
             bento_gap: 24.0,
             motion_preference: MotionPreference::Reduced,
+            camera_smoothness: 0.75,
         };
         config.save(&path).unwrap();
         let loaded = AppConfig::load(&path);
@@ -273,6 +295,26 @@ mod tests {
             crate::scale::layout::CANVAS_BENTO_GAP
         );
         assert_eq!(legacy_loaded.motion_preference, MotionPreference::System);
+        assert_eq!(legacy_loaded.camera_smoothness, DEFAULT_CAMERA_SMOOTHNESS);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_camera_smoothness_clamps_and_handles_non_finite() {
+        assert_eq!(sanitize_camera_smoothness(-0.5), 0.0);
+        assert_eq!(sanitize_camera_smoothness(1.8), 1.0);
+        assert_eq!(sanitize_camera_smoothness(0.35), 0.35);
+        assert_eq!(
+            sanitize_camera_smoothness(f32::NAN),
+            DEFAULT_CAMERA_SMOOTHNESS
+        );
+        assert_eq!(
+            sanitize_camera_smoothness(f32::INFINITY),
+            DEFAULT_CAMERA_SMOOTHNESS
+        );
+        assert_eq!(
+            sanitize_camera_smoothness(f32::NEG_INFINITY),
+            DEFAULT_CAMERA_SMOOTHNESS
+        );
     }
 }

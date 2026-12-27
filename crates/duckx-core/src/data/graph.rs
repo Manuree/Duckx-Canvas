@@ -732,6 +732,48 @@ impl Document {
         Ok(())
     }
 
+    /// Replaces a [`Payload::Svg`]'s backing asset and dimensions without recording history.
+    pub fn set_svg_asset(
+        &mut self,
+        id: ObjectId,
+        asset: AssetId,
+        width: f32,
+        height: f32,
+    ) -> Result<bool, DocumentError> {
+        let Some(object) = self.objects.get(id) else {
+            return Err(DocumentError::MissingObject(id));
+        };
+        let payload_id = object.payload();
+        let current = match self.payloads.get(payload_id).cloned() {
+            Some(Payload::Svg(svg)) => svg,
+            Some(_) => return Err(DocumentError::NotImage(id)),
+            None => return Err(DocumentError::MissingObject(id)),
+        };
+        let same_asset = current.asset == asset;
+        let same_size = (current.width - width).abs() < 1e-4
+            && (current.height - height).abs() < 1e-4
+            && current.preserve_colors;
+        if same_asset && same_size {
+            return Ok(false);
+        }
+        if !same_asset && !self.assets.retain(asset) {
+            return Err(DocumentError::MissingAsset);
+        }
+        if let Some(Payload::Svg(svg)) = self.payloads.get_mut(payload_id) {
+            svg.asset = asset;
+            svg.width = width;
+            svg.height = height;
+            svg.preserve_colors = true;
+        }
+        if !same_asset {
+            self.assets.release(current.asset);
+        }
+        if let Some(object) = self.objects.get_mut(id) {
+            object.bump_generation();
+        }
+        Ok(true)
+    }
+
     fn collect_connected_targets(
         &self,
         start_id: ObjectId,
@@ -812,6 +854,30 @@ impl Document {
         self.collect_connected_targets(source_id, SocketKey::PATH, SocketKey::PATH, |payload| {
             matches!(payload, Payload::Path(_))
         })
+    }
+
+    /// Returns all canvas [`Payload::Svg`] objects connected to `source_id`'s `Path` output.
+    pub fn connected_svg_targets(&self, source_id: ObjectId) -> Vec<ObjectId> {
+        self.collect_connected_targets(source_id, SocketKey::PATH, SocketKey::PATH, |payload| {
+            matches!(payload, Payload::Svg(_))
+        })
+    }
+
+    /// Returns all canvas [`Payload::Path`] objects connected to `source_id`'s `Text` output.
+    pub fn connected_outline_text_targets(&self, source_id: ObjectId) -> Vec<ObjectId> {
+        self.collect_connected_targets(source_id, SocketKey::TEXT, SocketKey::PATH, |payload| {
+            matches!(payload, Payload::Path(_))
+        })
+    }
+
+    /// Returns all canvas [`Payload::Path`] objects connected to `source_id`'s `Background` output.
+    pub fn connected_outline_background_targets(&self, source_id: ObjectId) -> Vec<ObjectId> {
+        self.collect_connected_targets(
+            source_id,
+            SocketKey::BACKGROUND,
+            SocketKey::PATH,
+            |payload| matches!(payload, Payload::Path(_)),
+        )
     }
 
     /// Resolves the incoming `Text` source feeding `node_id`'s `text` input socket.

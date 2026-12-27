@@ -25,25 +25,33 @@ Start the stdio JSON-RPC 2.0 server bounded to your workspace with optional sess
 ```
 
 Use `--no-fs` instead of `--allow-dir` to run strictly in-memory without host filesystem reads or writes.
+Add `--attach` (or `--attach <file|instance_id>`) to connect directly to a running Duckx Canvas desktop window in real time with a zero-token derived AI cursor and decoupled playback queue.
+For non-vision / local models with smaller context windows, add `--profile compact` (exposes only `document`, `exec`, `inspect`, `tx`; defaults to raw compact text output; suppresses all inline base64 images) and/or `--no-images`. Unknown tool arguments are rejected with the valid argument list.
 
 Exposed tools (8 tools total):
 
-- `document` — `{ action: "new" | "open" | "save", path? }`: bind, load, or save a `.duckx` v3 package.
-- `exec` — `{ commands, atomic?, sync_metrics?, lint?, save?, preview? }`: execute a JSON command batch (with `"as"` / `"$alias"` references, including `import_share_code`), optionally sync text metrics, lint layout, save `.duckx`, and return an inline PNG image block in **one turn**. Returns `created_bounds` and `sync` (`epoch`, `dirty`, `stale_render`).
-- `inspect` — `{ mode?: "summary" | "full" | "get" | "query" | "lint" | "schema" | "sockets" | "flows" | "share_encode" | "share_decode", ref?, tree?, keys?, kind?, name?, parent?, in_rect?, full?, sockets?, text?, code?, keep_local_paths? }`: inspect document state (optionally scoped by `ref`: `"file.duckx/Parent/Object"` or `"Name#key"`, with `tree: true` to include descendants in `get`; `sockets` defaults to `false` so only nodes and wired objects emit socket lists), run the deterministic 2D/graph linter, fetch command/node schemas, read the flow relationship graph (`flows`; `text: true` returns one line per edge), or encode/decode node share codes.
-- `tx` — `{ action: "undo" | "redo" | "checkpoint" | "rollback" | "list_checkpoints", tag? }`: instant undo/redo or named `.duckx` snapshots before exploratory edits.
+- `document` — `{ action: "new" | "open" | "save" | "instances" | "attach" | "detach", path?, target?, allow_recovery? }`: bind, load, or save a `.duckx` v3 package, or attach/detach the live loopback bridge to a running Duckx Canvas desktop window. Refuses to overwrite a package opened with recovery abnormalities unless `allow_recovery: true`.
+- `exec` — `{ commands, atomic?, sync_metrics?, lint?, strict?, text?, save?, allow_recovery?, preview?, label?, agent_name?, color?, instant? }`: execute a JSON command batch (with `"as"` / `"$alias"` references, including `import_share_code`), optionally sync text metrics, lint layout, save `.duckx`, and return an inline PNG image block in **one turn**. Every `exec` returns a compact delta `observation` (`+`/`~`/`-` + `unchanged(N)` + signed parent-frame margins `T,R,B,L`) and a zero-token-when-clean `critique` field when errors/warnings exist. Pass `strict: true` to atomically roll back on lint errors/warnings (works in both headless and live modes), and `text: true` to return raw compact text without a JSON wrapper. When attached to a desktop window, optional `label` appears on the derived AI cursor badge (0 extra motion tokens), optional `color` sets the cursor/badge fill (hex or preset name; border is automatically white on Light / black on Dark, and badge text contrast is auto-selected), and `instant: true` skips playback animation. Returns `created_bounds` and `sync` (`epoch`, `dirty`, `stale_render`).
+- `inspect` — `{ mode?: "observe" | "spatial" | "map" | "summary" | "full" | "context" | "get" | "query" | "lint" | "schema" | "sockets" | "flows" | "share_encode" | "share_decode", ref?, tree?, keys?, kind?, name?, parent?, in_rect?, width?, height?, full?, sockets?, text?, code?, keep_local_paths? }`: inspect document state (optionally scoped by `ref`: `"file.duckx/Parent/Object"` or `"Name#key"`, with `tree: true` to include descendants in `get`; `sockets` defaults to `false` so only nodes and wired objects emit socket lists), emit a compact non-vision spatial overview (`observe`, or `text: true` on `summary`/`context`/`get`/`query`/`lint` for raw unescaped lines including parent margins and `off_view` flags), compute the 2D spatial relation/occlusion graph (`spatial`: containment margins, z-ordered `OCCLUDES_TEXT`/`OVERLAPS`, and nearest `RIGHT_OF`/`BELOW` gaps & alignment), render a semantic ASCII minimap (`map`, optional `width`/`height` grid dims and `in_rect`, with `!` overlap markers and tag-to-key legend), read live desktop editor context (`context`: viewport, user selection, tool, mode, playback queue), run the deterministic 2D/graph linter, fetch command/node schemas, read the flow relationship graph (`flows`; `text: true` returns one line per edge), or encode/decode node share codes.
+- `tx` — `{ action: "undo" | "redo" | "checkpoint" | "rollback" | "list_checkpoints", tag? }`: instant undo/redo or named `.duckx` snapshots before exploratory edits (works in both headless and live attached modes).
 - `export` (`render` feature) — `{ out?, paths?, ref?, frame?, keys?, scale?, padding?, bg?, inline_image? }`: rasterize canvas objects, an object `ref` (automatically including internal flows whose endpoints both lie inside the subtree), or a `Frame` to PNG/JPG/WebP/BMP/TGA/QOI/TIFF/SVG files and/or an inline MCP image block.
 - `render_node` (`render` feature) — `{ sink?, out?, format?, plugins_dir?, models_dir?, inline_image? }`: evaluate an `ImageOutput` node graph (including Python plugin nodes and `noise` nodes), and emit an inline image, channel metadata (`channels`, `has_alpha`, `custom_channels`), and/or file output (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`, `tga`, `qoi`, `hdr`, `pnm`).
-- `plugins` (`plugins` feature) — `{ action: "list" | "enable" | "disable" | "remove" | "check" | "run", id?, target_kind?: "node" | "tool" | "object", inputs?, params?, plugins_dir?, models_dir? }`: manage and run Python add-on nodes, tools, and `duckx.Object` renderers.
+- `plugins` (`plugins` feature) — `{ action: "list" | "enable" | "disable" | "remove" | "check" | "run" | "run_script" | "dispatch_events" | "import", id?, target_kind?: "node" | "tool" | "object" | "script" | "ui_event", file?, importer?, inputs?, params?, full?, plugins_dir?, models_dir? }`: manage and run Python add-on nodes, tools, `duckx.Object` renderers, `duckx.Script` canvas scripting actions (`ctx.doc` + `ctx.exec(...)` applied atomically in 1 undo step), `addon.on_event` `SessionEvent` hooks, `duckx.Importer` format plugins, and declarative `ui_event` handlers.
 - `presets` (`plugins` feature) — `{ action: "list" | "save" | "apply" | "remove", id?, name?, tool_id?, keys?, dir?, x?, y? }`: manage and stamp reusable Workflow Tool Presets into the live MCP session.
 
 ### Option B — CLI
 
 ```bash
 duckx-cli init board.duckx --json
-duckx-cli exec board.duckx --commands batch.json --atomic --strict --render preview.png --allow-dir .
-duckx-cli lint board.duckx --strict --json
+duckx-cli exec board.duckx --commands batch.json --atomic --strict [--text] [--allow-recovery] --render preview.png --allow-dir .
+duckx-cli exec board.duckx --commands batch.json --live [--live-target <id|file>] [--strict] [--text] [--agent <name>] [--color <hex|name>] [--label "Header"] [--instant]
+duckx-cli live <list|ping|context|flush> [--target <id|file>] [--text] [--json]
+duckx-cli mcp --attach [auto|<id|file>] [--profile full|compact] [--no-images]
+duckx-cli lint board.duckx --strict [--no-overlap] [--no-overflow] [--no-text-overflow] [--no-contrast] [--no-flow-crossing] --json
 duckx-cli inspect board.duckx --full --json
+duckx-cli inspect board.duckx --text
+duckx-cli spatial board.duckx [--text | --json] [--live] [--live-target <id|file>]
+duckx-cli map board.duckx [--width 56] [--height 20] [--in-rect x,y,w,h] [--live] [--live-target <id|file>]
 duckx-cli inspect "board.duckx/Header Card" --full --json
 duckx-cli inspect "board.duckx/Header Card" --sockets --json
 duckx-cli get "board.duckx/Header Card" --tree [--sockets] --json
@@ -52,6 +60,7 @@ duckx-cli flows "board.duckx/Header Card" --text
 duckx-cli query board.duckx --kind frame --json
 duckx-cli export "board.duckx/Header Card" --out header.png
 duckx-cli export board.duckx --frame Card --padding 16 --bg "#ffffff" --out card.png --out card.webp --out card.tga --out card.svg
+duckx-cli import board.duckx --from input.dxtxt [--out updated.duckx] [--params <json>] [--plugins-dir <dir>] [--no-fs | --allow-dir <dir>] [--json]
 duckx-cli image extract-frame board.duckx --key <anim-key> [--frame 0] [--out updated.duckx] [--json]
 duckx-cli render-node board.duckx --sink FinalOut --out output.tif [--format tiff|exr|tga|qoi|hdr|pnm] [--plugins-dir <dir>] [--models-dir <dir>] [--json]
 duckx-cli share encode board.duckx [--keys k1,k2 | --all] [--keep-local-paths] [--json]
@@ -61,8 +70,9 @@ duckx-cli schema [--kind node:levels] --json
 duckx-cli sockets --kind image --json
 duckx-cli ocr image.png [--engine auto|openthaiv2|ppocrv6|ocrs|ai] [--provider <id>] [--model <id>] [--mode plain|markdown] [--json]
 duckx-cli models [--category ocr|checkpoints|diffusion_models|vae|loras|upscale|vlm|embeddings|custom] [--root <dir>] [--json]
-duckx-cli plugins <list|install|enable|disable|remove|check|run|check-builtin|update-builtin|runtime|setup-venv|install-deps> [...] [--json]
-duckx-cli plugins run <type_id> [--tool|--object] [--inputs <json>] [--params <json>] [--json]
+duckx-cli plugins <list|install|enable|disable|remove|check|run|run-script|check-builtin|update-builtin|runtime|setup-venv|install-deps> [...] [--json]
+duckx-cli plugins run <type_id> [--tool|--object|--script] [--inputs <json>] [--params <json>] [--json]
+duckx-cli plugins run-script <script_id> <file.duckx> [--params <json>] [--out <out.duckx>] [--no-fs | --allow-dir <dir>] [--json]
 duckx-cli presets <list|save|apply|remove> [...] [--json]
 ```
 
@@ -70,8 +80,11 @@ duckx-cli presets <list|save|apply|remove> [...] [--json]
 - `0`: success
 - `1`: I/O, runtime exec, render, OCR, not-found, or exists error
 - `2`: CLI usage or JSON parse error
-- `3`: `--strict` lint check failed (`OVERFLOW_FRAME`, `SIBLING_OVERLAP`, `DEGENERATE_BOUNDS`, `ZERO_SIZE`, `MISSING_ASSET`, `UNCONNECTED_SINK`, `FLOW_DETACHED`); `FLOW_POINTER_UNLABELED` is info only
+- `3`: `--strict` lint check failed (`OVERFLOW_FRAME`, `SIBLING_OVERLAP`, `OCCLUDED_TEXT`, `TEXT_OVERFLOW`, `LOW_CONTRAST`, `FLOW_CROSSES_OBJECT`, `DEGENERATE_BOUNDS`, `ZERO_SIZE`, `MISSING_ASSET`, `UNCONNECTED_SINK`, `FLOW_DETACHED`); `FLOW_POINTER_UNLABELED` is info only
 - `4`: filesystem sandbox violation (`--no-fs` or path escaped `--allow-dir`)
+- `5`: package recovery / version safety refusal (the file opened with recovery abnormalities OR was saved by a newer Duckx Canvas `app_version` than `duckx-cli --version`; never pass `--allow-recovery` automatically — rebuild/update `duckx-cli`, inspect with `inspect --json`, and report to the user)
+
+> **Safety notes:** Always prefer `duckx-cli` from `PATH` (or Live Bridge `--attach` / `--live` when the desktop app is open) over an un-rebuilt `target\debug\duckx-cli.exe`. Every in-place mutation automatically rotates a backup copy into `<config_dir>/recovery/cli-backups/` (latest 20 files). Check your binary version anytime with `duckx-cli --version`.
 
 ---
 
@@ -262,6 +275,11 @@ Flows are smooth connectors drawn above every object. Each end attaches to an ob
 - Read relationships without payload data: `duckx-cli flows board.duckx --text` (or MCP `inspect { mode: "flows", text: true }`) prints `flow k_f1 "calls": k_login "Login" (text) .E --> k_shot "Screenshot" (image) .W @(0.32,0.61) "Submit button"`. JSON mode returns `{ key, label, direction, from, to }` where each end is `{ key, name, kind, anchor, side, pointer? }` or `{ point }`. `inspect` summaries also include a `flows` array.
 - Style with `add_flow.style` or `patch_object` on the flow's `style` object (`stroke`, `stroke_width`, `stroke_dashed`, `stroke_dash_length`, `stroke_dash_gap`, `arrow_size_ratio`). `direction` (`"forward" | "backward" | "both" | "none"`) and `label` live at top-level of flow `data` (and as top-level options on `add_flow`). `patch_object` replaces `start` / `end` wholesale.
 - Deleting a target leaves that end loose at its last position; `lint` reports `FLOW_DETACHED`. Add a `note` to every pointer to avoid `FLOW_POINTER_UNLABELED`.
+
+### Custom WGSL Shader & Wasm Filter Runtime (`duckx-render`)
+
+- `duckx_render::wgsl_shader::{validate_wgsl_shader, eval_wgsl_shader, DEFAULT_WGSL_SHADER_CODE}` (feature `gpu-shader`, default on): Naga-validated `wgpu` compute shader ABI (`input_a`, `input_b`, `output`, `uniforms`).
+- `duckx_render::wasm_plugin::eval_wasm_filter` (feature `wasm-plugins`, default on): fuel-metered, pure-compute `wasmi` linear-memory sandbox (`memory`, optional `alloc`, `process_rgba(ptr, w, h, p0, p1, p2, p3) -> i32`).
 
 ### Comic Grid Per-Panel Fill (`set_comic_panel_fill`)
 

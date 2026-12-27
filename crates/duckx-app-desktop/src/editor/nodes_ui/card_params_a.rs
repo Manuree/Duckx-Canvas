@@ -465,15 +465,16 @@ impl Editor {
                     } else if place_armed {
                         "Click the canvas to place · Esc cancels".to_string()
                     } else {
-                        "Place".to_string()
+                        "Place · Shift+Click connects socket".to_string()
                     })
                     .on_click({
                         let view = view.clone();
                         let sb = stage_bounds.clone();
                         move |window, cx| {
                             let screen = to_stage_vec2(window.mouse_position(), &sb);
+                            let connect = window.modifiers().shift;
                             view.update(cx, |this, cx| {
-                                this.begin_output_image_place(obj_id, screen, window, cx);
+                                this.begin_output_image_place(obj_id, screen, connect, window, cx);
                             });
                         }
                     })

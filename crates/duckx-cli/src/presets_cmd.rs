@@ -14,7 +14,7 @@ use duckx_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{CliError, load_package_from_path};
+use crate::{CliError, load_package_for_mutation, load_package_from_path};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PresetRecord {
@@ -315,6 +315,7 @@ fn cmd_presets_apply(args: &[String]) -> Result<String, CliError> {
     let mut file_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut create = false;
+    let mut allow_recovery = false;
     let mut x = 0.0f32;
     let mut y = 0.0f32;
     let mut dir = default_presets_dir();
@@ -349,6 +350,7 @@ fn cmd_presets_apply(args: &[String]) -> Result<String, CliError> {
                 out_path = Some(PathBuf::from(v));
             }
             "--create" => create = true,
+            "--allow-recovery" => allow_recovery = true,
             "--presets-dir" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
@@ -395,7 +397,7 @@ fn cmd_presets_apply(args: &[String]) -> Result<String, CliError> {
 
     let mut session = Session::new(Vec2::new(1280.0, 720.0));
     let saved_view = if file_path.exists() {
-        let pkg = load_package_from_path(&file_path)?;
+        let pkg = load_package_for_mutation(&file_path, allow_recovery)?;
         session.replace_document(pkg.document);
         session.select_set(pkg.selection);
         pkg.view.and_then(|v| match v {
@@ -435,6 +437,7 @@ fn cmd_presets_apply(args: &[String]) -> Result<String, CliError> {
         app_name: Some("duckx-cli".to_string()),
         app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
+    crate::backup_existing_file_best_effort(&target_path);
     save_duckx_to_path(&target_path, session.document(), options)
         .map_err(|e| CliError::io(e.to_string()))?;
 

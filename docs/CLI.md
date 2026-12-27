@@ -52,7 +52,7 @@ cargo build -p duckx-cli --no-default-features --release
 |---|---|---|
 | `render` | Yes | `export`, `render-node`, `image` (`flip`/`crop`), `exec --render`, `exec --sync-metrics`, and MCP `export`, `render_node`, `exec.preview`, `exec.sync_metrics` |
 | `ocr` | Yes | `ocr` subcommand (built-in offline ONNX OCR via `rten`: `openthaiv2` Thai+English & `ppocrv6` 50 languages, plus optional legacy `ocrs` engine), plus `plugins` and `models` commands |
-| `--no-default-features` | — | Pure `duckx-core` build: `init`, `inspect`, `get`, `query`, `lint`, `sockets`, `schema`, `exec`, and MCP `document`, `exec`, `inspect`, `tx`. Calling gated commands returns `unsupported_feature` (exit code `1`). |
+| `--no-default-features` | — | Pure `duckx-core` build: `init`, `inspect`, `spatial`, `map`, `flows`, `get`, `query`, `lint`, `sockets`, `schema`, `exec`, `live`, and MCP `document`, `exec`, `inspect`, `tx`. Calling gated commands returns `unsupported_feature` (exit code `1`). |
 
 ---
 
@@ -109,10 +109,43 @@ Creates an empty `.duckx` v3 archive. Fails with `exists` (exit `1`) if `<file.d
 ### `inspect` — Summarize Document Contents
 
 ```bash
-duckx-cli inspect <file.duckx> [--full] [--json]
+duckx-cli inspect <file.duckx>[/<object>] [--full] [--sockets] [--text] [--live] [--live-target <id|file>] [--json]
 ```
 
-Reports object counts, nodes, wire connections, embedded assets, document metadata, and stack-ordered objects (`key`, `name`, `kind`, `parent_key`, `z_index`, `transform`, `bounds`, `meta`, `sockets`). Pass `--full` to include each object's serialized payload `data`.
+Reports object counts, nodes, wire connections, embedded assets, document metadata, and stack-ordered objects (`key`, `name`, `kind`, `parent_key`, `z_index`, `transform`, `bounds`, `meta`, `sockets`). Pass `--full` to include each object's serialized payload `data`, `--sockets` to include socket lists on plain non-node objects, `--text` for compact non-vision spatial lines (signed parent margins `T,R,B,L`, `off_view`, snippets, and flows), or `--live` / `--live-target` to read directly from a running desktop window.
+
+### `spatial` — 2D Spatial Relation & Occlusion Graph
+
+```bash
+duckx-cli spatial <file.duckx>[/<object>] [--text | --json] [--live] [--live-target <id|file>]
+```
+
+Analyzes 2D layout relationships without screenshots (defaults to compact plain text; pass `--json` for structured data):
+
+- **Containment & Margins:** `INSIDE` / `OVERFLOWS` with signed edges `T,R,B,L` (negative values report exact overhang in world units).
+- **Z-Order Occlusion:** Detects `OCCLUDES_TEXT` (non-text object stacked in front of a `Text` object) and `OVERLAPS` with overlap dimensions and coverage percentage. Intentional label overlays (`Text`/`Svg` drawn in front of an enclosing `Path`/`Image`) are exempted.
+- **Sparse Directional Neighbors:** Reports the nearest `RIGHT_OF` and `BELOW` sibling with exact `gap` / `TOUCHING` and edge alignment (`top=0`, `mid_y=0`, `bot=0`, `left=0`, `mid_x=0`, `right=0`, or `dy_top`/`dx_left`).
+
+### `map` — Semantic ASCII Spatial Map
+
+```bash
+duckx-cli map <file.duckx>[/<object>] [--width <cols>] [--height <rows>] [--in-rect x,y,w,h] [--live] [--live-target <id|file>]
+```
+
+Projects canvas bounding boxes in back-to-front stack order onto a compact ASCII grid (default `56×20`, clamped to `20..=120` × `8..=60`) with:
+
+- World-bounds header and cell scale (`1 cell ≈ WxH px`).
+- Kind-prefixed tags (`F` Frame, `G` Group, `T` Text, `P` Path/Line/Draw, `I` Image/SVG, `N` Node, `C` Card/Other).
+- Explicit `!` collision markers and an `overlaps:` line for real leaf overlaps (ignoring intentional labels inside enclosing `Path`/`Image`).
+- A `legend:` mapping each tag to its object `key`, name, kind, world bounds, and `off_view` flag when attached live.
+
+### `live` — Inspect or Control Running Desktop Windows
+
+```bash
+duckx-cli live <list|ping|context|flush> [--target <id|file>] [--text] [--json]
+```
+
+Discovers and communicates with running Duckx Canvas desktop windows over the authenticated loopback Live AI Bridge (`127.0.0.1`). Pass `--text` on `live context` for a compact 3–5 line viewport/selection summary.
 
 ### `get` — Fetch Specific Objects
 
@@ -137,11 +170,14 @@ duckx-cli query <file.duckx> [--kind <k>] [--name <substr>] [--parent <key|root|
 ### `lint` — Validate Layout, Assets & Node Sinks
 
 ```bash
-duckx-cli lint <file.duckx> [--strict] [--no-overlap] [--no-overflow] [--json]
+duckx-cli lint <file.duckx> [--strict] [--no-overlap] [--no-overflow] [--no-text-overflow] [--no-contrast] [--no-flow-crossing] [--json]
 ```
 
-- `--no-overlap`: disables `SIBLING_OVERLAP`.
+- `--no-overlap`: disables `SIBLING_OVERLAP` and `OCCLUDED_TEXT`.
 - `--no-overflow`: disables `OVERFLOW_FRAME`.
+- `--no-text-overflow`: disables `TEXT_OVERFLOW`.
+- `--no-contrast`: disables `LOW_CONTRAST`.
+- `--no-flow-crossing`: disables `FLOW_CROSSES_OBJECT`.
 - `--strict`: exits with code `3` if **any** finding (error or warning) is reported.
 - Clean plain-text output prints `OK lint: 0 findings`.
 
@@ -168,7 +204,7 @@ Always prints pretty JSON:
 ### `exec` — Execute a JSON Command Batch
 
 ```bash
-duckx-cli exec <file.duckx> --commands <path|-> [--out <out.duckx>] [--create] [--dry-run] [--atomic] [--sync-metrics] [--critique] [--strict] [--render <path>] [--no-fs | --allow-dir <dir>] [--json]
+duckx-cli exec <file.duckx> --commands <path|-> [--out <out.duckx>] [--create] [--dry-run] [--atomic] [--sync-metrics] [--critique] [--strict] [--text] [--render <path>] [--live] [--live-target <id|file>] [--agent <name>] [--color <hex|name>] [--label <text>] [--instant] [--no-fs | --allow-dir <dir>] [--json]
 ```
 
 Short flags: `-c` (`--commands`), `-o` (`--out`).
@@ -179,9 +215,12 @@ Short flags: `-c` (`--commands`), `-o` (`--out`).
 - `--dry-run`: runs commands (and optional lint) without writing the `.duckx` file.
 - `--atomic`: wraps the batch in a single undo transaction and rolls back cleanly if any command fails.
 - `--sync-metrics` *(requires `render`)*: re-measures ASCII artboard text metrics using bundled fonts.
-- `--critique`: runs `lint` after executing commands and includes `"lint"` in the JSON response.
-- `--strict`: runs `lint` and aborts **before saving** with exit code `3` if any finding exists.
+- `--critique`: runs `lint` after executing commands and includes `"lint"`, `"observation"` (compact delta), and optional `"critique"` (only when errors/warnings exist) in the JSON response.
+- `--strict`: runs `lint` and aborts/rolls back (exit code `3`) if any finding exists (also works with `--live`).
+- `--text`: prints compact delta `observation` (`+`/`~`/`-`, `unchanged(N)`, signed parent margins `T,R,B,L`) plus zero-token-when-clean `critique` lines instead of JSON.
 - `--render <path>` *(requires `render`)*: rasterizes the saved document to `png`, `jpg`/`jpeg`, `webp`, or `bmp` and includes `"render": { width, height, bytes, out }` in output JSON.
+- `--live` / `--live-target <id|file>`: dispatches the batch straight to a running Duckx Canvas window with optional AI cursor badge `--label`, `--agent`, `--color`, and `--instant` (skips staged playback animation).
+- When neither `--text`, `--critique`, `--strict`, nor `--render` is passed in headless mode, `exec` returns the legacy bare JSON array of command results for backward compatibility.
 
 ### `image` — Flip or Crop Image Objects *(requires `render`)*
 
@@ -227,7 +266,7 @@ Runs local offline OCR (`openthaiv2` OpenThai 2.2 default for Thai + English, `p
 ### `mcp` — Start the Stdio MCP Server
 
 ```bash
-duckx-cli mcp [--file|-f <file.duckx> | <file.duckx>] [--log <path.jsonl>] [--no-fs | --allow-dir <dir>]
+duckx-cli mcp [--file|-f <file.duckx> | <file.duckx>] [--attach [<auto|id|file>]] [--profile <full|compact>] [--no-images] [--log <path.jsonl>] [--no-fs | --allow-dir <dir>]
 ```
 
 Starts the line-delimited JSON-RPC 2.0 MCP server on stdin/stdout. See [Section 6](#6-mcp-server-duckx-cli-mcp) for details.
@@ -350,10 +389,17 @@ Inspect any kind's defaults and sockets with `duckx-cli schema --kind <kind>` (e
 |---|---|---|
 | `DEGENERATE_BOUNDS` | `error` | Non-finite transform (`x`, `y`, `scale`, `rotation`) or non-finite world AABB. |
 | `MISSING_ASSET` | `error` | `image` or `svg` payload references an asset digest missing from the package. |
-| `ZERO_SIZE` | `warning` | World AABB width or height `<= 1e-3` (excludes `group` and `line`). |
+| `ZERO_SIZE` | `warning` | World AABB width or height `<= 1e-3` (excludes `group`, `line`, and `flow`). |
 | `UNCONNECTED_SINK` | `warning` | `node:image_output` sink has no incoming connections. |
+| `NOISE_PIXEL_BUDGET` | `warning` | Unwired `node:noise` asks for more than `2048×2048` pixels. |
 | `OVERFLOW_FRAME` | `warning` | Child of a `frame` extends past its parent frame's bounds beyond `1.0`. Skip with `--no-overflow`. |
-| `SIBLING_OVERLAP` | `warning` | Two leaf siblings (excluding `frame`, `group`, `line`, `draw`, and clip-group children) overlap by `> 1.0` on both X and Y. Enclosed `text`/`svg` labels inside a `path`/`image` are exempted. Skip with `--no-overlap`. |
+| `SIBLING_OVERLAP` | `warning` | Two leaf siblings (excluding `frame`, `group`, `line`, `draw`, `flow`, and clip-group children) overlap by `> 1.0` on both X and Y. Intentional label overlays (`text`/`svg` drawn in front of an enclosing `path`/`image`) are exempted. Skip with `--no-overlap`. |
+| `OCCLUDED_TEXT` | `warning` | A non-text sibling is stacked **in front of** a `text` object in z-order and overlaps it by `> 1.0`. Skip with `--no-overlap`. |
+| `TEXT_OVERFLOW` | `warning` | Estimated wrapped line height (ASCII + non-ASCII/CJK/Thai heuristics) exceeds `text.height` by more than half a line. Skip with `--no-text-overflow`. |
+| `LOW_CONTRAST` | `warning` | WCAG 2.1 contrast ratio between `text.color` and an explicit backdrop (`text.fill` → enclosing `path` fill → parent `frame` fill) is `< 3.0:1`. Unbacked root text is skipped. Skip with `--no-contrast`. |
+| `FLOW_CROSSES_OBJECT` | `warning` | Resolved `flow` curve passes strictly inside an unrelated leaf object's bounds. Skip with `--no-flow-crossing`. |
+| `FLOW_DETACHED` | `warning` | One or both ends of a `flow` are not attached to an object. |
+| `FLOW_POINTER_UNLABELED` | `info` | A `flow` pointer end has no `note` describing the spot. Ignored by automatic `critique_text()`. |
 
 ---
 
@@ -364,12 +410,17 @@ Inspect any kind's defaults and sockets with `duckx-cli schema --kind <kind>` (e
 ### Startup Flags & Logging
 
 ```bash
-duckx-cli mcp [--file|-f <file.duckx> | <file.duckx>] [--log <path.jsonl>] [--no-fs | --allow-dir <dir>]
+duckx-cli mcp [--file|-f <file.duckx> | <file.duckx>] [--attach [<auto|id|file>]] [--profile <full|compact>] [--no-images] [--log <path.jsonl>] [--no-fs | --allow-dir <dir>]
 ```
 
 - `--file` / `-f` (or positional `<file.duckx>`): optionally pre-load a document at startup.
+- `--attach [<auto|id|file>]`: attach directly to a running Duckx Canvas desktop window over the loopback Live AI Bridge (defaults to `"auto"`).
+- `--profile <full|compact>`: `compact` exposes a lean 4-tool schema (`document`, `exec`, `inspect`, `tx`), defaults to raw compact text output, and suppresses inline base64 images for non-vision / local models.
+- `--no-images`: suppress all inline base64 image blocks while keeping the full tool catalog available.
 - `--log <path.jsonl>` (or environment variable `DUCKX_MCP_LOG`): appends one JSONL entry per `tools/call` (`rec`, `tool`, `epoch`, `ms`, `ok`, `dirty`, `stale_render`, `images`, `args`, `summary`).
 - `--allow-dir <dir>` / `--no-fs`: enforce filesystem sandboxing (mutually exclusive).
+
+Unknown tool argument keys are rejected immediately with the list of valid arguments for that tool.
 
 ### MCP Client Configuration
 
@@ -388,16 +439,38 @@ duckx-cli mcp [--file|-f <file.duckx> | <file.duckx>] [--log <path.jsonl>] [--no
 }
 ```
 
-### Exposed MCP Tools (6 Tools)
+### Local / Non-Vision Model Profile (`--profile compact --no-images`)
+
+Use this configuration when connecting a text-only or small-context local LLM (e.g., Ollama / LM Studio) directly to a live Duckx Canvas window without spending tokens on screenshots or unused tool schemas:
+
+```json
+{
+  "mcpServers": {
+    "duckx-local": {
+      "command": "duckx-cli",
+      "args": [
+        "mcp",
+        "--attach",
+        "--profile", "compact",
+        "--no-images"
+      ]
+    }
+  }
+}
+```
+
+### Exposed MCP Tools (`full`: up to 8 tools / `compact`: 4 tools)
 
 | Tool | Feature Gate | Arguments & Purpose |
 |---|---|---|
-| `document` | Core | `{ action: "new" \| "open" \| "save", path? }` — Create, load, or save a `.duckx` v3 package (v2 files still open) and return sync state (`epoch`, `dirty`, `stale_render`). |
-| `exec` | Core (`preview`, `sync_metrics` require `render`) | `{ commands, atomic? (default true), sync_metrics?, lint?, save?, preview? }` — Run a JSON command batch (with `"as"`/`"$alias"`), optionally sync text metrics, lint, save, and return an inline rendered PNG preview + `created_bounds` in **one turn**. |
-| `inspect` | Core | `{ mode?: "summary" \| "full" \| "get" \| "query" \| "lint" \| "schema" \| "sockets", keys?, kind?, name?, parent?, in_rect?, full?, check_overlap?, check_overflow? }` — Inspect document state, run lint, or read schemas/sockets. |
-| `tx` | Core | `{ action: "undo" \| "redo" \| "checkpoint" \| "rollback" \| "list_checkpoints", tag? }` — Instant undo/redo or named in-memory `.duckx` snapshots before exploratory edits. |
-| `export` | `render` | `{ out?, paths?, frame?, keys?, scale?, padding?, bg?, inline_image? (default true) }` — Rasterize canvas, keys, or a Frame to `png`/`jpg`/`webp`/`bmp` files and/or an inline MCP image block. |
-| `render_node` | `render` | `{ sink?, out?, format?, inline_image? (default true) }` — Evaluate an `image_output` node graph and emit metadata (`channels`, `has_alpha`, `custom_channels`), optional file output (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`), and/or an inline image block (TIFF/EXR outputs are auto-encoded to PNG for inline preview while writing the requested format to `out`). |
+| `document` | Core | `{ action: "new" \| "open" \| "save" \| "instances" \| "attach" \| "detach", path?, target?, allow_recovery? }` — Create, load, or save a `.duckx` v3 package, or attach/detach the live loopback desktop bridge. |
+| `exec` | Core (`preview`, `sync_metrics` require `render`) | `{ commands, atomic? (default true), sync_metrics?, lint?, strict?, text?, save?, allow_recovery?, preview?, label?, agent_name?, color?, instant? }` — Run a JSON command batch (with `"as"`/`"$alias"`). Always returns a compact delta `observation` (`+`/`~`/`-`, `unchanged(N)`, signed parent margins) and zero-token-when-clean `critique` on warnings/errors; `strict: true` rolls back on lint errors/warnings (headless & live), and `text: true` (default in `compact`) returns raw text. |
+| `inspect` | Core | `{ mode?: "observe" \| "spatial" \| "map" \| "summary" \| "full" \| "context" \| "get" \| "query" \| "lint" \| "schema" \| "sockets" \| "flows" \| "share_encode" \| "share_decode", ref?, tree?, keys?, kind?, name?, parent?, in_rect?, width?, height?, full?, sockets?, text?, check_overlap?, check_overflow?, code?, keep_local_paths? }` — Non-vision spatial overview (`observe`), relation/occlusion graph (`spatial`), semantic ASCII minimap (`map`), live editor context (`context`), deterministic linter, schemas/sockets, flow graph (`flows`), or node share codes. |
+| `tx` | Core | `{ action: "undo" \| "redo" \| "checkpoint" \| "rollback" \| "list_checkpoints", tag? }` — Instant undo/redo or named `.duckx` snapshots before exploratory edits (supported in both headless and live attached modes). |
+| `export` | `render` | `{ out?, paths?, ref?, frame?, keys?, scale?, padding?, bg?, inline_image? (default true) }` — Rasterize canvas, `ref`, keys, or a Frame to `png`/`jpg`/`webp`/`bmp`/`tga`/`qoi`/`tiff`/`svg` files and/or an inline MCP image block (suppressed under `--no-images` / `compact`). |
+| `render_node` | `render` | `{ sink?, out?, format?, plugins_dir?, models_dir?, inline_image? (default true) }` — Evaluate an `image_output` node graph and emit metadata (`channels`, `has_alpha`, `custom_channels`), optional file output, and/or an inline image block (suppressed under `--no-images` / `compact`). |
+| `plugins` | `plugins` | `{ action, id?, target_kind?, file?, importer?, inputs?, params?, full?, plugins_dir?, models_dir? }` — Manage and run Python add-ons (nodes, tools, objects, scripts, importers, events). |
+| `presets` | `plugins` | `{ action, id?, name?, tool_id?, keys?, dir?, x?, y? }` — Manage and stamp reusable Workflow Tool Presets. |
 
 ### Recommended Agent Workflow
 
@@ -474,3 +547,19 @@ duckx-cli export board.duckx --frame Card --padding 16 --bg "#ffffff" --out card
    `exec({ "commands": [...], "atomic": true, "lint": true, "save": true, "preview": { "frame": "Card", "padding": 16 } })`
 4. If the preview needs a reset, restore immediately:
    `tx({ "action": "rollback", "tag": "before_layout" })`
+
+### Recipe 5: Non-Vision / Local Model Workflow on Live Bridge
+
+Start the server with `duckx-cli mcp --attach --profile compact --no-images`, then:
+
+1. Check the active desktop viewport and user selection:
+   `inspect({ "mode": "context" })`
+2. Snapshot before editing:
+   `tx({ "action": "checkpoint", "tag": "before_card" })`
+3. Execute a batch with automatic rollback on layout/visual lint warnings:
+   `exec({ "commands": [...], "strict": true, "label": "Login Card" })`
+4. Verify composition via text-only spatial graph and ASCII minimap (0 image tokens):
+   `inspect({ "mode": "spatial" })`
+   `inspect({ "mode": "map", "width": 48, "height": 16 })`
+5. Roll back cleanly if the layout needs another pass:
+   `tx({ "action": "rollback", "tag": "before_card" })`

@@ -166,12 +166,29 @@ class _WorkerState:
             nodes = [r.schema for r in duckx._REGISTRY.nodes.values()]
             tools = [r.schema for r in duckx._REGISTRY.tools.values()]
             objects = [r.schema for r in duckx._REGISTRY.objects.values()]
+            scripts = [r.schema for r in duckx._REGISTRY.scripts.values()]
+            event_hooks = [r.schema for r in duckx._REGISTRY.event_hooks.values()]
+            importers = [r.schema for r in duckx._REGISTRY.importers.values()]
+            exporters = [r.schema for r in duckx._REGISTRY.exporters.values()]
+            ui_bundle = {
+                "panels": [v[1] for v in duckx._REGISTRY.ui_panels.values()],
+                "toolbar_tools": [v[1] for v in duckx._REGISTRY.ui_toolbar_tools.values()],
+                "object_bar_items": [v[1] for v in duckx._REGISTRY.ui_object_bars.values()],
+                "context_menu_items": [v[1] for v in duckx._REGISTRY.ui_context_menus.values()],
+                "modals": [v[1] for v in duckx._REGISTRY.ui_modals.values()],
+                "keybindings": [v[1] for v in duckx._REGISTRY.ui_keybindings.values()],
+            }
             return {
                 "loaded_plugins": sorted(self._loaded_modules.keys()),
                 "errors": dict(self._plugin_errors),
                 "nodes": nodes,
                 "tools": tools,
                 "objects": objects,
+                "scripts": scripts,
+                "event_hooks": event_hooks,
+                "importers": importers,
+                "exporters": exporters,
+                "ui": ui_bundle,
             }
 
     def shutdown_all(self) -> None:
@@ -351,6 +368,7 @@ def _make_handler(state: _WorkerState, server_ref: List[Optional[ThreadingHTTPSe
             job_id = str(body.get("job_id") or f"job-{os.getpid()}")
             inputs = body.get("inputs") or {}
             params = body.get("params") or {}
+            doc_snapshot = body.get("doc_snapshot")
 
             fn = None
             if kind == "node":
@@ -371,6 +389,26 @@ def _make_handler(state: _WorkerState, server_ref: List[Optional[ThreadingHTTPSe
                 rec = duckx._REGISTRY.objects.get(target_id)
                 if rec is not None:
                     fn = rec.fn
+            elif kind == "script":
+                rec = duckx._REGISTRY.scripts.get(target_id)
+                if rec is not None:
+                    fn = rec.fn
+            elif kind == "event_hook":
+                rec = duckx._REGISTRY.event_hooks.get(target_id)
+                if rec is not None:
+                    fn = rec.fn
+            elif kind == "importer":
+                rec = duckx._REGISTRY.importers.get(target_id)
+                if rec is not None:
+                    fn = rec.fn
+            elif kind == "exporter":
+                rec = duckx._REGISTRY.exporters.get(target_id)
+                if rec is not None:
+                    fn = rec.fn
+            elif kind == "ui_event":
+                entry = duckx._REGISTRY.ui_handlers.get(target_id)
+                if entry is not None:
+                    fn = entry[1]
 
             if fn is None:
                 self._send_json(404, {"error": f"Unknown plugin {kind} `{target_id}`"})
@@ -403,6 +441,7 @@ def _make_handler(state: _WorkerState, server_ref: List[Optional[ThreadingHTTPSe
                 models_dir=state.models_dir,
                 extra_model_paths=state.extra_model_paths,
                 temp_dir=str(state.temp_dir),
+                doc_snapshot=doc_snapshot if isinstance(doc_snapshot, dict) else None,
             )
             try:
                 result = _invoke_plugin_callable(fn, ctx, inputs, params)
@@ -412,7 +451,16 @@ def _make_handler(state: _WorkerState, server_ref: List[Optional[ThreadingHTTPSe
                     outputs = result
                 else:
                     outputs = {"result": result}
-                emit({"event": "result", "outputs": outputs})
+                commands: List[Dict[str, Any]] = list(ctx._queued_commands)
+                returned_cmds = outputs.get("commands")
+                if isinstance(returned_cmds, list):
+                    for cmd in returned_cmds:
+                        if isinstance(cmd, dict):
+                            commands.append(cmd)
+                ev: Dict[str, Any] = {"event": "result", "outputs": outputs}
+                if commands:
+                    ev["commands"] = commands
+                emit(ev)
             except duckx.CancelledError:
                 emit({"event": "cancelled"})
             except Exception as exc:

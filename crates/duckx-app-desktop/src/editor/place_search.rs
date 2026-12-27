@@ -584,6 +584,13 @@ impl Editor {
             }
             return;
         }
+        if let Some(script_id) = value.strip_prefix("plugin_script:") {
+            self.close_place_search(window, cx);
+            self.run_plugin_script(script_id, serde_json::json!({}), window, cx);
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         if let Some(type_id) = value.strip_prefix("plugin_obj:") {
             if let Some(schema) = self
                 .ai
@@ -655,6 +662,24 @@ impl Editor {
         let view = cx.entity();
         let origin = place_search_origin(self, theme, density, stage_size);
         let mut items = placeable_items();
+        if !self.ai.plugin_scripts.is_empty() {
+            items.push(DropdownItem::group("Python Add-on Scripts"));
+            for schema in &self.ai.plugin_scripts {
+                let desc = if schema.description.trim().is_empty() {
+                    format!("{} · {}", schema.category, schema.plugin_id)
+                } else {
+                    schema.description.clone()
+                };
+                items.push(DropdownItem::from(
+                    DropdownOption::new(
+                        format!("plugin_script:{}", schema.id),
+                        schema.title.clone(),
+                    )
+                    .icon("script")
+                    .description(desc),
+                ));
+            }
+        }
         if !self.ai.plugin_objects.is_empty() {
             items.push(DropdownItem::group("Python Add-on Objects"));
             for schema in &self.ai.plugin_objects {

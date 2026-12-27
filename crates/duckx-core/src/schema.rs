@@ -1571,4 +1571,68 @@ mod tests {
             .is_empty()
         );
     }
+    #[test]
+    fn build_session_snapshot_captures_selection_viewport_and_items() {
+        let mut session = crate::Session::new(Vec2::new(1024.0, 768.0));
+        let id = session
+            .document_mut()
+            .add_text("Hello", Text::new("World"), crate::Transform2D::IDENTITY, None)
+            .unwrap();
+        let key = session.document().object(id).unwrap().key().to_string();
+        session.select_only(id);
+
+        let snap = build_session_snapshot(&session, true);
+        assert_eq!(snap["selection"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["selection"][0].as_str(), Some(key.as_str()));
+        assert_eq!(snap["viewport"]["zoom"].as_f64(), Some(1.0));
+        assert_eq!(snap["document"]["objects"].as_u64(), Some(1));
+        assert_eq!(
+            snap["document"]["items"][0]["key"].as_str(),
+            Some(key.as_str())
+        );
+    }
+}
+
+/// Builds a serializable read-only snapshot of a [`crate::Session`] for Python scripting,
+/// event hooks, UI extensions, and format plugins.
+///
+/// Maps ephemeral `ObjectId`s to persistent `Object::key()` strings and includes selection,
+/// viewport bounds, undo/redo availability, and document inspection data.
+pub fn build_session_snapshot(session: &crate::Session, full: bool) -> serde_json::Value {
+    let doc = session.document();
+    let selection: Vec<String> = session
+        .selection()
+        .iter()
+        .filter_map(|id| doc.object(id).map(|obj| obj.key().to_string()))
+        .collect();
+    let viewport = session.context().viewport();
+    let center = viewport.center();
+    let vp_size = viewport.screen_size();
+    let wb = viewport.world_bounds();
+    let isolated_group = session
+        .context()
+        .isolated_group()
+        .and_then(|id| doc.object(id).map(|obj| obj.key().to_string()));
+    let document = inspect_document_with_options(
+        doc,
+        InspectOptions {
+            include_data: full,
+            include_sockets: false,
+        },
+    );
+    serde_json::json!({
+        "epoch": session.epoch(),
+        "dirty": session.is_dirty(),
+        "can_undo": session.history().can_undo(),
+        "can_redo": session.history().can_redo(),
+        "selection": selection,
+        "isolated_group": isolated_group,
+        "viewport": {
+            "center": [center.x, center.y],
+            "zoom": viewport.zoom(),
+            "size": [vp_size.x, vp_size.y],
+            "world_bounds": [wb.min.x, wb.min.y, wb.max.x, wb.max.y],
+        },
+        "document": document,
+    })
 }

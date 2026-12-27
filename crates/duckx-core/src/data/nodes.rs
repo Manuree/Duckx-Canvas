@@ -1246,6 +1246,8 @@ const NODE_LOGIC_UNARY: &[SocketDef] = &[
 const NODE_CREATE_OUTLINE: &[SocketDef] = &[
     s_in(SocketKey::TEXT, SocketType::Text),
     s_out(SocketKey::PATH, SocketType::Path),
+    s_out(SocketKey::TEXT, SocketType::Path),
+    s_out(SocketKey::BACKGROUND, SocketType::Path),
 ];
 
 const NODE_FILL_STROKE: &[SocketDef] = &[
@@ -1407,6 +1409,10 @@ const NODE_SCOPES: &[SocketDef] = &[
 ];
 
 const OBJECT_OUT: &[SocketDef] = &[s_out(SocketKey::OBJECT, SocketType::Object)];
+const SVG_SOCKETS: &[SocketDef] = &[
+    s_in(SocketKey::PATH, SocketType::Path),
+    s_out(SocketKey::OBJECT, SocketType::Object),
+];
 
 /// Schema for `payload`'s kind.
 pub fn socket_defs(payload: &Payload) -> Cow<'static, [SocketDef]> {
@@ -1422,7 +1428,8 @@ pub fn socket_defs(payload: &Payload) -> Cow<'static, [SocketDef]> {
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
         | Payload::AsciiArtboard(_) => Cow::Borrowed(TEXT),
-        Payload::Svg(_) | Payload::Group(_) | Payload::PluginObject(_) => Cow::Borrowed(OBJECT_OUT),
+        Payload::Svg(_) => Cow::Borrowed(SVG_SOCKETS),
+        Payload::Group(_) | Payload::PluginObject(_) => Cow::Borrowed(OBJECT_OUT),
         Payload::AnimatedImage(_) | Payload::Frame(_) | Payload::Flow(_) => Cow::Borrowed(&[]),
         Payload::Node(node) => node_socket_defs(&node.params),
         Payload::Placeholder(_) => Cow::Borrowed(PLACEHOLDER_SOCKETS),

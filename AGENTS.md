@@ -89,3 +89,8 @@ Machine folders for this computer live in `PATHS.md` at the repository root. Tha
      - `crates/duckx-cli/src/{lib.rs,schema_cmd.rs,mcp.rs}`: CLI subcommand/flags, `command_catalog()` entry, MCP tool support (`exec`/`inspect`/`export`/`render_node`), and `#[cfg(feature = "render")]` / `#[cfg(feature = "ocr")]` feature-gating so `--no-default-features` continues to compile cleanly.
      - `.agents/skills/duckx-headless/SKILL.md`: update when adding/changing CLI subcommands, exit codes, MCP tools, or key batch commands so headless agent docs stay in sync.
    - Verify parity with `cargo test -p duckx-cli`, `cargo test -p duckx-cli --no-default-features`, and `cargo clippy -p duckx-cli --no-deps --all-targets -- -D warnings` (both default and `--no-default-features`).
+
+12. **Safe `duckx-cli` Execution & Live Bridge Preference:**
+   - When inspecting or editing `.duckx` files, prefer `duckx-cli` from `PATH` (or the Live Bridge: `duckx-cli mcp --attach` / `--live` when the desktop app is running).
+   - Never run `target\debug\duckx-cli.exe` directly without running `cargo build -p duckx-cli` first — it can be a stale binary from an older commit.
+   - If any `duckx-cli` command exits with code `5` (recovery or newer `app_version` safety guard), **never** pass `--allow-recovery` or `allow_recovery: true` automatically. Stop, check `duckx-cli --version`, inspect the file with `duckx-cli inspect <file> --json`, and report to the user.

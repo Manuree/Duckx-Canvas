@@ -16,7 +16,13 @@ use gpui_platform::application;
 use story_shell::StoryApp;
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::new()
+        .filter_level(log::LevelFilter::Info)
+        // Temporary: suppress `ICU4X data error: No segmentation model for complex script: Thai`
+        // until upstream `zed-industries/gpui` enables `icu_segmenter/auto` and `LineSegmenter::new_auto`.
+        .filter_module("icu_provider", log::LevelFilter::Off)
+        .parse_default_env()
+        .init();
 
     // Ensure `assets/` is reachable when launched directly from `target/...`.
     if let Ok(exe) = std::env::current_exe()

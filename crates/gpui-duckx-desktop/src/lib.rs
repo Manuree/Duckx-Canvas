@@ -24,6 +24,7 @@ pub mod node_fields;
 pub mod nodes;
 pub mod object_bar;
 pub mod object_bar_items;
+pub mod plugin_ui;
 pub mod process_manager;
 pub mod selection;
 pub mod shortcuts;
@@ -111,6 +112,10 @@ pub use object_bar_items::{
     ObjectBarBadge, ObjectBarButton, ObjectBarColor, ObjectBarCustom, ObjectBarDropdown,
     ObjectBarGroup, ObjectBarItem, ObjectBarNumber, ObjectBarPopover, ObjectBarSlider,
     ObjectBarText,
+};
+pub use plugin_ui::{
+    PluginFloatingPanelProps, PluginFormModalProps, PluginUiEvent, PluginUiEventCallback,
+    PluginUiWidgetProps, plugin_floating_panel, plugin_form_modal,
 };
 pub use process_manager::{ProcessItem, ProcessManager, ProcessStatus};
 pub use selection::{

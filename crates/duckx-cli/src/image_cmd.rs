@@ -10,7 +10,7 @@ use duckx_render::{
     FlipAxis, crop_image_bytes, decode_image_bytes, encode_animation_frame_png, flip_image_bytes,
 };
 
-use crate::{CliError, load_package_from_path};
+use crate::{CliError, load_package_for_mutation};
 
 fn parse_rect(raw: &str) -> Result<(u32, u32, u32, u32), CliError> {
     let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
@@ -82,6 +82,7 @@ fn cmd_image_flip(args: &[String]) -> Result<String, CliError> {
     let mut out_path: Option<PathBuf> = None;
     let mut key: Option<String> = None;
     let mut axis: Option<FlipAxis> = None;
+    let mut allow_recovery = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -108,6 +109,7 @@ fn cmd_image_flip(args: &[String]) -> Result<String, CliError> {
                     .ok_or_else(|| CliError::usage("Missing value after `--out`"))?;
                 out_path = Some(PathBuf::from(v));
             }
+            "--allow-recovery" => allow_recovery = true,
             "--json" => as_json = true,
             arg if arg.starts_with('-') => {
                 return Err(CliError::usage(format!(
@@ -131,7 +133,7 @@ fn cmd_image_flip(args: &[String]) -> Result<String, CliError> {
     let axis = axis.ok_or_else(|| CliError::usage("Missing `--axis <h|v>` for `image flip`"))?;
     let out_path = out_path.unwrap_or_else(|| input.clone());
 
-    let loaded = load_package_from_path(&input)?;
+    let loaded = load_package_for_mutation(&input, allow_recovery)?;
     let mut session = Session::new(Vec2::new(1280.0, 720.0));
     session.replace_document(loaded.document);
     session.select_set(loaded.selection);
@@ -165,6 +167,7 @@ fn cmd_image_flip(args: &[String]) -> Result<String, CliError> {
         app_name: Some("duckx-cli".to_string()),
         app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
+    crate::backup_existing_file_best_effort(&out_path);
     save_duckx_to_path(&out_path, session.document(), options)
         .map_err(|e| CliError::io(format!("Failed to save `{}`: {e}", out_path.display())))?;
 
@@ -190,6 +193,7 @@ fn cmd_image_crop(args: &[String]) -> Result<String, CliError> {
     let mut key: Option<String> = None;
     let mut rect: Option<(u32, u32, u32, u32)> = None;
     let mut in_place = false;
+    let mut allow_recovery = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -210,6 +214,7 @@ fn cmd_image_crop(args: &[String]) -> Result<String, CliError> {
                 rect = Some(parse_rect(v)?);
             }
             "--in-place" => in_place = true,
+            "--allow-recovery" => allow_recovery = true,
             "--out" | "-o" => {
                 i += 1;
                 let v = args
@@ -241,7 +246,7 @@ fn cmd_image_crop(args: &[String]) -> Result<String, CliError> {
         rect.ok_or_else(|| CliError::usage("Missing `--rect x1,y1,x2,y2` for `image crop`"))?;
     let out_path = out_path.unwrap_or_else(|| input.clone());
 
-    let loaded = load_package_from_path(&input)?;
+    let loaded = load_package_for_mutation(&input, allow_recovery)?;
     let mut session = Session::new(Vec2::new(1280.0, 720.0));
     session.replace_document(loaded.document);
     session.select_set(loaded.selection);
@@ -325,6 +330,7 @@ fn cmd_image_crop(args: &[String]) -> Result<String, CliError> {
         app_name: Some("duckx-cli".to_string()),
         app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
+    crate::backup_existing_file_best_effort(&out_path);
     save_duckx_to_path(&out_path, session.document(), options)
         .map_err(|e| CliError::io(format!("Failed to save `{}`: {e}", out_path.display())))?;
 
@@ -353,6 +359,7 @@ fn cmd_image_extract_frame(args: &[String]) -> Result<String, CliError> {
     let mut out_path: Option<PathBuf> = None;
     let mut key: Option<String> = None;
     let mut frame_override: Option<u32> = None;
+    let mut allow_recovery = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -382,6 +389,7 @@ fn cmd_image_extract_frame(args: &[String]) -> Result<String, CliError> {
                     .ok_or_else(|| CliError::usage("Missing path after `--out`"))?;
                 out_path = Some(PathBuf::from(v));
             }
+            "--allow-recovery" => allow_recovery = true,
             "--json" => as_json = true,
             arg if arg.starts_with('-') => {
                 return Err(CliError::usage(format!(
@@ -402,7 +410,7 @@ fn cmd_image_extract_frame(args: &[String]) -> Result<String, CliError> {
     let out_path = out_path.unwrap_or_else(|| input.clone());
     let key_str = key.ok_or_else(|| CliError::usage("Missing `--key <object-key>`"))?;
 
-    let loaded = load_package_from_path(&input)?;
+    let loaded = load_package_for_mutation(&input, allow_recovery)?;
     let mut session = Session::new(Vec2::new(1280.0, 720.0));
     session.replace_document(loaded.document);
     session.select_set(loaded.selection);
@@ -474,6 +482,7 @@ fn cmd_image_extract_frame(args: &[String]) -> Result<String, CliError> {
         app_name: Some("duckx-cli".to_string()),
         app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
+    crate::backup_existing_file_best_effort(&out_path);
     save_duckx_to_path(&out_path, session.document(), options)
         .map_err(|e| CliError::io(format!("Failed to save `{}`: {e}", out_path.display())))?;
 

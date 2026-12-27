@@ -13,9 +13,10 @@ use super::models_plugins::ModelsPluginsUiState;
 use crate::ai::{self, AiConfig, AiProviderKind, KeySource};
 use duckx_services::models::ModelRegistry;
 use duckx_services::plugins::{
-    InstalledPlugin, PluginConfig, PluginNodeSchema, PluginObjectSchema, PluginSchemaCache,
-    SharedPythonWorker, SyncPluginsResponse, discover_default_plugins, ensure_plugin_dirs,
-    seed_builtin_plugins_if_empty,
+    InstalledPlugin, PluginConfig, PluginEventHookSchema, PluginExporterSchema,
+    PluginImporterSchema, PluginNodeSchema, PluginObjectSchema, PluginSchemaCache,
+    PluginScriptSchema, PluginUiExtensionBundle, SharedPythonWorker, SyncPluginsResponse,
+    discover_default_plugins, ensure_plugin_dirs, seed_builtin_plugins_if_empty,
 };
 use std::sync::Arc;
 
@@ -27,6 +28,11 @@ pub(crate) struct AiProvidersUiState {
     pub(crate) plugin_schema_cache: PluginSchemaCache,
     pub(crate) plugin_nodes: Vec<PluginNodeSchema>,
     pub(crate) plugin_objects: Vec<PluginObjectSchema>,
+    pub(crate) plugin_scripts: Vec<PluginScriptSchema>,
+    pub(crate) plugin_event_hooks: Vec<PluginEventHookSchema>,
+    pub(crate) plugin_importers: Vec<PluginImporterSchema>,
+    pub(crate) plugin_exporters: Vec<PluginExporterSchema>,
+    pub(crate) plugin_ui: PluginUiExtensionBundle,
     pub(crate) plugin_load_errors: BTreeMap<String, String>,
     pub(crate) python_worker: Arc<SharedPythonWorker>,
     pub(crate) models_plugins: ModelsPluginsUiState,
@@ -56,6 +62,11 @@ impl AiProvidersUiState {
         let plugin_schema_cache = PluginSchemaCache::load();
         let plugin_nodes = plugin_schema_cache.collect_enabled_nodes(&installed_plugins);
         let plugin_objects = plugin_schema_cache.collect_enabled_objects(&installed_plugins);
+        let plugin_scripts = plugin_schema_cache.collect_enabled_scripts(&installed_plugins);
+        let plugin_event_hooks = plugin_schema_cache.collect_enabled_event_hooks(&installed_plugins);
+        let plugin_importers = plugin_schema_cache.collect_enabled_importers(&installed_plugins);
+        let plugin_exporters = plugin_schema_cache.collect_enabled_exporters(&installed_plugins);
+        let plugin_ui = plugin_schema_cache.collect_enabled_ui(&installed_plugins);
         let python_worker = Arc::new(SharedPythonWorker::from_default_paths(
             config.extra_model_paths.clone(),
         ));
@@ -72,6 +83,11 @@ impl AiProvidersUiState {
             plugin_schema_cache,
             plugin_nodes,
             plugin_objects,
+            plugin_scripts,
+            plugin_event_hooks,
+            plugin_importers,
+            plugin_exporters,
+            plugin_ui,
             plugin_load_errors: BTreeMap::new(),
             python_worker,
             models_plugins,
@@ -107,6 +123,21 @@ impl AiProvidersUiState {
         self.plugin_objects = self
             .plugin_schema_cache
             .collect_enabled_objects(&self.installed_plugins);
+        self.plugin_scripts = self
+            .plugin_schema_cache
+            .collect_enabled_scripts(&self.installed_plugins);
+        self.plugin_event_hooks = self
+            .plugin_schema_cache
+            .collect_enabled_event_hooks(&self.installed_plugins);
+        self.plugin_importers = self
+            .plugin_schema_cache
+            .collect_enabled_importers(&self.installed_plugins);
+        self.plugin_exporters = self
+            .plugin_schema_cache
+            .collect_enabled_exporters(&self.installed_plugins);
+        self.plugin_ui = self
+            .plugin_schema_cache
+            .collect_enabled_ui(&self.installed_plugins);
         self.python_worker
             .set_extra_model_paths(self.config.extra_model_paths.clone());
         self.python_worker.mark_plugins_dirty();
@@ -114,11 +145,16 @@ impl AiProvidersUiState {
 
     pub(crate) fn apply_worker_sync(&mut self, sync: &SyncPluginsResponse) {
         self.plugin_load_errors = sync.errors.clone();
-        self.plugin_schema_cache.apply_sync(
+        self.plugin_schema_cache.apply_sync_complete(
             &self.installed_plugins,
             &sync.nodes,
             &sync.tools,
             &sync.objects,
+            &sync.scripts,
+            &sync.event_hooks,
+            &sync.importers,
+            &sync.exporters,
+            &sync.ui,
             &sync.errors,
         );
         let _ = self.plugin_schema_cache.save();
@@ -128,6 +164,21 @@ impl AiProvidersUiState {
         self.plugin_objects = self
             .plugin_schema_cache
             .collect_enabled_objects(&self.installed_plugins);
+        self.plugin_scripts = self
+            .plugin_schema_cache
+            .collect_enabled_scripts(&self.installed_plugins);
+        self.plugin_event_hooks = self
+            .plugin_schema_cache
+            .collect_enabled_event_hooks(&self.installed_plugins);
+        self.plugin_importers = self
+            .plugin_schema_cache
+            .collect_enabled_importers(&self.installed_plugins);
+        self.plugin_exporters = self
+            .plugin_schema_cache
+            .collect_enabled_exporters(&self.installed_plugins);
+        self.plugin_ui = self
+            .plugin_schema_cache
+            .collect_enabled_ui(&self.installed_plugins);
     }
 
     pub(crate) fn prune_removed_plugin_cache(&mut self, plugin_id: &str) {
@@ -141,6 +192,21 @@ impl AiProvidersUiState {
         self.plugin_objects = self
             .plugin_schema_cache
             .collect_enabled_objects(&self.installed_plugins);
+        self.plugin_scripts = self
+            .plugin_schema_cache
+            .collect_enabled_scripts(&self.installed_plugins);
+        self.plugin_event_hooks = self
+            .plugin_schema_cache
+            .collect_enabled_event_hooks(&self.installed_plugins);
+        self.plugin_importers = self
+            .plugin_schema_cache
+            .collect_enabled_importers(&self.installed_plugins);
+        self.plugin_exporters = self
+            .plugin_schema_cache
+            .collect_enabled_exporters(&self.installed_plugins);
+        self.plugin_ui = self
+            .plugin_schema_cache
+            .collect_enabled_ui(&self.installed_plugins);
     }
 
     pub(crate) fn plugin_object_for_schema(

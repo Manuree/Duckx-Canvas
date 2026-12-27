@@ -8,7 +8,7 @@ use gpui_duckx::{
     AppConfig, Color, FrameTokens, GridStyle, LinearGradient, MotionPreference, SettingsModalProps,
     SettingsTab, Theme, ThemeCatalog, ThemeEditorEvent, ThemeEditorProps, ThemeEditorSection,
     ThemeEditorStatus, ThemeEntry, ThemeListItem, ThemeOverride, ThemeOverrides, UserColorPalette,
-    save_theme_file, slugify_theme_name,
+    sanitize_camera_smoothness, save_theme_file, slugify_theme_name,
 };
 
 const OVERRIDE_FLUSH_DELAY: Duration = Duration::from_millis(250);
@@ -50,6 +50,7 @@ pub struct ThemeHost {
     pub panel_opacity: f32,
     pub bento_gap: f32,
     pub motion_preference: MotionPreference,
+    pub camera_smoothness: f32,
     pub color_palette: UserColorPalette,
 }
 
@@ -101,6 +102,7 @@ impl ThemeHost {
             panel_opacity: 0.85,
             bento_gap: config.bento_gap,
             motion_preference: config.motion_preference,
+            camera_smoothness: config.camera_smoothness,
             color_palette,
         };
         if !host.select_theme(&config.active_theme_id) {
@@ -119,6 +121,7 @@ impl ThemeHost {
             panel_opacity: self.panel_opacity,
             bento_gap: self.bento_gap,
             motion_preference: self.motion_preference,
+            camera_smoothness: self.camera_smoothness,
             ai_providers: Default::default(),
             models_plugins: Default::default(),
             accent_picker_open: false,
@@ -170,6 +173,11 @@ impl ThemeHost {
 
     pub fn set_motion_preference(&mut self, preference: MotionPreference) {
         self.motion_preference = preference;
+        self.remember();
+    }
+
+    pub fn set_camera_smoothness(&mut self, value: f32) {
+        self.camera_smoothness = sanitize_camera_smoothness(value);
         self.remember();
     }
 
@@ -487,6 +495,7 @@ impl ThemeHost {
             snap_to_grid: self.snap_to_grid,
             bento_gap: self.bento_gap,
             motion_preference: self.motion_preference,
+            camera_smoothness: self.camera_smoothness,
         };
         if let Err(err) = config.save(&self.config_path) {
             log::warn!("could not remember the active theme: {err:#}");
@@ -935,6 +944,7 @@ mod tests {
             host.set_snap_to_grid(true);
             host.set_topbar_recent_enabled(true);
             host.set_bento_gap(28.0);
+            host.set_camera_smoothness(0.8);
         }
 
         let host = dir.load_host();
@@ -946,5 +956,6 @@ mod tests {
         assert!(host.snap_to_grid);
         assert!(host.topbar_recent_enabled);
         assert_eq!(host.bento_gap, 28.0);
+        assert!((host.camera_smoothness - 0.8).abs() < 1e-6);
     }
 }

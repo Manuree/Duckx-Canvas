@@ -23,6 +23,8 @@ pub struct ToolRunOutput {
     pub text: Option<String>,
     /// Raw JSON outputs returned by the tool.
     pub outputs: serde_json::Value,
+    /// Optional `duckx_core::Command` JSON objects queued via `ctx.exec(...)`.
+    pub commands: Vec<serde_json::Value>,
 }
 
 /// Normalizes a capability id so `remove_bg`, `Remove-BG`, and `remove-bg` compare equal.
@@ -63,6 +65,14 @@ fn first_str<'a>(outputs: &'a serde_json::Value, keys: &[&str]) -> Option<&'a st
 
 /// Splits raw tool outputs into an optional image file and optional text.
 pub fn parse_tool_outputs(outputs: serde_json::Value) -> Result<ToolRunOutput, PluginError> {
+    parse_tool_outputs_with_commands(outputs, Vec::new())
+}
+
+/// Splits raw tool outputs into an optional image file, optional text, and queued commands.
+pub fn parse_tool_outputs_with_commands(
+    outputs: serde_json::Value,
+    commands: Vec<serde_json::Value>,
+) -> Result<ToolRunOutput, PluginError> {
     let mut image = None;
     if let Some(path) = first_str(&outputs, &["image", "image_path", "path", "result"])
         && Path::new(path).is_file()
@@ -79,6 +89,7 @@ pub fn parse_tool_outputs(outputs: serde_json::Value) -> Result<ToolRunOutput, P
         image,
         text,
         outputs,
+        commands,
     })
 }
 
@@ -99,9 +110,18 @@ pub fn run_image_tool(
     std::fs::write(&tmp, image)?;
     let path = tmp.display().to_string();
     let inputs = serde_json::json!({ "image_path": path, "image": path });
-    let res = worker.execute_tool(tool_or_capability, inputs, params, cancel, on_event);
+    let res = worker.execute_with_doc(
+        "tool",
+        tool_or_capability,
+        inputs,
+        params,
+        None,
+        cancel,
+        on_event,
+    );
     let _ = std::fs::remove_file(&tmp);
-    parse_tool_outputs(res?)
+    let res = res?;
+    parse_tool_outputs_with_commands(res.outputs, res.commands)
 }
 
 /// Parses the return value of a `duckx.Object.render()` call into `(bytes, format)`.
@@ -193,6 +213,103 @@ mod tests {
             parse_tool_outputs(serde_json::json!({ "image": file.display().to_string() })).unwrap();
         assert_eq!(ok.image.as_deref(), Some(&b"png-bytes"[..]));
         assert!(ok.text.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn script_exec_reads_doc_snapshot_and_returns_commands() {
+        let Ok(interp) = crate::plugins::detect_python(None) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("duckx-script-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins_dir = dir.join("plugins");
+        let runtime_dir = dir.join("runtime");
+        let models_dir = dir.join("models");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(
+            plugins_dir.join("echo_script.py"),
+            r#"
+import duckx
+
+duckx_info = {"id": "test.echo_script", "name": "Echo Script", "version": (1, 0, 0)}
+
+class CountAndStamp(duckx.Script):
+    id = "test.count_and_stamp"
+    title = "Count And Stamp"
+
+    def run(self, ctx: duckx.Context):
+        n = len(ctx.doc.items)
+        sel = ctx.doc.selection
+        ctx.add_text(f"items={n},sel={len(sel)}", name="Stamped")
+        return {"count": n, "selected": len(sel)}
+
+def main(addon: duckx.Addon):
+    addon.add(CountAndStamp)
+"#,
+        )
+        .unwrap();
+
+        let cfg = crate::plugins::PluginConfig::default();
+        let plugins = crate::plugins::discover_plugins(&plugins_dir, &cfg);
+        let mut worker =
+            crate::plugins::PythonWorker::start_with_dirs(&interp, &runtime_dir, &models_dir, 1)
+                .unwrap();
+        let sync = worker
+            .sync_plugins(&plugins, &models_dir, &std::collections::BTreeMap::new(), 1)
+            .unwrap();
+        assert!(sync.errors.is_empty(), "errors: {:?}", sync.errors);
+        assert_eq!(sync.scripts.len(), 1);
+        assert_eq!(sync.scripts[0].id, "test.count_and_stamp");
+
+        let mut session = duckx_core::Session::new(duckx_core::Vec2::new(800.0, 600.0));
+        let first = session
+            .dispatch_command(serde_json::from_value(serde_json::json!({
+                "cmd": "add_rect",
+                "name": "Box",
+                "x": 0.0,
+                "y": 0.0,
+                "width": 100.0,
+                "height": 60.0
+            })).unwrap())
+            .unwrap();
+        let duckx_core::CommandResult::ObjectCreated { key } = first else {
+            panic!("expected ObjectCreated");
+        };
+        session
+            .dispatch_command(duckx_core::Command::SelectByKeys { keys: vec![key] })
+            .unwrap();
+
+        let snapshot = duckx_core::build_session_snapshot(&session, true);
+        let script_out = worker
+            .execute_script(
+                "test.count_and_stamp",
+                snapshot,
+                serde_json::json!({}),
+                serde_json::json!({}),
+                None,
+                |_| {},
+            )
+            .unwrap();
+        worker.shutdown();
+        assert_eq!(script_out.outputs["count"], 1);
+        assert_eq!(script_out.outputs["selected"], 1);
+        assert_eq!(script_out.commands.len(), 1);
+        let cmds: Vec<duckx_core::Command> = script_out
+            .commands
+            .into_iter()
+            .map(|c| serde_json::from_value(c).unwrap())
+            .collect();
+        session
+            .dispatch_batch_atomic_with_policy(
+                cmds,
+                Some("Count And Stamp".to_string()),
+                &duckx_core::FsPolicy::Disabled,
+            )
+            .unwrap();
+        assert_eq!(session.document().object_count(), 2);
+        assert!(session.undo());
+        assert_eq!(session.document().object_count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

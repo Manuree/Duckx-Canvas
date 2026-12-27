@@ -87,6 +87,9 @@ impl Editor {
                     .unwrap_or("plain")
                     .to_string();
                 doc_items.push((false, filename, lang, content));
+            } else if let Some(importer) = self.matching_plugin_importer(path) {
+                self.start_plugin_import(path.clone(), importer, None, cx);
+                continue;
             } else {
                 skipped += 1;
             }

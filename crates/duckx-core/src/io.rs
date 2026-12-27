@@ -6217,6 +6217,33 @@ mod tests {
         assert_eq!(reloaded_code.code.as_ref(), code_body);
         assert_eq!(reloaded_code.filename.as_ref(), "hello_world.rs");
 
+        // Second consecutive save -> load round-trip must preserve .md / .rs extensions (not .bin).
+        let bytes2 = save_duckx(&loaded.document).expect("second save v3");
+        let (_, file_list2) = split_v2_package(&bytes2);
+        let files2: HashMap<String, Vec<u8>> = file_list2.into_iter().collect();
+        let md_json2: serde_json::Value =
+            serde_json::from_slice(&files2[&md_obj_path]).expect("parse md json 2");
+        let md_asset_name2 = md_json2["data"]["asset"].as_str().expect("md asset ref 2");
+        assert!(
+            md_asset_name2.ends_with(".md"),
+            "expected .md extension after resave, got {md_asset_name2}"
+        );
+        let code_json2: serde_json::Value =
+            serde_json::from_slice(&files2[&code_obj_path]).expect("parse code json 2");
+        let code_asset_name2 = code_json2["data"]["asset"]
+            .as_str()
+            .expect("code asset ref 2");
+        assert!(
+            code_asset_name2.ends_with(".rs"),
+            "expected .rs extension after resave, got {code_asset_name2}"
+        );
+        let loaded2 = load_duckx_package(&bytes2).expect("second reload v3");
+        assert!(
+            loaded2.recovery.is_clean(),
+            "expected clean recovery after second save/load: {:?}",
+            loaded2.recovery
+        );
+
         // Backward compatibility: inline markdown JSON without "asset" still loads.
         let inline_bytes = rewrite_v2_json(&bytes, &md_obj_path, |value| {
             value["data"].as_object_mut().unwrap().remove("asset");

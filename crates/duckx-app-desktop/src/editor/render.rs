@@ -212,6 +212,7 @@ impl Render for Editor {
         );
         self.sync_image_decode_task();
         self.sync_nodes(window, cx);
+        self.sync_plugin_event_hooks(window, cx);
         self.tasks.prune_expired(Instant::now());
         let comic_panels = self.images.comic_panel_map();
         let clipped_objects = self.images.clipped_object_map();
@@ -296,6 +297,8 @@ impl Render for Editor {
                 .as_ref()
                 .map(|(id, path)| (*id, path)),
             defer_text_engine_init: !duckx_render::is_text_engine_ready(),
+            hidden_objects: (!self.live_bridge.pending_reveal.is_empty())
+                .then_some(&self.live_bridge.pending_reveal),
         };
         self.custom_svg.canvas_cache.begin_frame(zoom_settling);
         let images = &mut self.images;
@@ -391,6 +394,7 @@ impl Render for Editor {
                             .context_mut()
                             .viewport_mut()
                             .zoom_at(Vec2::new(screen.x * 0.5, screen.y * 0.5), 1.0);
+                        this.cancel_camera_motion();
                         this.note_zoom_interaction(cx);
                         cx.notify();
                     });
@@ -684,6 +688,7 @@ impl Render for Editor {
                             .context_mut()
                             .viewport_mut()
                             .zoom_at(Vec2::new(at.x.as_f32(), at.y.as_f32()), zoom * factor);
+                        this.cancel_camera_motion();
                         this.note_zoom_interaction(cx);
                         cx.notify();
                     });
@@ -708,6 +713,7 @@ impl Render for Editor {
                             .context_mut()
                             .viewport_mut()
                             .pan_by_screen(Vec2::new(delta.x.as_f32(), delta.y.as_f32()));
+                        this.cancel_camera_motion();
                         cx.notify();
                     });
                 }
@@ -1030,6 +1036,12 @@ impl Render for Editor {
         }
         if let Some(iso_bar) = self.group_isolation_bar_layer(&theme, density, cx) {
             stage_layers.push(iso_bar);
+        }
+        if let Some(cursor_layer) = self.live_ai_cursor_layer(&theme, density) {
+            stage_layers.push(cursor_layer);
+        }
+        if let Some(presence_bar) = self.live_ai_presence_bar_layer(&theme, density, cx) {
+            stage_layers.push(presence_bar);
         }
         if let Some(layer) = stack_stage_layers(stage_layers) {
             workspace = workspace.stage_overlay(layer);
@@ -1417,6 +1429,15 @@ impl Render for Editor {
                             });
                         }
                     })
+                    .on_camera_smoothness({
+                        let view = cx.entity();
+                        move |value, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.themes.set_camera_smoothness(value);
+                                cx.notify();
+                            });
+                        }
+                    })
                     .on_theme_event({
                         let view = cx.entity();
                         move |event, _, cx| {
@@ -1492,6 +1513,15 @@ impl Render for Editor {
             self.node_group_editor_overlay(window.viewport_size(), &theme, density, cx)
         {
             workspace = workspace.overlay(group_interface_modal);
+        }
+        for plugin_overlay in self.plugin_ui_overlays(cx) {
+            workspace = workspace.overlay(
+                div()
+                    .absolute()
+                    .top(px(64.0))
+                    .right(px(16.0))
+                    .child(plugin_overlay),
+            );
         }
         div()
             .size_full()

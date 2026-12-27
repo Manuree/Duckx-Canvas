@@ -36,7 +36,6 @@ struct Pending {
     name: String,
     original_name: String,
     parent: Option<String>,
-    #[allow(dead_code)]
     z: i32,
     transform: Transform2D,
     payload: Payload,
@@ -166,6 +165,7 @@ pub(crate) fn load_v3_recovered(
         manifest.as_ref().and_then(v3_meta),
         canvas,
         records,
+        &children_of,
         wires,
         assets,
         cache,
@@ -297,6 +297,7 @@ pub(crate) fn load_v2_recovered(
         manifest.as_ref().and_then(v2_meta),
         canvas,
         records,
+        &HashMap::new(),
         wires,
         assets,
         Vec::new(),
@@ -1950,6 +1951,7 @@ fn finish_load(
     meta: Option<DocumentMeta>,
     canvas: V2Canvas,
     mut records: HashMap<String, Pending>,
+    children_of: &HashMap<String, Vec<String>>,
     wires: Vec<V2Wire>,
     assets: Vec<LoadedAsset>,
     cache: Vec<LoadedAsset>,
@@ -1981,7 +1983,7 @@ fn finish_load(
         document.stage_asset(bytes);
     }
 
-    let order = salvage_order(&canvas.order, &records, report, v3);
+    let order = salvage_order(&canvas.order, &records, children_of, report, v3);
     let mut key_to_obj: HashMap<String, ObjectId> = HashMap::new();
     let mut pending_parents = Vec::new();
     let mut pending_flows: Vec<(
@@ -2110,14 +2112,15 @@ fn finish_load(
 fn salvage_order(
     canvas_order: &[String],
     records: &HashMap<String, Pending>,
+    children_of: &HashMap<String, Vec<String>>,
     report: &mut RecoveryReport,
     v3: bool,
 ) -> Vec<String> {
-    let mut order = Vec::new();
-    let mut seen = HashSet::new();
+    let mut roots = Vec::new();
+    let mut in_canvas_order = HashSet::new();
     for key in canvas_order {
-        if records.contains_key(key) && seen.insert(key.clone()) {
-            order.push(key.clone());
+        if records.contains_key(key) && in_canvas_order.insert(key.clone()) {
+            roots.push(key.clone());
         } else if !key.is_empty() {
             report.push(
                 RecoveryIssue::new(
@@ -2130,10 +2133,14 @@ fn salvage_order(
     }
     let mut missing_top: Vec<_> = records
         .iter()
-        .filter(|(key, rec)| !seen.contains(*key) && rec.parent.is_none())
-        .map(|(key, _)| key.clone())
+        .filter(|(key, rec)| !in_canvas_order.contains(*key) && rec.parent.is_none())
+        .map(|(key, rec)| (rec.z, key.clone()))
         .collect();
-    missing_top.sort();
+    if v3 {
+        missing_top.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    } else {
+        missing_top.sort_by(|a, b| a.1.cmp(&b.1));
+    }
     if !missing_top.is_empty() && !canvas_order.is_empty() {
         report.push(RecoveryIssue::new(
             "order_appended",
@@ -2143,20 +2150,87 @@ fn salvage_order(
             ),
         ));
     }
-    order.extend(missing_top);
-    let mut missing_children: Vec<_> = records
-        .keys()
-        .filter(|key| !seen.contains(*key) && !order.contains(*key))
-        .cloned()
+    roots.extend(missing_top.into_iter().map(|(_, key)| key));
+
+    let mut kids_by_parent: HashMap<String, Vec<(i32, usize, String)>> = HashMap::new();
+    let mut listed_children: HashMap<String, HashSet<String>> = HashMap::new();
+    for (parent, kids) in children_of {
+        let entry = kids_by_parent.entry(parent.clone()).or_default();
+        let seen_kids = listed_children.entry(parent.clone()).or_default();
+        for (index, child) in kids.iter().enumerate() {
+            if let Some(rec) = records.get(child)
+                && seen_kids.insert(child.clone())
+            {
+                entry.push((rec.z, index, child.clone()));
+            }
+        }
+    }
+    for (key, rec) in records {
+        if let Some(parent) = &rec.parent {
+            let seen_kids = listed_children.entry(parent.clone()).or_default();
+            if seen_kids.insert(key.clone()) {
+                kids_by_parent
+                    .entry(parent.clone())
+                    .or_default()
+                    .push((rec.z, usize::MAX, key.clone()));
+            }
+        }
+    }
+    for kids in kids_by_parent.values_mut() {
+        kids.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+    }
+
+    fn emit(
+        key: &str,
+        in_canvas_order: &HashSet<String>,
+        kids_by_parent: &HashMap<String, Vec<(i32, usize, String)>>,
+        order: &mut Vec<String>,
+        placed: &mut HashSet<String>,
+    ) {
+        if !placed.insert(key.to_string()) {
+            return;
+        }
+        order.push(key.to_string());
+        if let Some(kids) = kids_by_parent.get(key) {
+            for (_, _, child) in kids {
+                // Leave children that are explicitly listed in canvas.order in their
+                // canvas.order slot (e.g. v2 archives).
+                if !in_canvas_order.contains(child) {
+                    emit(child, in_canvas_order, kids_by_parent, order, placed);
+                }
+            }
+        }
+    }
+
+    let mut order = Vec::with_capacity(records.len());
+    let mut placed = HashSet::new();
+    for key in &roots {
+        emit(key, &in_canvas_order, &kids_by_parent, &mut order, &mut placed);
+    }
+
+    let mut remaining: Vec<_> = records
+        .iter()
+        .filter(|(key, _)| !placed.contains(*key))
+        .map(|(key, rec)| (rec.z, key.clone()))
         .collect();
-    missing_children.sort();
-    order.extend(missing_children);
+    if v3 {
+        remaining.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    } else {
+        remaining.sort_by(|a, b| a.1.cmp(&b.1));
+    }
+    for (_, key) in remaining {
+        emit(&key, &in_canvas_order, &kids_by_parent, &mut order, &mut placed);
+    }
+
     if order.is_empty() {
         let mut keys: Vec<_> = records.keys().cloned().collect();
         keys.sort();
         return keys;
     }
-    let _ = v3;
     order
 }
 
@@ -2461,4 +2535,86 @@ fn v2_meta(manifest: &V2Manifest) -> Option<DocumentMeta> {
 #[allow(dead_code)]
 fn _keep_size_helpers(value: f32) -> f32 {
     usable_size(value, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::Group;
+
+    fn pending(key: &str, parent: Option<&str>, z: i32) -> Pending {
+        Pending {
+            key: key.to_string(),
+            stable_key: key.to_string(),
+            name: key.to_string(),
+            original_name: String::new(),
+            parent: parent.map(str::to_string),
+            z,
+            transform: Transform2D::IDENTITY,
+            payload: Payload::Group(Group::new(10.0, 10.0)),
+            preview_cache: None,
+            meta: BTreeMap::new(),
+            missing_asset: None,
+            doc_asset: None,
+            asset_aliases: Vec::new(),
+            flow_ends: None,
+            place_beside: false,
+        }
+    }
+
+    #[test]
+    fn salvage_order_preserves_group_child_z_order_over_key_order() {
+        let mut records = HashMap::new();
+        records.insert("group".into(), pending("group", None, 41));
+        // Keys sort alphabetically as: k_a_front < k_b_mid < k_c_back,
+        // while saved z-order is reversed: k_c_back (40) < k_b_mid (42) < k_a_front (43).
+        records.insert("k_c_back".into(), pending("k_c_back", Some("group"), 40));
+        records.insert("k_b_mid".into(), pending("k_b_mid", Some("group"), 42));
+        records.insert("k_a_front".into(), pending("k_a_front", Some("group"), 43));
+
+        let mut children_of = HashMap::new();
+        children_of.insert(
+            "group".into(),
+            vec!["k_c_back".into(), "k_b_mid".into(), "k_a_front".into()],
+        );
+        let canvas_order = vec!["group".into()];
+        let mut report = RecoveryReport::default();
+
+        let order = salvage_order(&canvas_order, &records, &children_of, &mut report, true);
+        assert_eq!(order, vec!["group", "k_c_back", "k_b_mid", "k_a_front"]);
+    }
+
+    #[test]
+    fn salvage_order_breaks_child_z_ties_by_children_array_index() {
+        let mut records = HashMap::new();
+        records.insert("group".into(), pending("group", None, 1));
+        records.insert("k_a_second".into(), pending("k_a_second", Some("group"), 10));
+        records.insert("k_z_first".into(), pending("k_z_first", Some("group"), 10));
+
+        let mut children_of = HashMap::new();
+        children_of.insert(
+            "group".into(),
+            vec!["k_z_first".into(), "k_a_second".into()],
+        );
+        let canvas_order = vec!["group".into()];
+        let mut report = RecoveryReport::default();
+
+        let order = salvage_order(&canvas_order, &records, &children_of, &mut report, true);
+        assert_eq!(order, vec!["group", "k_z_first", "k_a_second"]);
+    }
+
+    #[test]
+    fn salvage_order_sorts_unlisted_node_group_children_by_z() {
+        let mut records = HashMap::new();
+        records.insert("node_group".into(), pending("node_group", None, 5));
+        records.insert("k_a_top".into(), pending("k_a_top", Some("node_group"), 9));
+        records.insert("k_z_bottom".into(), pending("k_z_bottom", Some("node_group"), 6));
+
+        let children_of = HashMap::new();
+        let canvas_order = vec!["node_group".into()];
+        let mut report = RecoveryReport::default();
+
+        let order = salvage_order(&canvas_order, &records, &children_of, &mut report, true);
+        assert_eq!(order, vec!["node_group", "k_z_bottom", "k_a_top"]);
+    }
 }

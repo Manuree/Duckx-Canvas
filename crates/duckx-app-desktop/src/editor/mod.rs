@@ -5,6 +5,7 @@ mod align;
 mod animated_image;
 mod ascii;
 mod bento_clipboard;
+mod camera_motion;
 mod crop;
 mod custom_png_ui;
 mod custom_svg_actions;
@@ -24,6 +25,7 @@ mod helpers;
 mod image_save;
 mod inline_edit;
 mod interaction;
+mod live_bridge;
 mod media_import;
 mod menu_styles;
 mod models_plugins;
@@ -39,8 +41,12 @@ mod path_transform;
 mod package_recovery;
 mod pip;
 mod place_search;
+mod plugin_hooks;
+mod plugin_io;
 mod plugin_objects;
+mod plugin_scripts;
 mod plugin_tools;
+mod plugin_ui;
 mod python_executor;
 pub(crate) mod rasterize;
 mod rect_from_bounds;
@@ -1178,6 +1184,10 @@ pub struct Editor {
     text_extract: text_extract::TextExtractRuntime,
     plugin_tools: plugin_tools::PluginToolRuntime,
     plugin_objects: plugin_objects::PluginObjectsRuntime,
+    plugin_scripts: plugin_scripts::PluginScriptRuntime,
+    plugin_hooks: plugin_hooks::PluginHooksRuntime,
+    plugin_io: plugin_io::PluginIoRuntime,
+    plugin_ui: plugin_ui::PluginUiRuntime,
     image_saves: image_save::ImageSaveRuntime,
     pub(crate) focus: FocusHandle,
     pub(crate) doc_io: DocumentIoState,
@@ -1232,6 +1242,8 @@ pub struct Editor {
     pub(crate) group_layers: group_layers::GroupLayersState,
     pub(crate) package_recovery: package_recovery::PackageRecoveryState,
     pub(crate) node_group_ui: node_group_ui::NodeGroupUiState,
+    pub(crate) camera_motion: camera_motion::CameraMotionState,
+    pub(crate) live_bridge: live_bridge::LiveBridgeState,
     pub(crate) render_sync: RenderSyncCache,
 }
 
@@ -1269,6 +1281,10 @@ impl Editor {
             text_extract: text_extract::TextExtractRuntime::default(),
             plugin_tools: plugin_tools::PluginToolRuntime::default(),
             plugin_objects: plugin_objects::PluginObjectsRuntime::default(),
+            plugin_scripts: plugin_scripts::PluginScriptRuntime::default(),
+            plugin_hooks: plugin_hooks::PluginHooksRuntime::default(),
+            plugin_io: plugin_io::PluginIoRuntime::default(),
+            plugin_ui: plugin_ui::PluginUiRuntime::default(),
             image_saves: image_save::ImageSaveRuntime::default(),
             focus: cx.focus_handle(),
             doc_io: DocumentIoState::new(initial_path),
@@ -1312,10 +1328,13 @@ impl Editor {
             group_layers: group_layers::GroupLayersState::new(cx.focus_handle()),
             package_recovery: package_recovery::PackageRecoveryState::default(),
             node_group_ui: node_group_ui::NodeGroupUiState::default(),
+            camera_motion: camera_motion::CameraMotionState::new(),
+            live_bridge: live_bridge::LiveBridgeState::new(),
             render_sync: RenderSyncCache::default(),
         };
         editor.register_close_handler(window, cx);
         editor.register_window_activation_handler(window, cx);
+        editor.start_live_bridge(cx);
         editor.start_startup_update_check(cx);
         if editor.ai.plugin_schemas_stale() {
             editor.spawn_plugin_schema_sync(None, cx);
@@ -1523,6 +1542,7 @@ impl Editor {
     }
 
     pub(crate) fn close_transient_popovers(&mut self) {
+        self.plugin_ui.close_popovers();
         self.picker = None;
         self.stroke_dash_open = None;
         self.text_bar.close_popovers();
@@ -1586,6 +1606,10 @@ impl Editor {
         self.cancel_text_extractions();
         self.cancel_plugin_tools();
         self.plugin_objects.reset();
+        self.plugin_scripts.reset();
+        self.plugin_hooks.reset();
+        self.plugin_io.reset();
+        self.plugin_ui.reset();
         self.text_translate.reset();
         self.snap.reset();
         self.group_layers.reset();
@@ -1598,6 +1622,8 @@ impl Editor {
         self.render_sync.reset();
         self.images.invalidate_sync_cache();
         self.animated.reset();
+        self.camera_motion.reset();
+        self.live_bridge.clear_document_state();
         self.custom_svg.reset_transient();
         self.custom_png.reset_transient();
         self.emoji.reset_transient();
@@ -1624,6 +1650,7 @@ impl Editor {
 
     fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.frame_join_epoch = self.frame_join_epoch.wrapping_add(1);
+        self.live_bridge.flush_playback();
         self.cancel_flips();
         self.cancel_crop();
         self.scheduled.close_popovers();
@@ -1663,6 +1690,7 @@ impl Editor {
 
     fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.frame_join_epoch = self.frame_join_epoch.wrapping_add(1);
+        self.live_bridge.flush_playback();
         self.cancel_flips();
         self.cancel_crop();
         self.scheduled.close_popovers();
@@ -1930,8 +1958,11 @@ impl Editor {
                 self.cancel_text_translation_task(task_id);
                 self.cancel_text_extraction_task(task_id);
                 self.cancel_plugin_tool_task(task_id);
+                self.plugin_scripts.cancel_task(task_id);
             }
-            TaskKind::ImageImport | TaskKind::DocumentIo => {}
+            TaskKind::ImageImport | TaskKind::DocumentIo => {
+                self.plugin_io.cancel_task(task_id);
+            }
         }
         self.request_task_pump(cx);
         cx.notify();

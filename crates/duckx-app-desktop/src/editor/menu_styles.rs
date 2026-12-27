@@ -685,7 +685,7 @@ impl Editor {
                 (aabb.min.x + aabb.max.x) * 0.5,
                 (aabb.min.y + aabb.max.y) * 0.5,
             );
-            self.session.context_mut().viewport_mut().set_pan(center);
+            self.animate_camera_to(Some(center), None, cx);
         }
         self.session.select_only(id);
         self.set_tool("select", window, cx);
@@ -835,6 +835,83 @@ impl Editor {
     }
 
     pub(super) fn on_menu_select(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(exporter_id) = id.strip_prefix("plugin_export:") {
+            self.menu = None;
+            if let Some(exp) = self
+                .ai
+                .plugin_exporters
+                .iter()
+                .find(|e| e.id == exporter_id)
+                .cloned()
+            {
+                let ext = exp
+                    .extensions
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "out".to_string());
+                let start_dir = self
+                    .doc_io
+                    .path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let suggested = format!("export.{ext}");
+                let exp_clone = exp.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let Ok(rx) = cx.update(|_, cx| cx.prompt_for_new_path(&start_dir, Some(&suggested))) else {
+                        return;
+                    };
+                    let mut chosen = match picker_outcome(rx.await) {
+                        PickerOutcome::Picked(p) => p,
+                        PickerOutcome::Cancelled => return,
+                        PickerOutcome::Failed(m) => {
+                            let _ = this.update(cx, |this, cx| this.report_picker_error(m, cx));
+                            return;
+                        }
+                    };
+                    if chosen.extension().is_none() {
+                        chosen.set_extension(&ext);
+                    }
+                    let _ = this.update(cx, |this, cx| {
+                        this.start_plugin_export(chosen, exp_clone, None, cx);
+                    });
+                })
+                .detach();
+            }
+            return;
+        }
+        if let Some(ui_menu_id) = id.strip_prefix("plugin_ui_menu:") {
+            self.menu = None;
+            let selected_keys: Vec<String> = self
+                .session
+                .selection()
+                .iter()
+                .filter_map(|oid| {
+                    self.session
+                        .document()
+                        .object(oid)
+                        .map(|o| o.key().to_string())
+                })
+                .collect();
+            self.dispatch_plugin_ui_event(
+                ui_menu_id,
+                serde_json::json!({ "action_id": ui_menu_id, "target_keys": selected_keys }),
+                Some(window),
+                cx,
+            );
+            return;
+        }
+        if let Some(panel_id) = id.strip_prefix("plugin_panel_toggle:") {
+            self.menu = None;
+            self.toggle_plugin_panel(panel_id, cx);
+            return;
+        }
+        if let Some(script_id) = id.strip_prefix("plugin_script:") {
+            self.menu = None;
+            self.run_plugin_script(script_id, serde_json::json!({}), window, cx);
+            return;
+        }
         if let Some(tool_id) = id.strip_prefix("plugin_tool:") {
             if let Some(target) = self.menu.take().and_then(|m| m.target) {
                 self.start_plugin_tool(target, tool_id, window, cx);
@@ -1399,7 +1476,94 @@ impl Editor {
                 );
             }
             push_section(&mut empty_items, paste_sec);
-            return empty_items;
+            if !self.ai.plugin_scripts.is_empty() {
+                let script_items: Vec<ContextMenuItem> = self
+                    .ai
+                    .plugin_scripts
+                    .iter()
+                    .map(|s| {
+                        ContextMenuItem::action(
+                            format!("plugin_script:{}", s.id),
+                            s.title.clone(),
+                        )
+                        .with_icon("script")
+                    })
+                    .collect();
+                push_section(
+                    &mut empty_items,
+                    vec![
+                        ContextMenuItem::action("plugin_scripts", "Add-on Scripts")
+                            .with_icon("script")
+                            .with_submenu(script_items),
+                    ],
+                );
+            }
+                if !self.ai.plugin_ui.context_menu_items.is_empty() {
+                let ui_items: Vec<ContextMenuItem> = self
+                    .ai
+                    .plugin_ui
+                    .context_menu_items
+                    .iter()
+                    .filter(|m| m.target == "canvas" || m.target == "*")
+                    .map(|m| {
+                        ContextMenuItem::action(
+                            format!("plugin_ui_menu:{}", m.id),
+                            m.label.clone(),
+                        )
+                        .with_icon(m.icon.as_deref().unwrap_or("puzzle"))
+                    })
+                    .collect();
+                if !ui_items.is_empty() {
+                    push_section(&mut empty_items, ui_items);
+                }
+            }
+            if !self.ai.plugin_ui.panels.is_empty() {
+                let panel_items: Vec<ContextMenuItem> = self
+                    .ai
+                    .plugin_ui
+                    .panels
+                    .iter()
+                    .map(|p| {
+                        ContextMenuItem::action(
+                            format!("plugin_panel_toggle:{}", p.id),
+                            p.title.clone(),
+                        )
+                        .with_icon(p.icon.clone())
+                    })
+                    .collect();
+                push_section(
+                    &mut empty_items,
+                    vec![
+                        ContextMenuItem::action("plugin_panels", "Add-on Panels")
+                            .with_icon("layout-sidebar-right")
+                            .with_submenu(panel_items),
+                    ],
+                );
+            }
+            if !self.ai.plugin_exporters.is_empty() {
+            let exp_items: Vec<ContextMenuItem> = self
+                .ai
+                .plugin_exporters
+                .iter()
+                .map(|e| {
+                    let ext = e.extensions.first().map(String::as_str).unwrap_or("out");
+                    ContextMenuItem::action(
+                        format!("plugin_export:{}", e.id),
+                        format!("{} (.{ext})", e.title),
+                    )
+                    .with_icon("file-export")
+                })
+                .collect();
+            push_section(
+                &mut empty_items,
+                vec![
+                    ContextMenuItem::action("plugin_exports", "Export via Add-on")
+                        .with_icon("file-export")
+                        .with_submenu(exp_items),
+                ],
+            );
+        }
+        return empty_items;
         };
 
         let document = self.session.document();

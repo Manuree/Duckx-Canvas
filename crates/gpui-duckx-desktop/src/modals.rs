@@ -9,11 +9,12 @@ use gpui::{
 };
 use gpui_duckx_primitives::{
     Badge, Button, Column, Divider, Frame, Icon, Modal, ModalBackdrop, ModalGeometry, NumberInput,
-    Row, Scrollbar, SegmentedControl, SegmentedOption, SurfaceKind, Switch, Text, TextInput,
+    Row, Scrollbar, SegmentedControl, SegmentedOption, Slider, SurfaceKind, Switch, Text, TextInput,
     resolve_theme, to_hsla,
 };
 use gpui_duckx_theme::{
-    Color, Density, FrameTier, GridStyle, MotionPreference, Theme, TokenValue, layout,
+    Color, DEFAULT_CAMERA_SMOOTHNESS, Density, FrameTier, GridStyle, MotionPreference, Theme,
+    TokenValue, layout,
 };
 
 use crate::ai_providers::{
@@ -117,6 +118,7 @@ pub struct SettingsModalProps {
     pub panel_opacity: f32,
     pub bento_gap: f32,
     pub motion_preference: MotionPreference,
+    pub camera_smoothness: f32,
     pub ai_providers: AiProvidersProps,
     pub models_plugins: ModelsPluginsProps,
     pub accent_picker_open: bool,
@@ -136,6 +138,7 @@ impl Default for SettingsModalProps {
             panel_opacity: 0.85,
             bento_gap: layout::CANVAS_BENTO_GAP,
             motion_preference: MotionPreference::System,
+            camera_smoothness: DEFAULT_CAMERA_SMOOTHNESS,
             ai_providers: AiProvidersProps::default(),
             models_plugins: ModelsPluginsProps::default(),
             accent_picker_open: false,
@@ -174,6 +177,7 @@ pub struct SettingsModal {
     on_panel_opacity: Option<FloatCallback>,
     on_bento_gap: Option<FloatCallback>,
     on_motion_preference: Option<MotionPreferenceCallback>,
+    on_camera_smoothness: Option<FloatCallback>,
     on_accent_change: Option<ColorCallback>,
     on_toggle_accent_picker: Option<ActionCallback>,
     on_theme_event: Option<ThemeEventCallback>,
@@ -211,6 +215,7 @@ impl SettingsModal {
             on_panel_opacity: None,
             on_bento_gap: None,
             on_motion_preference: None,
+            on_camera_smoothness: None,
             on_accent_change: None,
             on_toggle_accent_picker: None,
             on_theme_event: None,
@@ -299,6 +304,14 @@ impl SettingsModal {
         cb: impl Fn(MotionPreference, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_motion_preference = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_camera_smoothness(
+        mut self,
+        cb: impl Fn(f32, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_camera_smoothness = Some(Rc::new(cb));
         self
     }
 
@@ -611,6 +624,19 @@ fn general_section_header(
         )
 }
 
+fn camera_smoothness_feel_label(smoothness: f32) -> &'static str {
+    let v = smoothness.clamp(0.0, 1.0);
+    if v <= 0.005 {
+        "Instant"
+    } else if v <= 0.35 {
+        "Snappy"
+    } else if v <= 0.70 {
+        "Smooth"
+    } else {
+        "Cinematic"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_general_tab(
     props: &SettingsModalProps,
@@ -620,6 +646,7 @@ fn render_general_tab(
     on_toggle_topbar_recent: Option<BoolCallback>,
     on_bento_gap: Option<FloatCallback>,
     on_motion_preference: Option<MotionPreferenceCallback>,
+    on_camera_smoothness: Option<FloatCallback>,
     theme: &Theme,
     density: Density,
 ) -> AnyElement {
@@ -769,6 +796,25 @@ fn render_general_tab(
         });
     }
 
+    let smoothness = props.camera_smoothness.clamp(0.0, 1.0);
+    let mut smoothness_slider = Slider::new(
+        "set-camera-smoothness",
+        (smoothness * 100.0).round(),
+        0.0..=100.0,
+    )
+    .label(camera_smoothness_feel_label(smoothness))
+    .unit("%")
+    .precision(0)
+    .width(px(200.0))
+    .disabled(props.motion_preference == MotionPreference::Reduced)
+    .theme(theme.clone())
+    .density(density);
+    if let Some(cb) = on_camera_smoothness {
+        smoothness_slider = smoothness_slider.on_change(move |pct, w, cx| {
+            cb((pct.round() / 100.0).clamp(0.0, 1.0), w, cx);
+        });
+    }
+
     let motion_card = Frame::medium()
         .surface(SurfaceKind::Field)
         .bordered(true)
@@ -804,6 +850,34 @@ fn render_general_tab(
                         ),
                 )
                 .child(motion_control),
+        )
+        .child(Divider::horizontal().theme(theme.clone()))
+        .child(
+            Row::new()
+                .fill()
+                .wrap()
+                .gap_small()
+                .justify_between()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            Text::new("Camera Smoothness")
+                                .md()
+                                .primary()
+                                .theme(theme.clone()),
+                        )
+                        .child(
+                            Text::new("Spring glide for Bookmarks, Assets focus, and AI follow")
+                                .xs()
+                                .muted()
+                                .theme(theme.clone()),
+                        ),
+                )
+                .child(smoothness_slider),
         );
 
     Column::new()
@@ -917,6 +991,7 @@ impl RenderOnce for SettingsModal {
                         self.on_toggle_topbar_recent,
                         self.on_bento_gap,
                         self.on_motion_preference,
+                        self.on_camera_smoothness,
                         &theme,
                         density,
                     ),
@@ -1361,6 +1436,7 @@ impl RenderOnce for AssetsPanel {
         let small_r = px(theme.frame.radius(FrameTier::Small));
         let row_gap = px(theme.frame.gap(FrameTier::Small));
         let hover_bg = to_hsla(theme.button_hover_bg());
+        let hover_border = to_hsla(theme.button.border_hover);
         let selected_bg = to_hsla(theme.button_active_bg());
 
         let mut tabs = SegmentedControl::new(
@@ -1481,9 +1557,11 @@ impl RenderOnce for AssetsPanel {
                         .items_center()
                         .gap(row_gap)
                         .rounded(small_r)
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .when(selected, |el| el.bg(selected_bg))
                         .cursor_pointer()
-                        .hover(move |style| style.bg(hover_bg))
+                        .hover(move |style| style.bg(hover_bg).border_color(hover_border))
                         .when_some(cb, |el, f| {
                             el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 cx.stop_propagation();

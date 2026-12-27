@@ -14,6 +14,9 @@ gpui-duckx.workspace = true
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
+# Temporary: route `icu_provider` debug warnings through `log` so `env_logger` can silence
+# `No segmentation model for complex script: Thai` until upstream `zed-industries/gpui` fixes line wrapping.
+icu_provider = { version = "2", default-features = false, features = ["logging"] }
 
 # Linux needs real windowing backends; gpui_platform enables none by default
 # (the app would fall back to the headless client and fail to open a window).

@@ -796,7 +796,13 @@ fn push_draw_as_svg_paths(
 
 /// Exports one or more `(VectorPath, Transform2D)` items as a standalone SVG document.
 pub fn vector_paths_to_svg(items: &[(VectorPath, Transform2D)]) -> String {
-    vector_paths_to_svg_with_options(items, 0.0, None).svg
+    vector_paths_to_svg_output(items).svg
+}
+
+/// Exports one or more `(VectorPath, Transform2D)` items as an SVG document along with
+/// the exact `viewBox` width and height so consumers avoid aspect-ratio distortion.
+pub fn vector_paths_to_svg_output(items: &[(VectorPath, Transform2D)]) -> SvgExportOutput {
+    vector_paths_to_svg_with_options(items, 0.0, None)
 }
 
 fn vector_paths_to_svg_with_options(

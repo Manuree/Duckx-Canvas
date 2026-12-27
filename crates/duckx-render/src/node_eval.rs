@@ -462,12 +462,13 @@ fn capture_outline_path(
     } else {
         Transform2D::IDENTITY
     };
-    let imported = crate::text_outline::text_to_vector_in_world_opts(
+    let imported = crate::text_outline::text_to_vector_in_world_with_options(
         &text,
         transform,
         "Google Sans",
         extra_fonts,
         split_by_color,
+        true,
     )?;
     let fallback_fill = Rgba::new(0.25, 0.26, 0.30, 1.0);
     let items: Vec<RasterItem> = imported

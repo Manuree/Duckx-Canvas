@@ -1724,6 +1724,7 @@ impl Editor {
                     .unwrap_or_else(|| "Connect a Text source".to_string());
                 let v_split = view.clone();
                 let v_place = view.clone();
+                let v_place_svg = view.clone();
                 card = card
                     .child(NodeField::display("status", status).label("Status"))
                     .child(
@@ -1743,14 +1744,28 @@ impl Editor {
                             }),
                     )
                     .child(
-                        NodeField::button("place-outlines", "Place Outlines")
-                            .icon("vector-bezier")
-                            .tooltip("Place generated outline paths onto the canvas")
-                            .on_click(move |_, cx| {
-                                v_place.update(cx, |this, cx| {
-                                    this.place_outline_from_node(obj_id, cx);
-                                });
-                            }),
+                        NodeField::row("place-actions")
+                            .child(
+                                NodeField::button("place-outlines", "Place Outlines")
+                                    .icon("vector-bezier")
+                                    .tooltip("Place generated outline paths onto the canvas")
+                                    .on_click(move |_, cx| {
+                                        v_place.update(cx, |this, cx| {
+                                            this.place_outline_from_node(obj_id, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                NodeField::button("place-svg-object", "Place SVG Object")
+                                    .icon("vector")
+                                    .tooltip("Place generated SVG object onto the canvas · Shift+Click connects socket")
+                                    .on_click(move |window, cx| {
+                                        let connect = window.modifiers().shift;
+                                        v_place_svg.update(cx, |this, cx| {
+                                            this.place_svg_from_node(obj_id, connect, cx);
+                                        });
+                                    }),
+                            ),
                     );
             }
             NodeParams::DepthOfField {

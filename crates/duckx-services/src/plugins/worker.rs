@@ -17,7 +17,8 @@ use duckx_core::AppPaths;
 use serde::{Deserialize, Serialize};
 
 use super::manifest::{
-    InstalledPlugin, PluginConfig, PluginError, PluginNodeSchema, PluginObjectSchema,
+    InstalledPlugin, PluginConfig, PluginError, PluginEventHookSchema, PluginExporterSchema,
+    PluginImporterSchema, PluginNodeSchema, PluginObjectSchema, PluginScriptSchema,
     PluginToolSchema,
 };
 
@@ -185,6 +186,25 @@ pub struct SyncPluginsResponse {
     pub tools: Vec<PluginToolSchema>,
     #[serde(default)]
     pub objects: Vec<PluginObjectSchema>,
+    #[serde(default)]
+    pub scripts: Vec<PluginScriptSchema>,
+    #[serde(default)]
+    pub event_hooks: Vec<PluginEventHookSchema>,
+    #[serde(default)]
+    pub importers: Vec<PluginImporterSchema>,
+    #[serde(default)]
+    pub exporters: Vec<PluginExporterSchema>,
+    #[serde(default)]
+    pub ui: super::ui_schema::PluginUiExtensionBundle,
+}
+
+/// Output from executing a `duckx.Script`, `duckx.Tool` with commands, event hook, or UI event.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct ScriptExecResult {
+    #[serde(default)]
+    pub outputs: serde_json::Value,
+    #[serde(default)]
+    pub commands: Vec<serde_json::Value>,
 }
 
 /// One warm cached model entry reported by `GET /v1/models/loaded`.
@@ -501,6 +521,89 @@ impl PythonWorker {
         self.execute_inner("object", type_id, inputs, params, cancel_flag, on_event)
     }
 
+    /// Executes a registered `duckx.Script` subclass with a read-only `doc_snapshot`, returning
+    /// both its JSON outputs and any queued `duckx_core::Command` objects.
+    pub fn execute_script<F>(
+        &self,
+        script_id: &str,
+        doc_snapshot: serde_json::Value,
+        inputs: serde_json::Value,
+        params: serde_json::Value,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        on_event: F,
+    ) -> Result<ScriptExecResult, PluginError>
+    where
+        F: FnMut(WorkerEvent),
+    {
+        self.execute_with_doc(
+            "script",
+            script_id,
+            inputs,
+            params,
+            Some(doc_snapshot),
+            cancel_flag,
+            on_event,
+        )
+    }
+
+    /// Executes a registered `addon.on_event` hook with a batch of `SessionEventDto`s.
+    pub fn execute_event_hook<F>(
+        &self,
+        hook_id: &str,
+        events: &[duckx_core::SessionEventDto],
+        doc_snapshot: serde_json::Value,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        on_event: F,
+    ) -> Result<ScriptExecResult, PluginError>
+    where
+        F: FnMut(WorkerEvent),
+    {
+        let first = events
+            .first()
+            .map(|e| serde_json::to_value(e).unwrap_or_default())
+            .unwrap_or(serde_json::Value::Null);
+        let inputs = serde_json::json!({
+            "event": first,
+            "events": events,
+        });
+        self.execute_with_doc(
+            "event_hook",
+            hook_id,
+            inputs,
+            serde_json::json!({}),
+            Some(doc_snapshot),
+            cancel_flag,
+            on_event,
+        )
+    }
+
+    /// Executes any plugin target with an optional `doc_snapshot`, returning both `outputs`
+    /// and any `commands` accumulated via `ctx.exec(...)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_with_doc<F>(
+        &self,
+        kind: &str,
+        target_id: &str,
+        inputs: serde_json::Value,
+        params: serde_json::Value,
+        doc_snapshot: Option<serde_json::Value>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        on_event: F,
+    ) -> Result<ScriptExecResult, PluginError>
+    where
+        F: FnMut(WorkerEvent),
+    {
+        self.execute_inner_full(
+            kind,
+            target_id,
+            inputs,
+            params,
+            doc_snapshot,
+            cancel_flag,
+            on_event,
+        )
+    }
+
     fn execute_inner<F>(
         &self,
         kind: &str,
@@ -508,8 +611,26 @@ impl PythonWorker {
         inputs: serde_json::Value,
         params: serde_json::Value,
         cancel_flag: Option<Arc<AtomicBool>>,
-        mut on_event: F,
+        on_event: F,
     ) -> Result<serde_json::Value, PluginError>
+    where
+        F: FnMut(WorkerEvent),
+    {
+        self.execute_inner_full(kind, target_id, inputs, params, None, cancel_flag, on_event)
+            .map(|r| r.outputs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_inner_full<F>(
+        &self,
+        kind: &str,
+        target_id: &str,
+        inputs: serde_json::Value,
+        params: serde_json::Value,
+        doc_snapshot: Option<serde_json::Value>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        mut on_event: F,
+    ) -> Result<ScriptExecResult, PluginError>
     where
         F: FnMut(WorkerEvent),
     {
@@ -550,13 +671,16 @@ impl PythonWorker {
             });
         }
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "kind": kind,
             "target_id": target_id,
             "job_id": job_id,
             "inputs": inputs,
             "params": params,
         });
+        if let (Some(doc), Some(obj)) = (doc_snapshot, payload.as_object_mut()) {
+            obj.insert("doc_snapshot".to_string(), doc);
+        }
 
         let payload_bytes = serde_json::to_vec(&payload)
             .map_err(|e| PluginError::Worker(format!("Failed serializing execute payload: {e}")))?;
@@ -589,7 +713,7 @@ impl PythonWorker {
 
         let mut reader = BufReader::new(resp);
         let mut line = String::new();
-        let mut final_result: Option<Result<serde_json::Value, PluginError>> = None;
+        let mut final_result: Option<Result<ScriptExecResult, PluginError>> = None;
 
         loop {
             line.clear();
@@ -633,10 +757,16 @@ impl PythonWorker {
                     }
                 }
                 "result" => {
-                    final_result = Some(Ok(ev
+                    let outputs = ev
                         .get("outputs")
                         .cloned()
-                        .unwrap_or_else(|| serde_json::json!({}))));
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    let commands = ev
+                        .get("commands")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    final_result = Some(Ok(ScriptExecResult { outputs, commands }));
                 }
                 "cancelled" => {
                     final_result = Some(Err(PluginError::Cancelled));

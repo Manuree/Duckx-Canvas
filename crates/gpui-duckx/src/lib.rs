@@ -28,7 +28,8 @@ pub use gpui_duckx_theme as theme;
 pub use gpui_duckx_theme::scale::layout as chrome_layout;
 pub use gpui_duckx_theme::{
     ACCENT_PALETTE, AppConfig, Appearance, CatalogIssue, Color, ColorFill, ColorParseError,
-    ControlSizes, Density, Elevation, FrameRuleInputs, FrameSpec, FrameTier, FrameTokens,
+    ControlSizes, DEFAULT_CAMERA_SMOOTHNESS, Density, Elevation, FrameRuleInputs, FrameSpec,
+    FrameTier, FrameTokens,
     FrameViolation, GradientStop, GridStyle, LinearGradient, LoadWarning, MAX_GRADIENT_STOPS,
     MIN_GRADIENT_STOPS, MONO_FONT_FAMILY, Motion, MotionDuration, MotionPreference, NodeTokens,
     ShadowSpec, SocketColors, SocketStackTokens,
@@ -36,7 +37,8 @@ pub use gpui_duckx_theme::{
     ThemeSource, ThemeSwatches, TokenInfo, TokenKind, TokenValue, UI_FONT_FAMILY, UserColorPalette,
     VectorAxisColors, accent_palette, builtin_presets, builtin_themes_dir, is_builtin_gradient,
     is_builtin_palette_color, load_theme_file, normalize_palette_color, parse_theme,
-    preset_gradients, same_palette_color, sanitize_custom_colors, sanitize_custom_gradients,
+    preset_gradients, same_palette_color, sanitize_camera_smoothness, sanitize_custom_colors,
+    sanitize_custom_gradients,
     save_theme_file, slugify_theme_name, to_json_string, token_info,
 };
 
@@ -100,7 +102,9 @@ pub use gpui_duckx_desktop::{
     ObjectBarBadge, ObjectBarButton, ObjectBarColor, ObjectBarCustom, ObjectBarDropdown,
     ObjectBarFollow, ObjectBarFollowLayout, ObjectBarGroup, ObjectBarItem, ObjectBarNumber,
     ObjectBarPlacement, ObjectBarPopover, ObjectBarProps, ObjectBarSlider, ObjectBarText,
-    OpenDocumentModal, PointerButton, ProcessItem, ProcessManager, ProcessStatus,
+    OpenDocumentModal, PluginFloatingPanelProps, PluginFormModalProps, PluginUiEvent,
+    PluginUiEventCallback, PluginUiWidgetProps, PointerButton, ProcessItem, ProcessManager,
+    ProcessStatus,
     RecentDocumentEntry, SCHEDULED_COLLAPSED_ZOOM_THRESHOLD, ScaleHandle, ScheduledBarLayout,
     ScheduledTaskRowLayout, ScheduledTasksHitZone, ScheduledTasksLayout, SelectionHandle,
     SelectionMarquee, SelectionOverlay, SettingsAboutProps, SettingsModal, SettingsModalProps,
@@ -115,7 +119,8 @@ pub use gpui_duckx_desktop::{
     clamp_range_min, clamped_content_size, clamped_image_bounds, compute_object_bar_follow_layout,
     copy_files_list_window, default_shortcuts, dialog_buttons_for_prompt, dialog_level_for_prompt, flow_pin_origin,
     highlight_code_line, hit_test_shapes, install_dialog_prompts, markdown_blocks,
-    paint_clamped_image, paint_clamped_image_frame, parse_inline_markdown_runs, socket_picker_at_cursor, socket_picker_height,
+    paint_clamped_image, paint_clamped_image_frame, parse_inline_markdown_runs,
+    plugin_floating_panel, plugin_form_modal, socket_picker_at_cursor, socket_picker_height,
     socket_picker_position, socket_stack_bounds, socket_stack_bounds_with_width, socket_stack_size,
     socket_stack_size_with_width, socket_wire_anchor, socket_wire_anchor_by_key,
     socket_wire_anchor_by_key_with_width, socket_wire_anchor_with_width, wire_bezier_controls,
@@ -145,7 +150,7 @@ pub mod prelude {
     pub use crate::{
         AppConfig, Appearance, Axis, Badge, Button, ButtonLayout, ButtonSize, ButtonVariant,
         Checkbox, Color, ColorFill, ColorPicker, ColorWheel, Column, Combobox, ControlSizes, CurveEditor, CurveHistogram,
-        DEFAULT_SLIDE_DISTANCE_PX, Density, Dialog,
+        DEFAULT_CAMERA_SMOOTHNESS, DEFAULT_SLIDE_DISTANCE_PX, Density, Dialog,
         DialogButton, DialogButtonRole, DialogLevel, Divider, DividerOrientation, Dropdown,
         DropdownItem, DropdownOption, Elevation, FilesystemAssets, FillPreview, Frame,
         FrameRuleInputs, FrameSpec, FrameTier, FrameTokens, GradientStop, GridStyle, Icon, IconSize,
@@ -167,7 +172,7 @@ pub mod prelude {
         enter_slide_offset, exit_animation, is_builtin_gradient, is_builtin_palette_color,
         is_translucent_color, is_translucent_surface, load_ui_fonts, motion_duration,
         normalize_palette_color, paint_color_fill, paint_linear_gradient, preset_gradients,
-        resolve_theme, same_palette_color, sanitize_custom_colors, sanitize_custom_gradients,
+        resolve_theme, same_palette_color, sanitize_camera_smoothness, sanitize_custom_colors, sanitize_custom_gradients,
         scroll_edge_fade_strengths, scroll_edge_item_opacity,
         scroll_offset_for_thumb_position, set_ui_theme, shadow_from_spec, step_presence_phase,
         sync_system_motion_preference, synced_loop_animation, system_prefers_reduced_motion,

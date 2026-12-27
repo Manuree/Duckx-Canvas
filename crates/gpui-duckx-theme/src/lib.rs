@@ -24,7 +24,9 @@ pub mod tokens;
 
 pub use catalog::{CatalogIssue, ThemeCatalog, ThemeEntry, ThemeSource, slugify_theme_name};
 pub use color::{Color, ColorParseError};
-pub use config::{AppConfig, GridStyle, MotionPreference};
+pub use config::{
+    AppConfig, DEFAULT_CAMERA_SMOOTHNESS, GridStyle, MotionPreference, sanitize_camera_smoothness,
+};
 pub use frame::{FrameRuleInputs, FrameSpec, FrameTier, FrameTokens, FrameViolation};
 pub use gradient::{
     ColorFill, GradientStop, LinearGradient, MAX_GRADIENT_STOPS, MIN_GRADIENT_STOPS,

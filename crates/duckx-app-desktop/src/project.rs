@@ -1,7 +1,7 @@
 //! Project a session into canvas view models. This is the only place that
 //! knows both `duckx-core` types and `gpui-duckx` shape structs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use duckx_core::{
@@ -172,6 +172,8 @@ pub struct DocumentViewState<'a> {
     pub clip_mask_preview: Option<(ObjectId, &'a VectorPath)>,
     /// When `true`, avoids initializing the system font database on the UI thread on cache miss.
     pub defer_text_engine_init: bool,
+    /// Objects temporarily hidden while the Live AI cursor animates toward them.
+    pub hidden_objects: Option<&'a HashSet<ObjectId>>,
 }
 
 impl Default for DocumentViewState<'_> {
@@ -207,6 +209,7 @@ impl Default for DocumentViewState<'_> {
             animated_images: None,
             clip_mask_preview: None,
             defer_text_engine_init: false,
+            hidden_objects: None,
         }
     }
 }
@@ -290,6 +293,9 @@ pub fn project_with_documents(
         }
         if is_clip_mask_object(session.document(), id) {
             // Invisible mask: Tab edits + live bake; do not paint or steal hits.
+            continue;
+        }
+        if docs.hidden_objects.is_some_and(|set| set.contains(&id)) {
             continue;
         }
         if let Some(baked) = docs.clipped_images.and_then(|map| map.get(&id)) {

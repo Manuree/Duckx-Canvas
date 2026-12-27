@@ -3,8 +3,10 @@
 use serde::Serialize;
 
 use crate::ObjectId;
-use crate::data::{Document, NodeKind, NodeParams, Payload, SocketKey, is_clip_group, is_frame};
-use crate::math::Aabb;
+use crate::data::{
+    Document, NodeKind, NodeParams, Payload, Rgba, SocketKey, Text, is_clip_group, is_frame,
+};
+use crate::math::{Aabb, Vec2};
 
 /// Severity level for a [`LintFinding`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -34,6 +36,10 @@ pub enum LintCode {
     MissingAsset,
     OverflowFrame,
     SiblingOverlap,
+    OccludedText,
+    TextOverflow,
+    LowContrast,
+    FlowCrossesObject,
     UnconnectedSink,
     /// Unwired Noise whose width times height is above 2048×2048.
     NoisePixelBudget,
@@ -49,6 +55,10 @@ impl LintCode {
             Self::MissingAsset => "MISSING_ASSET",
             Self::OverflowFrame => "OVERFLOW_FRAME",
             Self::SiblingOverlap => "SIBLING_OVERLAP",
+            Self::OccludedText => "OCCLUDED_TEXT",
+            Self::TextOverflow => "TEXT_OVERFLOW",
+            Self::LowContrast => "LOW_CONTRAST",
+            Self::FlowCrossesObject => "FLOW_CROSSES_OBJECT",
             Self::UnconnectedSink => "UNCONNECTED_SINK",
             Self::NoisePixelBudget => "NOISE_PIXEL_BUDGET",
             Self::FlowDetached => "FLOW_DETACHED",
@@ -75,6 +85,9 @@ pub struct LintOptions {
     pub overlap_tolerance: f32,
     pub check_sibling_overlap: bool,
     pub check_frame_overflow: bool,
+    pub check_text_overflow: bool,
+    pub check_contrast: bool,
+    pub check_flow_crossing: bool,
 }
 
 impl Default for LintOptions {
@@ -83,6 +96,9 @@ impl Default for LintOptions {
             overlap_tolerance: 1.0,
             check_sibling_overlap: true,
             check_frame_overflow: true,
+            check_text_overflow: true,
+            check_contrast: true,
+            check_flow_crossing: true,
         }
     }
 }
@@ -125,13 +141,95 @@ impl LintReport {
         }
         lines.join("\n")
     }
+
+    /// Compact post-exec critique containing only `Error` and `Warning` findings.
+    ///
+    /// Returns `None` when there are zero errors/warnings (0 extra tokens on clean edits;
+    /// advisory `Info` findings remain available in [`Self::summary_text`] and [`Self::findings`]).
+    pub fn critique_text(&self) -> Option<String> {
+        let mut lines = Vec::new();
+        for finding in &self.findings {
+            if !matches!(finding.severity, LintSeverity::Error | LintSeverity::Warning) {
+                continue;
+            }
+            let keys = if finding.keys.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", finding.keys.join(", "))
+            };
+            lines.push(format!(
+                "lint[{}|{}]{}: {}",
+                finding.severity.as_str(),
+                finding.code.as_str(),
+                keys,
+                finding.message
+            ));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
 }
 
 struct LeafItem {
+    id: ObjectId,
     parent: Option<ObjectId>,
     key: String,
     payload: Payload,
     aabb: Aabb,
+    in_clip_group: bool,
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let v = c.clamp(0.0, 1.0);
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(rgb: Rgba) -> f32 {
+    0.2126 * srgb_to_linear(rgb.r) + 0.7152 * srgb_to_linear(rgb.g) + 0.0722 * srgb_to_linear(rgb.b)
+}
+
+fn composite_over(fg: Rgba, bg: Rgba) -> Rgba {
+    let a = fg.a.clamp(0.0, 1.0);
+    Rgba::new(
+        fg.r.clamp(0.0, 1.0) * a + bg.r.clamp(0.0, 1.0) * (1.0 - a),
+        fg.g.clamp(0.0, 1.0) * a + bg.g.clamp(0.0, 1.0) * (1.0 - a),
+        fg.b.clamp(0.0, 1.0) * a + bg.b.clamp(0.0, 1.0) * (1.0 - a),
+        1.0,
+    )
+}
+
+fn contrast_ratio(fg: Rgba, bg: Rgba) -> f32 {
+    let eff_fg = composite_over(fg, bg);
+    let l1 = relative_luminance(eff_fg);
+    let l2 = relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn estimated_wrapped_line_count(text: &Text) -> usize {
+    let inner_w = (text.width - text.padding.max(0.0) * 2.0).max(1.0);
+    let fs = text.font_size.max(1.0);
+    let ls = text.letter_spacing.max(0.0);
+    let mut total = 0usize;
+    for line in text.content.split('\n') {
+        let line_w: f32 = line
+            .chars()
+            .map(|ch| {
+                let adv = if ch.is_ascii() { fs * 0.56 } else { fs * 0.92 };
+                adv + ls
+            })
+            .sum();
+        let wrapped = if line_w <= inner_w {
+            1
+        } else {
+            (line_w / inner_w).ceil().max(1.0) as usize
+        };
+        total += wrapped;
+    }
+    total.max(1)
 }
 
 fn is_aabb_finite(aabb: Aabb) -> bool {
@@ -148,13 +246,31 @@ fn encloses(outer: Aabb, inner: Aabb, tol: f32) -> bool {
         && outer.max.y >= inner.max.y - tol
 }
 
-fn is_intentional_label_overlay(a: &LeafItem, b: &LeafItem, tol: f32) -> bool {
-    let check = |outer: &LeafItem, inner: &LeafItem| {
-        matches!(outer.payload, Payload::Path(_) | Payload::Image(_))
-            && matches!(inner.payload, Payload::Text(_) | Payload::Svg(_))
-            && encloses(outer.aabb, inner.aabb, tol)
-    };
-    check(a, b) || check(b, a)
+/// Directional check: `back` (drawn earlier) is a `Path` or `Image` enclosing `front` (`Text` or `Svg`).
+fn is_intentional_label_overlay(back: &LeafItem, front: &LeafItem, tol: f32) -> bool {
+    matches!(back.payload, Payload::Path(_) | Payload::Image(_))
+        && matches!(front.payload, Payload::Text(_) | Payload::Svg(_))
+        && encloses(back.aabb, front.aabb, tol)
+}
+
+fn ancestor_chain_ids(doc: &Document, start: ObjectId, out: &mut std::collections::HashSet<ObjectId>) {
+    let mut cur = Some(start);
+    while let Some(id) = cur {
+        if !out.insert(id) {
+            break;
+        }
+        cur = doc.object(id).and_then(|o| o.parent());
+    }
+}
+
+fn point_strictly_inside(p: Vec2, aabb: Aabb, tol: f32) -> bool {
+    if aabb.width() <= tol * 2.0 || aabb.height() <= tol * 2.0 {
+        return false;
+    }
+    p.x > aabb.min.x + tol
+        && p.x < aabb.max.x - tol
+        && p.y > aabb.min.y + tol
+        && p.y < aabb.max.y - tol
 }
 
 fn lint_flow(name: &str, key: &str, flow: &crate::data::Flow, findings: &mut Vec<LintFinding>) {
@@ -196,6 +312,7 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
     };
     let mut findings = Vec::new();
     let mut leaves: Vec<LeafItem> = Vec::new();
+    let mut flows: Vec<(ObjectId, String, crate::data::Flow)> = Vec::new();
 
     for id in doc.stack_order() {
         let Some(obj) = doc.object(id) else {
@@ -287,6 +404,32 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
 
         if let Payload::Flow(flow) = &payload {
             lint_flow(obj.name(), &key, flow, &mut findings);
+            if opts.check_flow_crossing {
+                flows.push((id, key.clone(), flow.clone()));
+            }
+        }
+
+        if opts.check_text_overflow
+            && let Payload::Text(t) = &payload
+            && !t.content.trim().is_empty()
+            && t.width.is_finite()
+            && t.height.is_finite()
+        {
+            let lines = estimated_wrapped_line_count(t);
+            let needed_h = Text::height_for_lines(lines, t.line_height, t.padding);
+            if needed_h > t.height + t.line_height * 0.5 {
+                findings.push(LintFinding {
+                    code: LintCode::TextOverflow,
+                    severity: LintSeverity::Warning,
+                    keys: vec![key.clone()],
+                    message: format!(
+                        "Text `{}` needs ~{:.0}px height for {lines} line(s) but box height is {:.0}px",
+                        obj.name(),
+                        needed_h,
+                        t.height
+                    ),
+                });
+            }
         }
 
         if let Payload::Node(node) = &payload
@@ -349,7 +492,7 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
             }
         }
 
-        if opts.check_sibling_overlap
+        if (opts.check_sibling_overlap || opts.check_contrast || opts.check_flow_crossing)
             && let Some(aabb) = aabb_opt
             && !matches!(
                 payload,
@@ -359,35 +502,142 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
                     | Payload::Draw(_)
                     | Payload::Flow(_)
             )
-            && !obj.parent().is_some_and(|p| is_clip_group(doc, p))
         {
             leaves.push(LeafItem {
+                id,
                 parent: obj.parent(),
                 key,
                 payload,
                 aabb,
+                in_clip_group: obj.parent().is_some_and(|p| is_clip_group(doc, p)),
             });
+        }
+    }
+
+    if opts.check_contrast {
+        for i in 0..leaves.len() {
+            let item = &leaves[i];
+            let Payload::Text(t) = &item.payload else {
+                continue;
+            };
+            if t.content.trim().is_empty() || t.color.a < 0.2 {
+                continue;
+            }
+            let bg = if t.fill.a >= 0.5 {
+                Some(t.fill)
+            } else {
+                let path_bg = leaves[..i].iter().rev().find_map(|back| {
+                    if back.parent != item.parent {
+                        return None;
+                    }
+                    let Payload::Path(vp) = &back.payload else {
+                        return None;
+                    };
+                    let fill = vp.fill?;
+                    if fill.a >= 0.5 && encloses(back.aabb, item.aabb, tol) {
+                        Some(fill)
+                    } else {
+                        None
+                    }
+                });
+                path_bg.or_else(|| {
+                    let pid = item.parent?;
+                    match doc.object_payload_ref(pid)? {
+                        Payload::Frame(fr) if fr.fill.a >= 0.5 => Some(fr.fill),
+                        _ => None,
+                    }
+                })
+            };
+            if let Some(bg_col) = bg {
+                let ratio = contrast_ratio(t.color, bg_col);
+                if ratio < 3.0 {
+                    findings.push(LintFinding {
+                        code: LintCode::LowContrast,
+                        severity: LintSeverity::Warning,
+                        keys: vec![item.key.clone()],
+                        message: format!(
+                            "Text `{}` has low contrast ratio {:.2}:1 (< 3.0:1) against background",
+                            item.key, ratio
+                        ),
+                    });
+                }
+            }
         }
     }
 
     if opts.check_sibling_overlap {
         for i in 0..leaves.len() {
-            for j in (i + 1)..leaves.len() {
-                let a = &leaves[i];
-                let b = &leaves[j];
-                if a.parent != b.parent {
+            let back = &leaves[i];
+            if back.in_clip_group {
+                continue;
+            }
+            for front in leaves.iter().skip(i + 1) {
+                if front.in_clip_group || back.parent != front.parent {
                     continue;
                 }
-                let ox = a.aabb.max.x.min(b.aabb.max.x) - a.aabb.min.x.max(b.aabb.min.x);
-                let oy = a.aabb.max.y.min(b.aabb.max.y) - a.aabb.min.y.max(b.aabb.min.y);
-                if ox > tol && oy > tol && !is_intentional_label_overlay(a, b, tol) {
+                let ox = back.aabb.max.x.min(front.aabb.max.x) - back.aabb.min.x.max(front.aabb.min.x);
+                let oy = back.aabb.max.y.min(front.aabb.max.y) - back.aabb.min.y.max(front.aabb.min.y);
+                if ox > tol && oy > tol && !is_intentional_label_overlay(back, front, tol) {
+                    if matches!(back.payload, Payload::Text(_))
+                        && !matches!(front.payload, Payload::Text(_))
+                    {
+                        findings.push(LintFinding {
+                            code: LintCode::OccludedText,
+                            severity: LintSeverity::Warning,
+                            keys: vec![front.key.clone(), back.key.clone()],
+                            message: format!(
+                                "Object `{}` covers Text `{}` in z-order ({:.1}x{:.1})",
+                                front.key, back.key, ox, oy
+                            ),
+                        });
+                    } else {
+                        findings.push(LintFinding {
+                            code: LintCode::SiblingOverlap,
+                            severity: LintSeverity::Warning,
+                            keys: vec![back.key.clone(), front.key.clone()],
+                            message: format!(
+                                "Sibling objects `{}` and `{}` overlap by {:.1}x{:.1}",
+                                back.key, front.key, ox, oy
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if opts.check_flow_crossing {
+        for (flow_id, flow_key, flow) in &flows {
+            let Some(geom) = doc.resolve_flow(*flow_id) else {
+                continue;
+            };
+            let mut excluded = std::collections::HashSet::new();
+            if let Some(t) = flow.start.target() {
+                ancestor_chain_ids(doc, t, &mut excluded);
+            }
+            if let Some(t) = flow.end.target() {
+                ancestor_chain_ids(doc, t, &mut excluded);
+            }
+            for leaf in &leaves {
+                if excluded.contains(&leaf.id) {
+                    continue;
+                }
+                let mut hits = false;
+                for k in 1..=15 {
+                    let pt = geom.point_at(k as f32 / 16.0);
+                    if point_strictly_inside(pt, leaf.aabb, tol) {
+                        hits = true;
+                        break;
+                    }
+                }
+                if hits {
                     findings.push(LintFinding {
-                        code: LintCode::SiblingOverlap,
+                        code: LintCode::FlowCrossesObject,
                         severity: LintSeverity::Warning,
-                        keys: vec![a.key.clone(), b.key.clone()],
+                        keys: vec![flow_key.clone(), leaf.key.clone()],
                         message: format!(
-                            "Sibling objects `{}` and `{}` overlap by {:.1}x{:.1}",
-                            a.key, b.key, ox, oy
+                            "Flow `{flow_key}` crosses through object `{}`",
+                            leaf.key
                         ),
                     });
                 }
@@ -590,5 +840,157 @@ mod tests {
         assert_eq!(hits.len(), 1, "{:?}", report.findings);
         assert!(hits[0].message.contains("Huge"));
         assert!(hits[0].message.contains("4096"));
+    }
+
+    #[test]
+    fn critique_text_is_silent_when_clean_or_info_only_and_formats_warnings() {
+        let mut doc = Document::new();
+        doc.add_path(
+            "Box",
+            VectorPath::rectangle(120.0, 60.0, 0.0),
+            at(0.0, 0.0),
+            None,
+        )
+        .unwrap();
+        let clean = lint_document(&doc, &LintOptions::default());
+        assert_eq!(clean.critique_text(), None);
+
+        // Info-only finding (unlabeled flow pointer) must stay silent in critique_text.
+        let mut info_doc = Document::new();
+        let a = info_doc
+            .add_path("A", VectorPath::rectangle(80.0, 40.0, 0.0), at(0.0, 0.0), None)
+            .unwrap();
+        let b = info_doc
+            .add_path("B", VectorPath::rectangle(80.0, 40.0, 0.0), at(200.0, 0.0), None)
+            .unwrap();
+        let flow = crate::data::Flow::new(
+            crate::data::FlowEnd::attached(a, crate::data::FlowAnchor::default()),
+            crate::data::FlowEnd::Object {
+                target: b,
+                anchor: crate::data::FlowAnchor::default(),
+                pointer: Some(crate::data::FlowPointer::new(0.5, 0.5)),
+            },
+        );
+        info_doc.add_flow("link", flow).unwrap();
+        let info_rep = lint_document(&info_doc, &LintOptions::default());
+        assert_eq!(info_rep.error_count, 0);
+        assert_eq!(info_rep.warning_count, 0);
+        assert!(!info_rep.findings.is_empty());
+        assert_eq!(info_rep.critique_text(), None);
+        assert!(info_rep.summary_text().contains("FLOW_POINTER_UNLABELED"));
+
+        // Warning findings (overflow & overlap) must appear in critique_text.
+        let mut bad_doc = Document::new();
+        let frame_id = bad_doc
+            .add_frame("Panel", Frame::new(100.0, 100.0), at(0.0, 0.0), None)
+            .unwrap();
+        bad_doc
+            .add_path(
+                "Out",
+                VectorPath::rectangle(60.0, 40.0, 0.0),
+                at(70.0, 10.0),
+                Some(frame_id),
+            )
+            .unwrap();
+        bad_doc
+            .add_path("X", VectorPath::rectangle(60.0, 40.0, 0.0), at(200.0, 0.0), None)
+            .unwrap();
+        bad_doc
+            .add_path("Y", VectorPath::rectangle(60.0, 40.0, 0.0), at(220.0, 10.0), None)
+            .unwrap();
+        let bad_rep = lint_document(&bad_doc, &LintOptions::default());
+        let crit = bad_rep.critique_text().expect("expected critique");
+        assert!(crit.contains("lint[warning|OVERFLOW_FRAME]"), "{crit}");
+        assert!(crit.contains("lint[warning|SIBLING_OVERLAP]"), "{crit}");
+    }
+
+    #[test]
+    fn detects_text_overflow_low_contrast_occluded_text_and_flow_crossing() {
+        // 1. TextOverflow: long wrapped content inside a short fixed box.
+        let mut to_doc = Document::new();
+        let mut long_t = Text::new("This is a very long text line that definitely wraps multiple times inside a narrow box");
+        long_t.width = 100.0;
+        long_t.height = 24.0;
+        to_doc.add_text("Wrapped", long_t, at(0.0, 0.0), None).unwrap();
+        let to_rep = lint_document(&to_doc, &LintOptions::default());
+        assert!(
+            to_rep.findings.iter().any(|f| f.code == LintCode::TextOverflow),
+            "{:?}",
+            to_rep.findings
+        );
+
+        // 2. LowContrast: dark text on dark button fill, clean white on dark blue, unbacked root skipped.
+        let mut lc_doc = Document::new();
+        let mut dark_btn = VectorPath::rectangle(180.0, 80.0, 8.0);
+        dark_btn.fill = Some(Rgba::new(0.08, 0.08, 0.1, 1.0));
+        lc_doc.add_path("DarkBtn", dark_btn, at(0.0, 0.0), None).unwrap();
+        let mut bad_lbl = Text::new("Hard to read");
+        bad_lbl.width = 140.0;
+        bad_lbl.height = 32.0;
+        bad_lbl.color = Rgba::new(0.15, 0.15, 0.18, 1.0);
+        lc_doc.add_text("BadLbl", bad_lbl, at(20.0, 20.0), None).unwrap();
+
+        let mut ok_btn = VectorPath::rectangle(180.0, 80.0, 8.0);
+        ok_btn.fill = Some(Rgba::new(0.1, 0.25, 0.7, 1.0));
+        lc_doc.add_path("OkBtn", ok_btn, at(300.0, 0.0), None).unwrap();
+        let mut ok_lbl = Text::new("Readable");
+        ok_lbl.width = 140.0;
+        ok_lbl.height = 32.0;
+        ok_lbl.color = Rgba::new(1.0, 1.0, 1.0, 1.0);
+        lc_doc.add_text("OkLbl", ok_lbl, at(320.0, 20.0), None).unwrap();
+
+        let mut unbacked = Text::new("Root text");
+        unbacked.width = 120.0;
+        lc_doc.add_text("Unbacked", unbacked, at(600.0, 0.0), None).unwrap();
+
+        let lc_rep = lint_document(&lc_doc, &LintOptions::default());
+        let lc_hits: Vec<_> = lc_rep
+            .findings
+            .iter()
+            .filter(|f| f.code == LintCode::LowContrast)
+            .collect();
+        assert_eq!(lc_hits.len(), 1, "{:?}", lc_rep.findings);
+
+        // 3. OccludedText: Path drawn AFTER Text triggers OCCLUDED_TEXT.
+        let mut oc_doc = Document::new();
+        let mut hidden = Text::new("Hidden");
+        hidden.width = 100.0;
+        oc_doc.add_text("Hidden", hidden, at(20.0, 20.0), None).unwrap();
+        oc_doc
+            .add_path("Cover", VectorPath::rectangle(160.0, 80.0, 0.0), at(0.0, 0.0), None)
+            .unwrap();
+        let oc_rep = lint_document(&oc_doc, &LintOptions::default());
+        assert!(
+            oc_rep.findings.iter().any(|f| f.code == LintCode::OccludedText),
+            "{:?}",
+            oc_rep.findings
+        );
+
+        // 4. FlowCrossesObject: flow between left and right crosses middle obstacle.
+        let mut fc_doc = Document::new();
+        let left = fc_doc
+            .add_path("Left", VectorPath::rectangle(80.0, 60.0, 0.0), at(0.0, 0.0), None)
+            .unwrap();
+        let mid = fc_doc
+            .add_path("Mid", VectorPath::rectangle(80.0, 60.0, 0.0), at(200.0, 0.0), None)
+            .unwrap();
+        let right = fc_doc
+            .add_path("Right", VectorPath::rectangle(80.0, 60.0, 0.0), at(400.0, 0.0), None)
+            .unwrap();
+        let flow = crate::data::Flow::new(
+            crate::data::FlowEnd::attached(left, crate::data::FlowAnchor::default()),
+            crate::data::FlowEnd::attached(right, crate::data::FlowAnchor::default()),
+        );
+        fc_doc.add_flow("f", flow).unwrap();
+        let fc_rep = lint_document(&fc_doc, &LintOptions::default());
+        let mid_key = fc_doc.object(mid).unwrap().key();
+        assert!(
+            fc_rep
+                .findings
+                .iter()
+                .any(|f| f.code == LintCode::FlowCrossesObject && f.keys.contains(&mid_key.to_string())),
+            "{:?}",
+            fc_rep.findings
+        );
     }
 }

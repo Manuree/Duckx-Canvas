@@ -642,14 +642,15 @@ fn catalog_assets(document: &Document) -> AssetCatalog {
     let mut assets_vec: Vec<(AssetId, String, Arc<[u8]>)> = Vec::new();
     let mut live_list: Vec<(AssetId, String, Arc<[u8]>)> = Vec::new();
     let mut seen_live: HashSet<AssetId> = HashSet::new();
-    for (id, bytes) in document.assets().iter() {
-        if live_assets.contains(&id) && seen_live.insert(id) {
-            live_list.push((id, asset_extension(bytes).to_string(), Arc::clone(bytes)));
-        }
-    }
+    // Prefer document blob extensions (.md, .rs, etc.) over generic asset_extension(bytes) (.bin).
     for (id, (ext, bytes)) in doc_blobs {
         if live_assets.contains(&id) && seen_live.insert(id) {
             live_list.push((id, ext, bytes));
+        }
+    }
+    for (id, bytes) in document.assets().iter() {
+        if live_assets.contains(&id) && seen_live.insert(id) {
+            live_list.push((id, asset_extension(bytes).to_string(), Arc::clone(bytes)));
         }
     }
     live_list.sort_by_key(|(id, _, _)| id.as_bytes());

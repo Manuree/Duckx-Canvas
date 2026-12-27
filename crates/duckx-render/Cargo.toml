@@ -7,6 +7,11 @@ publish.workspace = true
 license.workspace = true
 description = "Tessellation and image-decode caches for Duckx Canvas. No UI framework."
 
+[features]
+default = ["gpu-shader", "wasm-plugins"]
+gpu-shader = ["dep:wgpu", "dep:naga", "dep:bytemuck", "dep:pollster"]
+wasm-plugins = ["dep:wasmi"]
+
 [dependencies]
 duckx-core.workspace = true
 duckx-geom.workspace = true
@@ -23,6 +28,11 @@ lyon_tessellation.workspace = true
 resvg = "0.50"
 tiff = "0.11"
 weezl = "0.2"
+wgpu = { workspace = true, optional = true, features = ["std", "wgsl", "vulkan", "dx12", "metal"] }
+naga = { workspace = true, optional = true, features = ["wgsl-in"] }
+bytemuck = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+wasmi = { workspace = true, optional = true }
 
 [lints]
 workspace = true

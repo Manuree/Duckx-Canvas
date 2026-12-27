@@ -18,7 +18,7 @@
     },
     "panel": {
       "bg": "#f9f9fc",
-      "opacity": 0.9,
+      "opacity": 0.95,
       "border": "#ffffff",
       "border_opacity": 1.0,
       "blur": 20.0
@@ -26,7 +26,7 @@
     "panel_shadow_opacity": 0.1,
     "modal": {
       "bg": "#f9f9fc",
-      "opacity": 0.9,
+      "opacity": 0.95,
       "border": "#ffffff",
       "border_opacity": 1.0
     },
@@ -34,7 +34,7 @@
       "bg": "#f9f9fc"
     },
     "floating": {
-      "opacity": 0.9,
+      "opacity": 0.95,
       "border": "#f9f9fc",
       "border_opacity": 1.0
     },
@@ -57,7 +57,7 @@
       "bg": "#ffffff",
       "bg_opacity": 0.95,
       "hover_bg": "#f2f2f7",
-      "hover_bg_opacity": 0.8,
+      "hover_bg_opacity": 0.64,
       "active_bg": "#c7dbfa",
       "active_bg_opacity": 0.5,
       "border_idle": "#f2f2f7",

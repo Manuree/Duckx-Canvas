@@ -88,6 +88,10 @@ impl AppPaths {
         self.config_dir.join("recovery")
     }
 
+    pub fn cli_backups_dir(&self) -> PathBuf {
+        self.recovery_dir().join("cli-backups")
+    }
+
     pub fn clipboard_dir(&self) -> PathBuf {
         self.config_dir.join("clipboard")
     }
@@ -114,6 +118,10 @@ impl AppPaths {
 
     pub fn font_favorites_path(&self) -> PathBuf {
         self.config_dir.join("font_favorites.json")
+    }
+
+    pub fn live_dir(&self) -> PathBuf {
+        self.config_dir.join("live")
     }
 }
 
@@ -207,6 +215,10 @@ mod tests {
         assert_eq!(paths.ai_config_path(), base.join("ai_providers.json"));
         assert_eq!(paths.recent_docs_path(), base.join("recent_documents.json"));
         assert_eq!(paths.recovery_dir(), base.join("recovery"));
+        assert_eq!(
+            paths.cli_backups_dir(),
+            base.join("recovery").join("cli-backups")
+        );
         assert_eq!(paths.clipboard_dir(), base.join("clipboard"));
         assert_eq!(paths.recent_styles_path(), base.join("recent_styles.json"));
         assert_eq!(paths.style_presets_path(), base.join("style_presets.json"));
@@ -217,6 +229,7 @@ mod tests {
         assert_eq!(paths.custom_svg_dir(), base.join("svg"));
         assert_eq!(paths.custom_png_dir(), base.join("png"));
         assert_eq!(paths.emoji_settings_path(), base.join("emoji.json"));
+        assert_eq!(paths.live_dir(), base.join("live"));
     }
 
     #[test]

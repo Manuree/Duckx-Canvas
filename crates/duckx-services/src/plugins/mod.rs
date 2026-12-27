@@ -8,9 +8,12 @@
 
 pub mod builtin;
 pub mod env;
+pub mod hooks;
+pub mod io_plugins;
 pub mod manager;
 pub mod manifest;
 pub mod tool_run;
+pub mod ui_schema;
 pub mod worker;
 
 pub use builtin::{
@@ -27,19 +30,30 @@ pub use env::{
     install_requirements, managed_venv_dir, managed_venv_python, parse_requirement,
     reinstall_torch_backend, setup_managed_venv, version_satisfies,
 };
+pub use hooks::{EventHookDispatcher, PendingHookDispatch};
+pub use io_plugins::{
+    ImportPluginResult, find_exporter_for_path, find_importer_for_path, run_exporter,
+    run_exporter_direct, run_importer, run_importer_direct,
+};
 pub use manager::SharedPythonWorker;
 pub use manifest::{
-    CachedPluginSchemas, InstalledPlugin, PluginConfig, PluginError, PluginManifest,
-    PluginNodeSchema, PluginObjectSchema, PluginOrigin, PluginSchemaCache, PluginSource,
+    CachedPluginSchemas, InstalledPlugin, PluginConfig, PluginError, PluginEventHookSchema,
+    PluginExporterSchema, PluginImporterSchema, PluginManifest, PluginNodeSchema,
+    PluginObjectSchema, PluginOrigin, PluginSchemaCache, PluginScriptSchema, PluginSource,
     PluginToolSchema, builtin_plugins_dir, compute_plugin_fingerprint, discover_default_plugins,
     discover_plugins, ensure_plugin_dirs, external_plugins_dir, install_plugin_from_path,
     parse_python_duckx_info, remove_plugin, sanitize_plugin_id,
 };
 pub use tool_run::{
     ToolRunOutput, normalize_capability, parse_object_render_output, parse_tool_outputs,
-    run_image_tool,
+    parse_tool_outputs_with_commands, run_image_tool,
+};
+pub use ui_schema::{
+    PluginContextMenuSchema, PluginKeybindingSchema, PluginModalSchema, PluginObjectBarSchema,
+    PluginPanelSchema, PluginToolbarToolSchema, PluginUiExtensionBundle, PluginUiWidget,
 };
 pub use worker::{
-    LoadedModelInfo, LoadedModelsResponse, PythonInterpreter, PythonWorker, SyncPluginsResponse,
-    UnloadModelsResponse, WorkerEvent, WorkerHealth, detect_python, materialize_python_runtime,
+    LoadedModelInfo, LoadedModelsResponse, PythonInterpreter, PythonWorker, ScriptExecResult,
+    SyncPluginsResponse, UnloadModelsResponse, WorkerEvent, WorkerHealth, detect_python,
+    materialize_python_runtime,
 };

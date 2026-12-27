@@ -150,6 +150,37 @@ function Test-FileLocked {
     }
 }
 
+function Remove-StaleDebugCliBinary {
+    param(
+        [string]$RepoRoot,
+        [string]$ReferenceExe
+    )
+    if ([string]::IsNullOrWhiteSpace($RepoRoot) -or -not (Test-Path -LiteralPath (Join-Path $RepoRoot "Cargo.toml") -PathType Leaf)) {
+        return
+    }
+    $debugExe = Join-Path $RepoRoot "target\debug\duckx-cli.exe"
+    if (-not (Test-Path -LiteralPath $debugExe -PathType Leaf)) {
+        return
+    }
+    if (-not (Test-Path -LiteralPath $ReferenceExe -PathType Leaf)) {
+        return
+    }
+    try {
+        $debugTime = (Get-Item -LiteralPath $debugExe).LastWriteTimeUtc
+        $refTime = (Get-Item -LiteralPath $ReferenceExe).LastWriteTimeUtc
+        if ($debugTime -lt $refTime) {
+            Remove-Item -LiteralPath $debugExe -Force -ErrorAction SilentlyContinue
+            $debugPdb = Join-Path $RepoRoot "target\debug\duckx-cli.pdb"
+            if (Test-Path -LiteralPath $debugPdb -PathType Leaf) {
+                Remove-Item -LiteralPath $debugPdb -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "Removed stale debug binary: $debugExe"
+        }
+    } catch {
+        # Best-effort cleanup only.
+    }
+}
+
 function Get-RunningInstallProcesses {
     param(
         [string]$Dir,
@@ -497,6 +528,10 @@ try {
         if (Test-Path -LiteralPath $legacyExe) {
             Remove-Item -LiteralPath $legacyExe -Force
         }
+    }
+
+    if ($installedCli) {
+        Remove-StaleDebugCliBinary -RepoRoot $PSScriptRoot -ReferenceExe $targetCliExe
     }
 
     $userPath = [Environment]::GetEnvironmentVariable("PATH", "User")

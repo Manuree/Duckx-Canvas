@@ -199,6 +199,10 @@ pub fn build_settings_modal_widget(
             gpui_duckx::apply_motion_preference(cx, pref);
             cx.notify();
         }))
+        .on_camera_smoothness(bind(cx, |this, value, _, cx| {
+            this.state.settings_props.camera_smoothness = value;
+            cx.notify();
+        }))
         .on_theme_event(bind(cx, |this, ev, w, cx| {
             this.handle_theme_editor_event(ev, w, cx);
         }))

@@ -6,7 +6,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use duckx_core::{AddObject, NewObject, ObjectId, Payload, Transform2D, Vec2};
+use duckx_core::{
+    AddObject, ConnectSockets, NewObject, ObjectId, OpResult, Payload, SocketKey, Transform2D,
+    Vec2,
+};
 use duckx_render::{DecodedImage, NodeJobLane};
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div};
 use gpui_duckx::{ClampedImage, SnackbarKind, Theme, to_hsla};
@@ -62,6 +65,7 @@ impl Editor {
         &mut self,
         sink_id: ObjectId,
         screen: Vec2,
+        connect_socket: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -120,6 +124,7 @@ impl Editor {
             pixels,
             pending_screen: None,
             job: None,
+            connect_socket,
         });
         if self
             .nodes
@@ -436,24 +441,32 @@ impl Editor {
             .map(|object| object.name().trim().to_string())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "Output Image".to_string());
-        if !self
-            .session
-            .exec(AddObject {
-                name,
-                object: NewObject::Image {
-                    width: place.layout_w,
-                    height: place.layout_h,
-                    bytes,
-                },
-                transform: Transform2D {
-                    translation: origin,
-                    ..Transform2D::IDENTITY
-                },
-                parent: None,
-            })
-            .is_done()
-        {
-            self.show_toast(SnackbarKind::Error, "Couldn't place the image", cx);
+        match self.session.exec(AddObject {
+            name,
+            object: NewObject::Image {
+                width: place.layout_w,
+                height: place.layout_h,
+                bytes,
+            },
+            transform: Transform2D {
+                translation: origin,
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) {
+            OpResult::Done(image_id) => {
+                if place.connect_socket {
+                    let _ = self.session.exec(ConnectSockets {
+                        from_object: place.sink_id,
+                        from_socket: SocketKey::IMAGE,
+                        to_object: image_id,
+                        to_socket: SocketKey::IMAGE,
+                    });
+                }
+            }
+            OpResult::Rejected(_) => {
+                self.show_toast(SnackbarKind::Error, "Couldn't place the image", cx);
+            }
         }
         cx.notify();
     }

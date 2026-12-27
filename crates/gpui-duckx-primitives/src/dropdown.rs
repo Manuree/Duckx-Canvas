@@ -1001,6 +1001,7 @@ impl RenderOnce for Dropdown {
                     })
                 });
                 let hover_bg = to_hsla(theme.button_hover_bg());
+                let hover_border = to_hsla(theme.button.border_hover);
                 let active_bg = to_hsla(theme.button_active_bg());
                 let active_border = to_hsla(theme.button.border_active);
                 let med_pad = theme.frame.padding(FrameTier::Medium);
@@ -1217,7 +1218,9 @@ impl RenderOnce for Dropdown {
                                         transparent_hsla()
                                     })
                                     .when(is_selected, |d| d.bg(active_bg))
-                                    .when(is_highlighted && !is_selected, |d| d.bg(hover_bg))
+                                    .when(is_highlighted && !is_selected, |d| {
+                                        d.bg(hover_bg).border_color(hover_border)
+                                    })
                                     .when_some(
                                         {
                                             let op = if opt.disabled {
@@ -1230,8 +1233,13 @@ impl RenderOnce for Dropdown {
                                         |d, op| d.opacity(op),
                                     )
                                     .when(!opt.disabled, |d| {
+                                        let border = if is_selected {
+                                            active_border
+                                        } else {
+                                            hover_border
+                                        };
                                         d.cursor_pointer()
-                                            .hover(move |s| s.bg(hover_bg))
+                                            .hover(move |s| s.bg(hover_bg).border_color(border))
                                             .on_mouse_move(move |_, _, cx| {
                                                 if hover_st.read(cx).highlighted_idx
                                                     != Some(this_opt_ix)

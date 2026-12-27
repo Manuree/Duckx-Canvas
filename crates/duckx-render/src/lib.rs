@@ -29,6 +29,8 @@ mod tessellate;
 mod text_engine;
 mod text_outline;
 mod tile;
+pub mod wasm_plugin;
+pub mod wgsl_shader;
 
 pub use alpha::{
     GPU_IMAGE_EDGE_PAD, MAX_PADDED_GPU_EDGE, bleed_bgra_transparent_rgb, fit_thumbnail_dimensions,
@@ -83,7 +85,7 @@ pub use svg::{
     MAX_SVG_BYTES, SvgExportOutput, SvgTree, SvgVectorImport, can_export_objects_to_svg,
     document_scene_svg, export_document_objects_to_svg, is_svg_exportable_payload, parse_svg_tree,
     rasterize_svg_bgra, rasterize_svg_thumbnail_bgra, svg_intrinsic_size, svg_to_vector,
-    svg_to_vector_in_world, vector_paths_to_svg,
+    svg_to_vector_in_world, vector_paths_to_svg, vector_paths_to_svg_output,
 };
 pub use tessellate::{Mesh, PathGeometryCache, TessellationCache};
 pub use text_engine::{
@@ -92,7 +94,7 @@ pub use text_engine::{
     resolve_font_family, warm_up_text_engine, with_text_engine,
 };
 pub use text_outline::{
-    CachedTextGlyph, CachedTextOutlines, TextOutlineCache, TextVectorImport,
-    text_to_vector_in_world, text_to_vector_in_world_opts, text_to_vector_local,
-    text_to_vector_local_opts,
+    CachedTextGlyph, CachedTextOutlines, TextOutlineCache, TextVectorImport, text_background_path,
+    text_to_vector_in_world, text_to_vector_in_world_opts, text_to_vector_in_world_with_options,
+    text_to_vector_local, text_to_vector_local_opts, text_to_vector_local_with_options,
 };

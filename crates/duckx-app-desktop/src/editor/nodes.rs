@@ -19,7 +19,8 @@ use duckx_core::{
 };
 use duckx_render::{
     DecodedImage, EvalResolution, ExtraChannel, NodeEvalEngine, NodeEvalEvent, NodeEvalSnapshot,
-    NodeJobLane, NodeJobPriority, styled_path_from_fill_stroke, text_to_vector_local_opts,
+    NodeJobLane, NodeJobPriority, styled_path_from_fill_stroke, text_background_path,
+    text_to_vector_local_with_options, vector_paths_to_svg_output,
 };
 use gpui::{Bounds, Context, Pixels, Point, RenderImage, SharedString, Window, point, px, size};
 use gpui_duckx::{
@@ -310,6 +311,7 @@ pub(crate) struct OutputImagePlace {
     pub(crate) pixels: Option<DecodedImage>,
     pub(crate) pending_screen: Option<Vec2>,
     pub(crate) job: Option<ActiveSinkJob>,
+    pub(crate) connect_socket: bool,
 }
 
 /// Action offered by a node parameter field's right-click context menu.
@@ -2105,17 +2107,23 @@ impl Editor {
             .retain(|id, _| live_ids.contains(id));
 
         for (node_id, split_by_color) in outline_nodes {
-            let (source, targets) = {
+            let (source, path_targets, svg_targets, text_targets, bg_targets) = {
                 let doc = self.session.document();
                 (
                     doc.connected_text_source(node_id),
                     doc.connected_path_targets(node_id),
+                    doc.connected_svg_targets(node_id),
+                    doc.connected_outline_text_targets(node_id),
+                    doc.connected_outline_background_targets(node_id),
                 )
             };
             let mut hasher = DefaultHasher::new();
             node_id.hash(&mut hasher);
             split_by_color.hash(&mut hasher);
-            targets.hash(&mut hasher);
+            path_targets.hash(&mut hasher);
+            svg_targets.hash(&mut hasher);
+            text_targets.hash(&mut hasher);
+            bg_targets.hash(&mut hasher);
             if let Some((_, conn)) = self
                 .session
                 .document()
@@ -2149,6 +2157,23 @@ impl Editor {
                 src_text.strikethrough.hash(&mut hasher);
                 src_text.align.as_str().hash(&mut hasher);
                 src_text.padding.to_bits().hash(&mut hasher);
+                for c in [
+                    src_text.fill.r,
+                    src_text.fill.g,
+                    src_text.fill.b,
+                    src_text.fill.a,
+                    src_text.stroke.r,
+                    src_text.stroke.g,
+                    src_text.stroke.b,
+                    src_text.stroke.a,
+                    src_text.stroke_width,
+                    src_text.border_dash_length,
+                    src_text.border_dash_gap,
+                    src_text.corner_radius,
+                ] {
+                    c.to_bits().hash(&mut hasher);
+                }
+                src_text.border_dashed.hash(&mut hasher);
             } else {
                 false.hash(&mut hasher);
             }
@@ -2165,12 +2190,13 @@ impl Editor {
                 continue;
             };
 
-            let effective_split = split_by_color && targets.len() > 1;
-            match text_to_vector_local_opts(
+            let effective_split = split_by_color && (path_targets.len() > 1 || text_targets.len() > 1);
+            match text_to_vector_local_with_options(
                 &src_text,
                 UI_FONT_FAMILY,
                 bundled_fonts,
                 effective_split,
+                true,
             ) {
                 Ok(imported) => {
                     let total_contours: usize = imported
@@ -2178,19 +2204,92 @@ impl Editor {
                         .iter()
                         .map(|(_, p, _)| p.geometry.subpaths.len())
                         .sum();
-                    for (idx, target_id) in targets.iter().enumerate() {
-                        if let Some((_, path, _)) =
-                            imported.items.get(idx).or_else(|| imported.items.last())
-                        {
-                            let mut next = path.clone();
-                            next.shift_to_origin();
-                            self.session.overwrite_path_from_node(*target_id, next);
+                    let has_bg = imported
+                        .items
+                        .first()
+                        .is_some_and(|(name, _, _)| name == "Text Background");
+                    let glyph_items = if has_bg {
+                        &imported.items[1..]
+                    } else {
+                        &imported.items[..]
+                    };
+
+                    // `Path` output -> SVG objects get full multi-color background + text SVG.
+                    if !svg_targets.is_empty() {
+                        let svg_pairs: Vec<(duckx_core::VectorPath, Transform2D)> = imported
+                            .items
+                            .iter()
+                            .map(|(_, p, t)| (p.clone(), *t))
+                            .collect();
+                        let out = vector_paths_to_svg_output(&svg_pairs);
+                        let svg_w = out.width.abs().max(1.0);
+                        let svg_h = out.height.abs().max(1.0);
+                        for svg_id in &svg_targets {
+                            self.session.overwrite_svg_bytes_from_node(
+                                *svg_id,
+                                out.svg.as_bytes(),
+                                svg_w,
+                                svg_h,
+                            );
                         }
                     }
-                    let status = if targets.is_empty() {
+
+                    // `Text` output -> glyph outline paths only.
+                    if !text_targets.is_empty() && !glyph_items.is_empty() {
+                        for (idx, target_id) in text_targets.iter().enumerate() {
+                            if let Some((_, path, _)) =
+                                glyph_items.get(idx).or_else(|| glyph_items.last())
+                            {
+                                let mut next = path.clone();
+                                next.shift_to_origin();
+                                self.session
+                                    .overwrite_styled_path_from_node(*target_id, next);
+                            }
+                        }
+                    }
+
+                    // `Background` output -> text box fill + border path only.
+                    if !bg_targets.is_empty()
+                        && let Some(bg) = text_background_path(&src_text)
+                    {
+                        for target_id in &bg_targets {
+                            let mut next = bg.clone();
+                            next.shift_to_origin();
+                            self.session
+                                .overwrite_styled_path_from_node(*target_id, next);
+                        }
+                    }
+
+                    // `Path` output -> Path objects receive glyphs (or bg if empty text).
+                    if !path_targets.is_empty() {
+                        let assigned = if path_targets.len() == 1
+                            && has_bg
+                            && !glyph_items.is_empty()
+                        {
+                            glyph_items
+                        } else {
+                            &imported.items[..]
+                        };
+                        for (idx, target_id) in path_targets.iter().enumerate() {
+                            if let Some((_, path, _)) =
+                                assigned.get(idx).or_else(|| assigned.last())
+                            {
+                                let mut next = path.clone();
+                                next.shift_to_origin();
+                                self.session
+                                    .overwrite_styled_path_from_node(*target_id, next);
+                            }
+                        }
+                    }
+
+                    let total_targets =
+                        svg_targets.len() + text_targets.len() + bg_targets.len() + path_targets.len();
+                    let status = if total_targets == 0 {
                         format!("{total_contours} contour(s)")
+                    } else if !svg_targets.is_empty() {
+                        format!("{total_contours} contour(s) → {} svg", svg_targets.len())
                     } else {
-                        format!("{total_contours} contour(s) → {} path(s)", targets.len())
+                        format!("{total_contours} contour(s) → {total_targets} path(s)")
                     };
                     self.nodes.outline_status.insert(node_id, status);
                 }
@@ -2803,8 +2902,7 @@ impl Editor {
 
     /// Opens the output socket picker for `object_id`.
     ///
-    /// `cursor` is the stage-local click. `None` anchors the menu beside the object,
-    /// which is what an ObjectBar Pull Socket button uses.
+    /// `cursor` is the stage-local click. `None` anchors the menu beside the object.
     pub(crate) fn open_output_picker(
         &mut self,
         object_id: ObjectId,

@@ -142,7 +142,33 @@ pub fn text_to_vector_in_world_opts(
     extra_fonts: &[RasterTextFont],
     split_by_color: bool,
 ) -> Result<TextVectorImport, String> {
-    let local = text_to_vector_local_opts(text, default_font_family, extra_fonts, split_by_color)?;
+    text_to_vector_in_world_with_options(
+        text,
+        transform,
+        default_font_family,
+        extra_fonts,
+        split_by_color,
+        false,
+    )
+}
+
+/// Converts a text payload into editable vector paths in world space, optionally including
+/// the text box's background fill/border as the back-most path (`"Text Background"`).
+pub fn text_to_vector_in_world_with_options(
+    text: &Text,
+    transform: Transform2D,
+    default_font_family: &str,
+    extra_fonts: &[RasterTextFont],
+    split_by_color: bool,
+    include_background: bool,
+) -> Result<TextVectorImport, String> {
+    let local = text_to_vector_local_with_options(
+        text,
+        default_font_family,
+        extra_fonts,
+        split_by_color,
+        include_background,
+    )?;
     let world_affine = transform.to_affine(Vec2::new(text.width, text.height));
     Ok(map_import_to_world(local, world_affine))
 }
@@ -165,7 +191,41 @@ pub fn text_to_vector_local_opts(
     extra_fonts: &[RasterTextFont],
     split_by_color: bool,
 ) -> Result<TextVectorImport, String> {
+    text_to_vector_local_with_options(
+        text,
+        default_font_family,
+        extra_fonts,
+        split_by_color,
+        false,
+    )
+}
+
+/// Converts a text payload into editable vector paths in local box space, optionally
+/// including the text box's background fill/border as the back-most path (`"Text Background"`).
+///
+/// When `include_background` is `true` and the text has a visible fill or border stroke,
+/// empty or non-outlineable text still produces the background rectangle path.
+pub fn text_to_vector_local_with_options(
+    text: &Text,
+    default_font_family: &str,
+    extra_fonts: &[RasterTextFont],
+    split_by_color: bool,
+    include_background: bool,
+) -> Result<TextVectorImport, String> {
+    let bg_item = if include_background {
+        text_background_path(text)
+            .map(|path| ("Text Background".to_string(), path, Transform2D::IDENTITY))
+    } else {
+        None
+    };
+
     if text.content.trim().is_empty() {
+        if let Some(bg) = bg_item {
+            return Ok(TextVectorImport {
+                items: vec![bg],
+                skipped: Vec::new(),
+            });
+        }
         return Err("Text is empty".to_string());
     }
     let font_size = text.font_size.max(1.0);
@@ -173,6 +233,12 @@ pub fn text_to_vector_local_opts(
     let pad_y = text.padding.max(0.0) * 0.6;
     let runs = text.resolved_runs();
     if runs.is_empty() {
+        if let Some(bg) = bg_item {
+            return Ok(TextVectorImport {
+                items: vec![bg],
+                skipped: Vec::new(),
+            });
+        }
         return Err("Text has no style runs".to_string());
     }
 
@@ -274,6 +340,12 @@ pub fn text_to_vector_local_opts(
         }
 
         if outlined == 0 && buckets.iter().all(|b| b.bez.is_empty()) {
+            if let Some(bg) = bg_item {
+                return Ok(TextVectorImport {
+                    items: vec![bg],
+                    skipped,
+                });
+            }
             return Err(if skipped.is_empty() {
                 "No outlineable glyphs found".to_string()
             } else {
@@ -285,7 +357,7 @@ pub fn text_to_vector_local_opts(
         }
 
         let url = text.url.clone();
-        let mut items = Vec::with_capacity(buckets.len());
+        let mut glyph_items = Vec::with_capacity(buckets.len());
         for (ordinal, bucket) in buckets.into_iter().enumerate() {
             let geom = PathData::from_bezpath(&bucket.bez, FillRule::NonZero);
             if !geom.is_valid() {
@@ -297,22 +369,72 @@ pub fn text_to_vector_local_opts(
             path.stroke = Rgba::TRANSPARENT;
             path.stroke_width = 0.0;
             path.url = url.clone();
-            items.push((
+            glyph_items.push((
                 format!("Text Outline {}", ordinal + 1),
                 path,
                 Transform2D::IDENTITY,
             ));
         }
 
-        if items.is_empty() {
+        if glyph_items.is_empty() {
+            if let Some(bg) = bg_item {
+                return Ok(TextVectorImport {
+                    items: vec![bg],
+                    skipped,
+                });
+            }
             return Err("No valid outline paths produced".to_string());
         }
-        if items.len() == 1 {
-            items[0].0 = "Text Outline".to_string();
+        if glyph_items.len() == 1 {
+            glyph_items[0].0 = "Text Outline".to_string();
         }
+
+        let mut items = Vec::with_capacity(glyph_items.len() + usize::from(bg_item.is_some()));
+        if let Some(bg) = bg_item {
+            items.push(bg);
+        }
+        items.extend(glyph_items);
 
         Ok(TextVectorImport { items, skipped })
     })?
+}
+
+/// Builds a local-space rounded-rectangle [`VectorPath`] matching a [`Text`] box's
+/// background fill and border stroke. Returns `None` when both are transparent.
+///
+/// Solid text borders are rendered inset inside the box (`StrokeAlign::Inner`), while
+/// dashed text borders are rendered centered on the box edge (`StrokeAlign::Center`).
+pub fn text_background_path(text: &Text) -> Option<VectorPath> {
+    let has_fill = text.fill.a > 0.001;
+    let has_stroke = text.stroke_width > 0.0 && text.stroke.a > 0.001;
+    if !has_fill && !has_stroke {
+        return None;
+    }
+    let width = text.width.abs().max(0.5);
+    let height = text.height.abs().max(0.5);
+    let mut path = VectorPath::rectangle(width, height, text.corner_radius);
+    path.fill = Some(if has_fill {
+        text.fill
+    } else {
+        Rgba::TRANSPARENT
+    });
+    if has_stroke {
+        path.stroke = text.stroke;
+        path.stroke_width = text.stroke_width;
+        path.border_dashed = text.border_dashed;
+        path.border_dash_length = text.border_dash_length;
+        path.border_dash_gap = text.border_dash_gap;
+        path.stroke_align = if text.border_dashed {
+            duckx_geom::StrokeAlign::Center
+        } else {
+            duckx_geom::StrokeAlign::Inner
+        };
+    } else {
+        path.stroke = Rgba::TRANSPARENT;
+        path.stroke_width = 0.0;
+    }
+    path.url = text.url.clone();
+    Some(path)
 }
 
 enum GlyphOutlineOutcome {
@@ -851,5 +973,78 @@ mod tests {
             .expect("cached outlines");
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(cache.build_count(), 1);
+    }
+
+    #[test]
+    fn includes_background_fill_and_solid_inner_border_before_glyphs() {
+        let mut text = sample_text("Hi");
+        text.fill = Rgba::new(0.2, 0.8, 0.5, 1.0);
+        text.stroke = Rgba::new(0.0, 0.0, 0.0, 1.0);
+        text.stroke_width = 6.0;
+        text.corner_radius = 10.0;
+
+        let with_bg = text_to_vector_local_with_options(&text, "sans-serif", &[], true, true)
+            .expect("outline with background");
+        assert_eq!(with_bg.items.len(), 2);
+        assert_eq!(with_bg.items[0].0, "Text Background");
+        assert_eq!(with_bg.items[1].0, "Text Outline");
+        let bg = &with_bg.items[0].1;
+        assert_eq!(bg.fill, Some(text.fill));
+        assert_eq!(bg.stroke, text.stroke);
+        assert_eq!(bg.stroke_width, text.stroke_width);
+        assert_eq!(bg.corner_radius, text.corner_radius);
+        assert_eq!(bg.stroke_align, duckx_geom::StrokeAlign::Inner);
+
+        let text_only = text_to_vector_local_with_options(&text, "sans-serif", &[], true, false)
+            .expect("text only outline");
+        assert_eq!(text_only.items.len(), 1);
+        assert_eq!(text_only.items[0].0, "Text Outline");
+    }
+
+    #[test]
+    fn background_dashed_border_uses_center_align_and_transparent_fill_is_explicit() {
+        let mut text = sample_text("A");
+        text.fill = Rgba::TRANSPARENT;
+        text.stroke = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        text.stroke_width = 4.0;
+        text.border_dashed = true;
+        text.border_dash_length = 8.0;
+        text.border_dash_gap = 5.0;
+
+        let imported = text_to_vector_local_with_options(&text, "sans-serif", &[], true, true)
+            .expect("outline with dashed border");
+        assert_eq!(imported.items.len(), 2);
+        let bg = &imported.items[0].1;
+        assert_eq!(bg.fill, Some(Rgba::TRANSPARENT));
+        assert_eq!(bg.stroke_align, duckx_geom::StrokeAlign::Center);
+        assert!(bg.border_dashed);
+        assert_eq!(bg.border_dash_length, 8.0);
+        assert_eq!(bg.border_dash_gap, 5.0);
+    }
+
+    #[test]
+    fn empty_text_with_background_still_outputs_background_path() {
+        let mut text = sample_text("   ");
+        text.fill = Rgba::new(0.1, 0.4, 0.9, 1.0);
+
+        let imported = text_to_vector_local_with_options(&text, "sans-serif", &[], true, true)
+            .expect("empty text with background");
+        assert_eq!(imported.items.len(), 1);
+        assert_eq!(imported.items[0].0, "Text Background");
+        assert_eq!(imported.items[0].1.fill, Some(text.fill));
+
+        let err = text_to_vector_local_with_options(&text, "sans-serif", &[], true, false)
+            .expect_err("text only empty text must error");
+        assert!(err.contains("empty"));
+    }
+
+    #[test]
+    fn transparent_background_is_not_added() {
+        let text = sample_text("Z");
+        assert!(text_background_path(&text).is_none());
+        let imported = text_to_vector_local_with_options(&text, "sans-serif", &[], true, true)
+            .expect("outline transparent text");
+        assert_eq!(imported.items.len(), 1);
+        assert_eq!(imported.items[0].0, "Text Outline");
     }
 }

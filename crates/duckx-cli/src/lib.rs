@@ -5,6 +5,7 @@
 
 #[cfg(feature = "render")]
 mod image_cmd;
+pub mod live_client;
 pub mod mcp;
 #[cfg(feature = "plugins")]
 mod plugins_cmd;
@@ -117,17 +118,26 @@ impl CliError {
         }
     }
 
+    pub fn recovery(message: impl Into<String>) -> Self {
+        Self {
+            code: "recovery",
+            message: message.into(),
+        }
+    }
+
     /// Semantic process exit code:
     /// - `0`: success
     /// - `1`: runtime/io/exec/render/ocr/not_found/exists error
     /// - `2`: CLI usage or parse error
     /// - `3`: strict lint check failed
     /// - `4`: filesystem sandbox violation (`--no-fs` / `--allow-dir`)
+    /// - `5`: package recovery safety refusal (use `--allow-recovery` only after inspection)
     pub fn exit_code(&self) -> i32 {
         match self.code {
             "usage" | "parse" => 2,
             "lint" => 3,
             "sandbox" => 4,
+            "recovery" => 5,
             _ => 1,
         }
     }
@@ -158,16 +168,20 @@ pub fn usage() -> &'static str {
 
 USAGE:
   duckx-cli init <file.duckx> [--force] [--json]
-  duckx-cli inspect <file.duckx>[/<object>] [--json] [--full] [--sockets]
+  duckx-cli inspect <file.duckx>[/<object>] [--json] [--text] [--full] [--sockets]
+  duckx-cli spatial <file.duckx>[/<object>] [--json] [--text] [--live] [--live-target <id|file>]
+  duckx-cli map <file.duckx>[/<object>] [--width <cols>] [--height <rows>] [--in-rect x,y,w,h] [--live] [--live-target <id|file>]
   duckx-cli flows <file.duckx>[/<object>] [--text]
-  duckx-cli lint <file.duckx> [--strict] [--no-overlap] [--no-overflow] [--json]
+  duckx-cli lint <file.duckx> [--strict] [--no-overlap] [--no-overflow] [--no-text-overflow] [--no-contrast] [--no-flow-crossing] [--json]
   duckx-cli get <file.duckx>[/<object>] [--keys k1,k2 | --names n1,n2 | <key|name|path>...] [--tree] [--sockets] [--json]
   duckx-cli query <file.duckx> [--kind <k>] [--name <substr>] [--parent <key|root>] [--in-rect x,y,w,h] [--full] [--sockets] [--json]
   duckx-cli sockets [<file.duckx> (--key <key> | --name <name>) | --kind <kind>] [--json]
   duckx-cli schema [--kind <kind>] [--json]
-  duckx-cli exec <file.duckx> --commands <commands.json|-> [--out <out.duckx>] [--create] [--dry-run] [--atomic] [--sync-metrics] [--critique] [--strict] [--render <path.png>] [--no-fs | --allow-dir <dir>] [--json]
+  duckx-cli exec <file.duckx> --commands <commands.json|-> [--out <out.duckx>] [--create] [--dry-run] [--atomic] [--sync-metrics] [--critique] [--strict] [--text] [--render <path.png>] [--allow-recovery] [--live] [--live-target <id|file>] [--agent <name>] [--color <hex|name>] [--label <text>] [--instant] [--no-fs | --allow-dir <dir>] [--json]
+  duckx-cli live <list|ping|context|flush> [--target <id|file>] [--text] [--json]
   duckx-cli image <flip|crop> <file.duckx> --key <key> ... [--out <out.duckx>] [--json]
   duckx-cli export <file.duckx>[/<object>] --out <path.png|jpg|webp|bmp|tga|qoi|tif|svg> [--out <path2>...] [--keys k1,k2] [--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--allow-dir <dir>] [--json]
+  duckx-cli import <file.duckx> --from <input-file> [--out <out.duckx>] [--params <json>] [--plugins-dir <dir>] [--no-fs | --allow-dir <dir>] [--json]
   duckx-cli render-node <file.duckx> [--sink <key-or-name>] --out <path.png|jpg|tif|exr|webp|bmp|tga|qoi|hdr|pnm> [--format <png|jpeg|tiff|exr|webp|bmp|tga|qoi|hdr|pnm>] [--plugins-dir <dir>] [--models-dir <dir>] [--json]
     A Noise node is add_node kind \"noise\". render-node evaluates it through an ImageOutput sink.
   duckx-cli share encode <file.duckx> [--keys k1,k2 | --all] [--keep-local-paths] [--json]
@@ -175,9 +189,10 @@ USAGE:
   duckx-cli share import <file.duckx> <code> [--x <f32>] [--y <f32>] [--out <out.duckx>] [--create] [--json]
   duckx-cli ocr <image-path> [--engine <auto|openthaiv2|ppocrv6|ocrs|ai>] [--provider <id>] [--model <id>] [--mode <plain|markdown>] [--prompt <text>] [--json]
   duckx-cli models [--category <ocr|checkpoints|diffusion_models|vae|loras|upscale|vlm|embeddings|custom>] [--root <dir>] [--json]
-  duckx-cli plugins <list|install|enable|disable|remove|check|run|check-builtin|update-builtin|runtime|setup-venv|install-deps> [...] [--json]
+  duckx-cli plugins <list|install|enable|disable|remove|check|run|run-script|check-builtin|update-builtin|runtime|setup-venv|install-deps> [...] [--json]
   duckx-cli presets <list|save|apply|remove> [...] [--json]
-  duckx-cli mcp [--file <file.duckx>] [--log <path.jsonl>] [--no-fs | --allow-dir <dir>]
+  duckx-cli mcp [--file <file.duckx>] [--attach [<auto|id|file>]] [--profile <full|compact>] [--no-images] [--log <path.jsonl>] [--no-fs | --allow-dir <dir>]
+  duckx-cli --version
   duckx-cli --help
 "
 }
@@ -192,9 +207,14 @@ pub fn run_args_structured(args: &[String]) -> Result<String, CliError> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         return Ok(usage().to_string());
     }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        return Ok(format!("duckx-cli {}", env!("CARGO_PKG_VERSION")));
+    }
     match args[0].as_str() {
         "init" => cmd_init(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
+        "spatial" => cmd_spatial(&args[1..]),
+        "map" => cmd_map(&args[1..]),
         "flows" => cmd_flows(&args[1..]),
         "lint" => cmd_lint(&args[1..]),
         "get" => cmd_get(&args[1..]),
@@ -203,6 +223,7 @@ pub fn run_args_structured(args: &[String]) -> Result<String, CliError> {
         "schema" => schema_cmd::cmd_schema(&args[1..]),
         "exec" => cmd_exec(&args[1..]),
         "image" => cmd_image_dispatch(&args[1..]),
+        "import" => cmd_import_dispatch(&args[1..]),
         "export" => cmd_export(&args[1..]),
         "render-node" => cmd_render_node(&args[1..]),
         "share" => cmd_share(&args[1..]),
@@ -210,6 +231,7 @@ pub fn run_args_structured(args: &[String]) -> Result<String, CliError> {
         "models" => cmd_models(&args[1..]),
         "plugins" => cmd_plugins_dispatch(&args[1..]),
         "presets" => presets_cmd::cmd_presets(&args[1..]),
+        "live" => live_client::cmd_live(&args[1..]),
         "mcp" => {
             let _ = mcp::parse_mcp_args(&args[1..])?;
             Err(CliError::usage(
@@ -226,6 +248,18 @@ pub fn run_args_structured(args: &[String]) -> Result<String, CliError> {
 #[cfg(feature = "render")]
 fn cmd_image_dispatch(args: &[String]) -> Result<String, CliError> {
     image_cmd::cmd_image(args)
+}
+
+#[cfg(feature = "plugins")]
+fn cmd_import_dispatch(args: &[String]) -> Result<String, CliError> {
+    plugins_cmd::cmd_import(args)
+}
+
+#[cfg(not(feature = "plugins"))]
+fn cmd_import_dispatch(_args: &[String]) -> Result<String, CliError> {
+    Err(CliError::unsupported_feature(
+        "`import` requires the `plugins` feature on `duckx-cli`",
+    ))
 }
 
 #[cfg(not(feature = "render"))]
@@ -252,6 +286,158 @@ pub(crate) fn load_package_from_path(path: &Path) -> Result<LoadedPackage, CliEr
         .map_err(|e| CliError::io(format!("Failed to read `{}`: {e}", path.display())))?;
     load_duckx_package(&bytes)
         .map_err(|e| CliError::parse(format!("Failed to parse `{}`: {e}", path.display())))
+}
+
+pub(crate) fn recovery_guard_message(
+    path: &Path,
+    recovery: &duckx_core::RecoveryReport,
+) -> String {
+    let summary = recovery
+        .summary()
+        .unwrap_or_else(|| "recovery issues detected".to_string());
+    let details: Vec<String> = recovery
+        .issues
+        .iter()
+        .take(3)
+        .map(|i| format!("{}: {}", i.code, i.message))
+        .collect();
+    let detail_str = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", details.join("; "))
+    };
+    format!(
+        "Refusing to overwrite `{}` because it opened with recovery abnormalities ({summary}){detail_str}. Overwriting a file opened in recovery mode can drop or wipe fields (often caused by running a stale/older `duckx-cli` binary against a file saved by a newer Duckx Canvas version). Rebuild/update `duckx-cli`, inspect with `duckx-cli inspect \"{}\" --json`, or pass `--allow-recovery` to explicitly save the repaired package.",
+        path.display(),
+        path.display()
+    )
+}
+
+pub(crate) const CLI_BACKUP_MAX_KEEP: usize = 20;
+
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| raw.trim().strip_prefix('V'))
+        .unwrap_or(raw.trim());
+    let core = trimmed
+        .split(['-', '+'])
+        .next()
+        .unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub(crate) fn is_newer_app_version(file_version: &str, cli_version: &str) -> bool {
+    match (parse_semver_triplet(file_version), parse_semver_triplet(cli_version)) {
+        (Some(f), Some(c)) => f > c,
+        _ => false,
+    }
+}
+
+pub(crate) fn version_guard_message(path: &Path, file_version: &str) -> String {
+    format!(
+        "Refusing to overwrite `{}` because it was saved by Duckx Canvas v{file_version}, which is newer than `duckx-cli` v{}. Writing with an older CLI can strip or corrupt newer fields. Update/rebuild `duckx-cli`, inspect with `duckx-cli inspect \"{}\" --json`, or pass `--allow-recovery` to override explicitly.",
+        path.display(),
+        env!("CARGO_PKG_VERSION"),
+        path.display()
+    )
+}
+
+pub(crate) fn backup_existing_file_in_dir(
+    path: &Path,
+    backup_dir: &Path,
+    max_keep: usize,
+) -> std::io::Result<Option<PathBuf>> {
+    if !path.is_file() || max_keep == 0 {
+        return Ok(None);
+    }
+    static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    std::fs::create_dir_all(backup_dir)?;
+    let stem: String = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let seq = BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ts = duckx_core::live::now_epoch_ms();
+    let dest = backup_dir.join(format!("{stem}_{ts}_{seq}.duckx"));
+    std::fs::copy(path, &dest)?;
+
+    let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = std::fs::read_dir(backup_dir)?
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("duckx") {
+                return None;
+            }
+            let modified = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            Some((modified, name, p))
+        })
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old_path) in entries.into_iter().skip(max_keep) {
+        let _ = std::fs::remove_file(old_path);
+    }
+    Ok(Some(dest))
+}
+
+pub(crate) fn backup_existing_file_best_effort(path: &Path) {
+    if std::env::var_os("DUCKX_NO_CLI_BACKUP").is_some() {
+        return;
+    }
+    let dir = duckx_core::AppPaths::resolve().cli_backups_dir();
+    if let Err(err) = backup_existing_file_in_dir(path, &dir, CLI_BACKUP_MAX_KEEP) {
+        eprintln!(
+            "warning: failed to create CLI backup for `{}`: {err}",
+            path.display()
+        );
+    }
+}
+
+pub(crate) fn load_package_for_mutation(
+    path: &Path,
+    allow_recovery: bool,
+) -> Result<LoadedPackage, CliError> {
+    let loaded = load_package_from_path(path)?;
+    if !allow_recovery {
+        if let Some(meta) = &loaded.meta
+            && is_newer_app_version(&meta.app_version, env!("CARGO_PKG_VERSION"))
+        {
+            return Err(CliError::recovery(version_guard_message(
+                path,
+                &meta.app_version,
+            )));
+        }
+        if loaded.recovery.has_abnormalities() {
+            return Err(CliError::recovery(recovery_guard_message(
+                path,
+                &loaded.recovery,
+            )));
+        }
+    }
+    Ok(loaded)
 }
 
 fn parse_file_or_ref(raw: &str) -> (PathBuf, Option<String>) {
@@ -431,13 +617,27 @@ fn cmd_init(args: &[String]) -> Result<String, CliError> {
 fn cmd_inspect(args: &[String]) -> Result<String, CliError> {
     let mut path: Option<PathBuf> = None;
     let mut as_json = false;
+    let mut as_text = false;
     let mut full = false;
     let mut show_sockets = false;
-    for arg in args {
-        match arg.as_str() {
+    let mut live = false;
+    let mut live_target: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--json" => as_json = true,
+            "--text" => as_text = true,
             "--full" => full = true,
             "--sockets" => show_sockets = true,
+            "--live" => live = true,
+            "--live-target" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--live-target`"))?;
+                live_target = Some(v.clone());
+                live = true;
+            }
             a if a.starts_with('-') => {
                 return Err(CliError::usage(format!(
                     "Unknown flag `{a}` for `inspect`"
@@ -453,10 +653,64 @@ fn cmd_inspect(args: &[String]) -> Result<String, CliError> {
                 }
             }
         }
+        i += 1;
+    }
+    if live {
+        let target_hint = live_target
+            .or_else(|| path.as_ref().map(|p| p.display().to_string()));
+        let inst = duckx_core::live::resolve_live_instance(target_hint.as_deref())
+            .map_err(CliError::not_found)?;
+        let selector = path
+            .as_ref()
+            .and_then(|p| split_duckx_reference(&p.to_string_lossy()).map(|(_, s)| s.to_string()));
+        let data = live_client::send_live_request(
+            &inst,
+            duckx_core::live::LiveRequest::Inspect {
+                mode: if as_text {
+                    "observe"
+                } else if full {
+                    "full"
+                } else {
+                    "summary"
+                }
+                .to_string(),
+                ref_selector: selector,
+                tree: false,
+                keys: Vec::new(),
+                kind: None,
+                name: None,
+                parent: None,
+                in_rect: None,
+                full,
+                sockets: show_sockets,
+                text: as_text,
+                width: None,
+                height: None,
+            },
+        )?;
+        if as_text && !as_json {
+            return Ok(data
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string());
+        }
+        return serde_json::to_string_pretty(&data).map_err(|e| CliError::parse(e.to_string()));
     }
     let raw_path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `inspect`"))?;
     let (file_path, inline_selector) = parse_file_or_ref(&raw_path.to_string_lossy());
     let loaded = load_package_from_path(&file_path)?;
+    if as_text && !as_json {
+        let obs_opts = duckx_core::ObserveOptions::default();
+        let text = match inline_selector {
+            Some(sel) => {
+                let roots = resolve_ref_or_err(&loaded.document, &sel)?;
+                duckx_core::observe_subtree_text(&loaded.document, &roots, &obs_opts)
+            }
+            None => duckx_core::observe_document_text(&loaded.document, &obs_opts),
+        };
+        return Ok(text);
+    }
     let opts = InspectOptions {
         include_data: full,
         include_sockets: show_sockets,
@@ -503,6 +757,216 @@ fn cmd_inspect(args: &[String]) -> Result<String, CliError> {
         }
         Ok(out)
     }
+}
+
+fn cmd_spatial(args: &[String]) -> Result<String, CliError> {
+    let mut path: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut live = false;
+    let mut live_target: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--text" => as_json = false,
+            "--live" => live = true,
+            "--live-target" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--live-target`"))?;
+                live_target = Some(v.clone());
+                live = true;
+            }
+            a if a.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "Unknown flag `{a}` for `spatial`"
+                )));
+            }
+            a => {
+                if path.is_none() {
+                    path = Some(PathBuf::from(a));
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `spatial`",
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if live {
+        let target_hint = live_target.or_else(|| path.as_ref().map(|p| p.display().to_string()));
+        let inst = duckx_core::live::resolve_live_instance(target_hint.as_deref())
+            .map_err(CliError::not_found)?;
+        let selector = path
+            .as_ref()
+            .and_then(|p| split_duckx_reference(&p.to_string_lossy()).map(|(_, s)| s.to_string()));
+        let data = live_client::send_live_request(
+            &inst,
+            duckx_core::live::LiveRequest::Inspect {
+                mode: "spatial".to_string(),
+                ref_selector: selector,
+                tree: false,
+                keys: Vec::new(),
+                kind: None,
+                name: None,
+                parent: None,
+                in_rect: None,
+                full: false,
+                sockets: false,
+                text: !as_json,
+                width: None,
+                height: None,
+            },
+        )?;
+        if !as_json {
+            return Ok(data
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string());
+        }
+        return serde_json::to_string_pretty(&data).map_err(|e| CliError::parse(e.to_string()));
+    }
+
+    let raw_path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `spatial`"))?;
+    let (file_path, inline_selector) = parse_file_or_ref(&raw_path.to_string_lossy());
+    let loaded = load_package_from_path(&file_path)?;
+    let opts = duckx_core::SpatialOptions::default();
+    let report = match inline_selector {
+        Some(sel) => {
+            let roots = resolve_ref_or_err(&loaded.document, &sel)?;
+            let ids = collect_subtree_ids(&loaded.document, &roots);
+            duckx_core::analyze_spatial_ids(&loaded.document, &ids, &opts)
+        }
+        None => duckx_core::analyze_spatial(&loaded.document, &opts),
+    };
+    if as_json {
+        serde_json::to_string_pretty(&report).map_err(|e| CliError::parse(e.to_string()))
+    } else {
+        Ok(report.to_text())
+    }
+}
+
+fn cmd_map(args: &[String]) -> Result<String, CliError> {
+    let mut path: Option<PathBuf> = None;
+    let mut width: Option<usize> = None;
+    let mut height: Option<usize> = None;
+    let mut in_rect: Option<Aabb> = None;
+    let mut live = false;
+    let mut live_target: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--width" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--width`"))?;
+                width = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| CliError::usage(format!("Invalid `--width`: `{v}`")))?,
+                );
+            }
+            "--height" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--height`"))?;
+                height = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| CliError::usage(format!("Invalid `--height`: `{v}`")))?,
+                );
+            }
+            "--in-rect" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--in-rect`"))?;
+                in_rect = Some(parse_world_rect(v)?);
+            }
+            "--live" => live = true,
+            "--live-target" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--live-target`"))?;
+                live_target = Some(v.clone());
+                live = true;
+            }
+            a if a.starts_with('-') => {
+                return Err(CliError::usage(format!("Unknown flag `{a}` for `map`")));
+            }
+            a => {
+                if path.is_none() {
+                    path = Some(PathBuf::from(a));
+                } else {
+                    return Err(CliError::usage(
+                        "Unexpected extra positional argument for `map`",
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if live {
+        let target_hint = live_target.or_else(|| path.as_ref().map(|p| p.display().to_string()));
+        let inst = duckx_core::live::resolve_live_instance(target_hint.as_deref())
+            .map_err(CliError::not_found)?;
+        let selector = path
+            .as_ref()
+            .and_then(|p| split_duckx_reference(&p.to_string_lossy()).map(|(_, s)| s.to_string()));
+        let rect_arr = in_rect.map(|r| [r.min.x, r.min.y, r.width(), r.height()]);
+        let data = live_client::send_live_request(
+            &inst,
+            duckx_core::live::LiveRequest::Inspect {
+                mode: "map".to_string(),
+                ref_selector: selector,
+                tree: false,
+                keys: Vec::new(),
+                kind: None,
+                name: None,
+                parent: None,
+                in_rect: rect_arr,
+                full: false,
+                sockets: false,
+                text: true,
+                width,
+                height,
+            },
+        )?;
+        return Ok(data
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string());
+    }
+
+    let raw_path = path.ok_or_else(|| CliError::usage("Missing <file.duckx> for `map`"))?;
+    let (file_path, inline_selector) = parse_file_or_ref(&raw_path.to_string_lossy());
+    let loaded = load_package_from_path(&file_path)?;
+    let mut opts = duckx_core::MapOptions {
+        frame_rect: in_rect,
+        ..Default::default()
+    };
+    if let Some(w) = width {
+        opts.width = w;
+    }
+    if let Some(h) = height {
+        opts.height = h;
+    }
+    let out = match inline_selector {
+        Some(sel) => {
+            let roots = resolve_ref_or_err(&loaded.document, &sel)?;
+            let ids = collect_subtree_ids(&loaded.document, &roots);
+            duckx_core::render_ascii_map_ids(&loaded.document, &ids, &opts)
+        }
+        None => duckx_core::render_ascii_map(&loaded.document, &opts),
+    };
+    Ok(out)
 }
 
 fn cmd_flows(args: &[String]) -> Result<String, CliError> {
@@ -554,6 +1018,9 @@ fn cmd_lint(args: &[String]) -> Result<String, CliError> {
             "--strict" => strict = true,
             "--no-overlap" => opts.check_sibling_overlap = false,
             "--no-overflow" => opts.check_frame_overflow = false,
+            "--no-text-overflow" => opts.check_text_overflow = false,
+            "--no-contrast" => opts.check_contrast = false,
+            "--no-flow-crossing" => opts.check_flow_crossing = false,
             "--json" => as_json = true,
             a if a.starts_with('-') => {
                 return Err(CliError::usage(format!("Unknown flag `{a}` for `lint`")));
@@ -1419,9 +1886,17 @@ fn cmd_exec(args: &[String]) -> Result<String, CliError> {
     let mut sync_metrics = false;
     let mut critique = false;
     let mut strict = false;
+    let mut as_text = false;
     let mut no_fs = false;
     let mut allow_dir: Option<PathBuf> = None;
     let mut render_out: Option<PathBuf> = None;
+    let mut live = false;
+    let mut live_target: Option<String> = None;
+    let mut live_label: Option<String> = None;
+    let mut live_agent: Option<String> = None;
+    let mut live_color: Option<String> = None;
+    let mut live_instant = false;
+    let mut allow_recovery = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1454,12 +1929,45 @@ fn cmd_exec(args: &[String]) -> Result<String, CliError> {
                     .ok_or_else(|| CliError::usage("Missing value after `--render`"))?;
                 render_out = Some(PathBuf::from(v));
             }
+            "--live" => live = true,
+            "--live-target" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--live-target`"))?;
+                live_target = Some(v.clone());
+                live = true;
+            }
+            "--label" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--label`"))?;
+                live_label = Some(v.clone());
+            }
+            "--agent" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--agent`"))?;
+                live_agent = Some(v.clone());
+            }
+            "--color" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--color`"))?;
+                live_color = Some(v.clone());
+            }
+            "--instant" => live_instant = true,
+            "--allow-recovery" => allow_recovery = true,
             "--create" => create = true,
             "--dry-run" => dry_run = true,
             "--atomic" => atomic = true,
             "--sync-metrics" => sync_metrics = true,
             "--critique" => critique = true,
             "--strict" => strict = true,
+            "--text" => as_text = true,
             "--no-fs" => no_fs = true,
             "--json" => {}
             arg if arg.starts_with('-') => {
@@ -1543,6 +2051,37 @@ fn cmd_exec(args: &[String]) -> Result<String, CliError> {
         ]
     };
 
+    if live {
+        let target_hint = live_target.or_else(|| Some(input.display().to_string()));
+        let inst = duckx_core::live::resolve_live_instance(target_hint.as_deref())
+            .map_err(CliError::not_found)?;
+        let data = live_client::send_live_request(
+            &inst,
+            duckx_core::live::LiveRequest::Exec {
+                commands,
+                atomic,
+                label: live_label,
+                agent_name: live_agent.or_else(|| Some("duckx-cli".to_string())),
+                color: live_color,
+                instant: live_instant,
+                strict,
+            },
+        )?;
+        if as_text {
+            let mut text = data
+                .get("observation")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("ok")
+                .to_string();
+            if let Some(crit) = data.get("critique").and_then(serde_json::Value::as_str) {
+                text.push('\n');
+                text.push_str(crit);
+            }
+            return Ok(text);
+        }
+        return serde_json::to_string_pretty(&data).map_err(|e| CliError::parse(e.to_string()));
+    }
+
     let mut session = Session::new(Vec2::new(1280.0, 720.0));
     let saved_view = if create && !input.exists() {
         None
@@ -1550,7 +2089,11 @@ fn cmd_exec(args: &[String]) -> Result<String, CliError> {
         if matches!(fs_policy, FsPolicy::AllowDir(_)) {
             fs_policy.check_read(&input).map_err(CliError::sandbox)?;
         }
-        let loaded = load_package_from_path(&input)?;
+        let loaded = if dry_run {
+            load_package_from_path(&input)?
+        } else {
+            load_package_for_mutation(&input, allow_recovery)?
+        };
         session.replace_document(loaded.document);
         session.select_set(loaded.selection);
         loaded.view.and_then(|v| match v {
@@ -1567,7 +2110,8 @@ fn cmd_exec(args: &[String]) -> Result<String, CliError> {
         }
     };
 
-    let results = if atomic {
+    let before_snap = duckx_core::CanvasSnapshot::capture(session.document());
+    let results = if atomic || strict {
         session
             .dispatch_batch_atomic_with_policy(commands, Some("cli".to_string()), &fs_policy)
             .map_err(map_exec_err)?
@@ -1591,18 +2135,19 @@ fn cmd_exec(args: &[String]) -> Result<String, CliError> {
         }
     }
 
-    let lint_report = if critique || strict {
-        Some(lint_document(session.document(), &LintOptions::default()))
-    } else {
-        None
-    };
+    let lint_report = lint_document(session.document(), &LintOptions::default());
+    let critique_text = lint_report.critique_text();
 
-    if strict
-        && let Some(rep) = &lint_report
-        && !rep.findings.is_empty()
-    {
-        return Err(CliError::lint(rep.summary_text()));
+    if strict && !lint_report.findings.is_empty() {
+        return Err(CliError::lint(lint_report.summary_text()));
     }
+
+    let observation = duckx_core::observe_delta_text(
+        &before_snap,
+        session.document(),
+        session.epoch(),
+        &duckx_core::ObserveOptions::default(),
+    );
 
     if !dry_run {
         let options = SaveOptions {
@@ -1611,6 +2156,7 @@ fn cmd_exec(args: &[String]) -> Result<String, CliError> {
             app_name: Some("duckx-cli".to_string()),
             app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         };
+        backup_existing_file_best_effort(&out_path);
         save_duckx_to_path(&out_path, session.document(), options).map_err(|e| {
             CliError::io(format!("Failed to save `{}`: {e}", out_path.display()))
         })?;
@@ -1647,21 +2193,35 @@ fn cmd_exec(args: &[String]) -> Result<String, CliError> {
         }));
     }
 
-    if lint_report.is_none() && render_info.is_none() {
-        serde_json::to_string_pretty(&results).map_err(|e| CliError::parse(e.to_string()))
-    } else {
-        let mut payload = serde_json::json!({
-            "ok": true,
-            "results": results,
-        });
-        if let Some(rep) = lint_report {
-            payload["lint"] = serde_json::to_value(rep).map_err(|e| CliError::parse(e.to_string()))?;
+    if as_text {
+        let mut out = observation;
+        if let Some(crit) = critique_text {
+            out.push('\n');
+            out.push_str(&crit);
         }
-        if let Some(ri) = render_info {
-            payload["render"] = ri;
-        }
-        serde_json::to_string_pretty(&payload).map_err(|e| CliError::parse(e.to_string()))
+        return Ok(out);
     }
+
+    if !critique && !strict && render_info.is_none() {
+        return serde_json::to_string_pretty(&results).map_err(|e| CliError::parse(e.to_string()));
+    }
+
+    let mut payload = serde_json::json!({
+        "ok": true,
+        "results": results,
+        "observation": observation,
+    });
+    if let Some(crit) = critique_text {
+        payload["critique"] = serde_json::Value::String(crit);
+    }
+    if critique || strict {
+        payload["lint"] =
+            serde_json::to_value(lint_report).map_err(|e| CliError::parse(e.to_string()))?;
+    }
+    if let Some(ri) = render_info {
+        payload["render"] = ri;
+    }
+    serde_json::to_string_pretty(&payload).map_err(|e| CliError::parse(e.to_string()))
 }
 
 #[cfg(not(feature = "ocr"))]
@@ -1885,6 +2445,7 @@ fn cmd_share_import(args: &[String]) -> Result<String, CliError> {
     let mut x = 0.0f32;
     let mut y = 0.0f32;
     let mut create = false;
+    let mut allow_recovery = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -1920,6 +2481,7 @@ fn cmd_share_import(args: &[String]) -> Result<String, CliError> {
                 out_path = Some(PathBuf::from(v));
             }
             "--create" => create = true,
+            "--allow-recovery" => allow_recovery = true,
             "--json" => as_json = true,
             arg if arg.starts_with('-') => {
                 return Err(CliError::usage(format!(
@@ -1952,7 +2514,7 @@ fn cmd_share_import(args: &[String]) -> Result<String, CliError> {
     let saved_view = if create && !input.exists() {
         None
     } else {
-        let loaded = load_package_from_path(&input)?;
+        let loaded = load_package_for_mutation(&input, allow_recovery)?;
         session.replace_document(loaded.document);
         session.select_set(loaded.selection);
         loaded.view.and_then(|v| match v {
@@ -1982,6 +2544,7 @@ fn cmd_share_import(args: &[String]) -> Result<String, CliError> {
         app_name: Some("duckx-cli".to_string()),
         app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
+    backup_existing_file_best_effort(&out_path);
     save_duckx_to_path(&out_path, session.document(), options)
         .map_err(|e| CliError::io(format!("Failed to save `{}`: {e}", out_path.display())))?;
 
@@ -5272,4 +5835,376 @@ def main(addon: duckx.Addon):
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(test)]
+    pub(crate) fn write_test_recovery_duckx(path: &Path) {
+        fn crc32_ieee(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        let name = b"manifest.json";
+        let data = br#"{"format":"duckx","version":3,"counts":{"objects":1,"nodes":0,"wires":0,"assets":0,"cache":0}}"#;
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        let mut zip = Vec::new();
+        // Local file header
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&size.to_le_bytes());
+        zip.extend_from_slice(&size.to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(data);
+        // Central directory header
+        let cd_offset = zip.len() as u32;
+        zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&size.to_le_bytes());
+        zip.extend_from_slice(&size.to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(name);
+        let cd_size = (zip.len() as u32) - cd_offset;
+        // End of central directory
+        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        std::fs::write(path, zip).unwrap();
+    }
+
+    #[test]
+    fn cli_exec_refuses_to_overwrite_recovery_package_without_allow_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "duckx-cli-recovery-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let doc_path = dir.join("damaged.duckx");
+        let cmds_path = dir.join("cmds.json");
+        std::fs::write(
+            &cmds_path,
+            serde_json::json!([
+                { "cmd": "add_rect", "name": "R", "x": 0.0, "y": 0.0, "width": 80.0, "height": 40.0 }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        write_test_recovery_duckx(&doc_path);
+        let original_bytes = std::fs::read(&doc_path).unwrap();
+
+        let err = run_args_structured(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--atomic".into(),
+        ])
+        .expect_err("exec must refuse to overwrite recovery package");
+        assert_eq!(err.code, "recovery");
+        assert_eq!(err.exit_code(), 5);
+        assert_eq!(
+            std::fs::read(&doc_path).unwrap(),
+            original_bytes,
+            "refused exec must leave file untouched"
+        );
+
+        let ok = run_args_structured(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--atomic".into(),
+            "--allow-recovery".into(),
+        ]);
+        assert!(ok.is_ok(), "exec with --allow-recovery should succeed: {ok:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_test_duckx_with_app_version(path: &Path, app_version: &str) {
+        fn crc32_ieee(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        let manifest = format!(
+            r#"{{"format":"duckx","version":3,"app_name":"duckx-canvas","app_version":"{app_version}","saved_at":"2026-12-27T00:00:00Z","counts":{{"objects":0,"nodes":0,"wires":0,"assets":0,"cache":0}}}}"#
+        );
+        let entries: Vec<(&[u8], &[u8])> = vec![
+            (b"manifest.json", manifest.as_bytes()),
+            (b"canvas.json", br#"{"order":[],"selection":[]}"#),
+            (b"graph/nodes.json", b"[]"),
+            (b"graph/wires.json", b"[]"),
+        ];
+        let mut zip = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in &entries {
+            let offset = zip.len() as u32;
+            let crc = crc32_ieee(data);
+            let size = data.len() as u32;
+            zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&crc.to_le_bytes());
+            zip.extend_from_slice(&size.to_le_bytes());
+            zip.extend_from_slice(&size.to_le_bytes());
+            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(name);
+            zip.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name);
+        }
+        let cd_offset = zip.len() as u32;
+        let cd_size = cd.len() as u32;
+        zip.extend_from_slice(&cd);
+        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        std::fs::write(path, zip).unwrap();
+    }
+
+    #[test]
+    fn cli_exec_refuses_newer_app_version_and_allows_override() {
+        let dir = std::env::temp_dir().join(format!(
+            "duckx-cli-version-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let doc_path = dir.join("future.duckx");
+        let cmds_path = dir.join("cmds.json");
+        write_test_duckx_with_app_version(&doc_path, "99.0.0");
+        let original_bytes = std::fs::read(&doc_path).unwrap();
+        std::fs::write(
+            &cmds_path,
+            serde_json::json!([
+                { "cmd": "add_rect", "name": "R", "x": 0.0, "y": 0.0, "width": 80.0, "height": 40.0 }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let err = run_args_structured(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--atomic".into(),
+        ])
+        .expect_err("exec must refuse newer app_version");
+        assert_eq!(err.code, "recovery");
+        assert_eq!(err.exit_code(), 5);
+        assert!(err.message.contains("99.0.0"), "{}", err.message);
+        assert_eq!(std::fs::read(&doc_path).unwrap(), original_bytes);
+
+        let ok = run_args_structured(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--atomic".into(),
+            "--allow-recovery".into(),
+        ]);
+        assert!(ok.is_ok(), "{ok:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_backup_creates_copy_and_rotates_to_max_keep() {
+        let dir = std::env::temp_dir().join(format!("duckx-cli-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backup_dir = dir.join("cli-backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("board.duckx");
+        std::fs::write(&doc_path, b"original-bytes-123").unwrap();
+
+        let mut last = None;
+        for _ in 0..5 {
+            last = backup_existing_file_in_dir(&doc_path, &backup_dir, 3).unwrap();
+        }
+        let backup_path = last.expect("backup path");
+        assert_eq!(std::fs::read(&backup_path).unwrap(), b"original-bytes-123");
+        let count = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("duckx"))
+            .count();
+        assert_eq!(count, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_version_flag_prints_crate_version() {
+        let out = run_args(&["--version".into()]).unwrap();
+        assert_eq!(out, format!("duckx-cli {}", env!("CARGO_PKG_VERSION")));
+        let out_short = run_args(&["-V".into()]).unwrap();
+        assert_eq!(out_short, format!("duckx-cli {}", env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn cli_exec_usage_mentions_live_agent() {
+        let text = usage();
+        assert!(text.contains("--agent <name>"), "{text}");
+        assert!(text.contains("--color <hex|name>"), "{text}");
+    }
+
+    #[test]
+    fn cli_inspect_text_and_exec_text_show_delta_and_auto_critique() {
+        let dir = std::env::temp_dir().join(format!("duckx-cli-observe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("obs.duckx");
+        let clean_cmds = dir.join("clean.json");
+        let overlap_cmds = dir.join("overlap.json");
+
+        std::fs::write(
+            &clean_cmds,
+            serde_json::to_vec(&serde_json::json!([
+                { "cmd": "add_frame", "name": "Card", "x": 0.0, "y": 0.0, "width": 300.0, "height": 200.0, "as": "card" },
+                { "cmd": "add_text", "name": "Title", "text": "Clean Header", "x": 20.0, "y": 24.0, "width": 200.0, "parent_key": "$card" }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &overlap_cmds,
+            serde_json::to_vec(&serde_json::json!([
+                { "cmd": "add_rect", "name": "A", "x": 500.0, "y": 0.0, "width": 80.0, "height": 80.0 },
+                { "cmd": "add_rect", "name": "B", "x": 520.0, "y": 10.0, "width": 80.0, "height": 80.0 }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let clean_out = run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--create".into(),
+            "--commands".into(),
+            clean_cmds.display().to_string(),
+            "--text".into(),
+        ])
+        .unwrap();
+        assert!(clean_out.contains("(+2 ~0 -0)"), "{clean_out}");
+        assert!(clean_out.contains("\"Clean Header\""), "{clean_out}");
+        assert!(!clean_out.contains("lint["), "{clean_out}");
+
+        let overlap_out = run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            overlap_cmds.display().to_string(),
+            "--text".into(),
+        ])
+        .unwrap();
+        assert!(overlap_out.contains("(+2 ~0 -0)"), "{overlap_out}");
+        assert!(
+            overlap_out.contains("lint[warning|SIBLING_OVERLAP]"),
+            "{overlap_out}"
+        );
+
+        let inspect_out = run_args(&[
+            "inspect".into(),
+            doc_path.display().to_string(),
+            "--text".into(),
+        ])
+        .unwrap();
+        assert!(inspect_out.contains("canvas: 4 objects"), "{inspect_out}");
+        assert!(inspect_out.contains("\"Card\""), "{inspect_out}");
+
+        let spatial_txt = run_args(&["spatial".into(), doc_path.display().to_string()]).unwrap();
+        assert!(spatial_txt.contains("spatial: 4 objects"), "{spatial_txt}");
+        assert!(spatial_txt.contains("OVERLAPS"), "{spatial_txt}");
+        assert!(spatial_txt.contains("INSIDE"), "{spatial_txt}");
+
+        let spatial_json = run_args(&[
+            "spatial".into(),
+            doc_path.display().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let sp_val: serde_json::Value = serde_json::from_str(&spatial_json).unwrap();
+        assert_eq!(sp_val["objects"], 4);
+        assert_eq!(sp_val["occlusions"].as_array().unwrap().len(), 1);
+
+        let map_txt = run_args(&[
+            "map".into(),
+            doc_path.display().to_string(),
+            "--width".into(),
+            "48".into(),
+            "--height".into(),
+            "16".into(),
+        ])
+        .unwrap();
+        assert!(map_txt.contains("grid 48x16"), "{map_txt}");
+        assert!(map_txt.contains("legend:"), "{map_txt}");
+        assert!(map_txt.contains("overlaps:"), "{map_txt}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

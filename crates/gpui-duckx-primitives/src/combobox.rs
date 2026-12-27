@@ -241,6 +241,7 @@ struct ListChrome {
     small_r: Pixels,
     med_pad: f32,
     hover_bg: Hsla,
+    hover_border: Hsla,
     active_bg: Hsla,
     active_border: Hsla,
 }
@@ -591,7 +592,9 @@ fn render_list(
                                 transparent_hsla()
                             })
                             .when(is_selected, |d| d.bg(chrome.active_bg))
-                            .when(is_highlighted && !is_selected, |d| d.bg(chrome.hover_bg))
+                            .when(is_highlighted && !is_selected, |d| {
+                                d.bg(chrome.hover_bg).border_color(chrome.hover_border)
+                            })
                             .when_some(
                                 {
                                     let op = if opt.disabled {
@@ -607,7 +610,12 @@ fn render_list(
                                 d.cursor_pointer()
                                     .hover({
                                         let hover_bg = chrome.hover_bg;
-                                        move |style| style.bg(hover_bg)
+                                        let hover_border = if is_selected {
+                                            chrome.active_border
+                                        } else {
+                                            chrome.hover_border
+                                        };
+                                        move |style| style.bg(hover_bg).border_color(hover_border)
                                     })
                                     .on_mouse_move(move |_, _, cx| {
                                         let Some(st) = &hover_st else {
@@ -819,6 +827,7 @@ impl RenderOnce for Combobox {
             small_r: px(theme.frame.radius(FrameTier::Small)),
             med_pad: theme.frame.padding(FrameTier::Medium),
             hover_bg: to_hsla(theme.button_hover_bg()),
+            hover_border: to_hsla(theme.button.border_hover),
             active_bg: to_hsla(theme.button_active_bg()),
             active_border: to_hsla(theme.button.border_active),
         };

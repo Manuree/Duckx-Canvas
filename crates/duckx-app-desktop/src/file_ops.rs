@@ -136,6 +136,7 @@ impl Editor {
             window.set_window_title(&full);
             self.doc_io.last_window_title = full;
         }
+        self.sync_live_bridge_manifest(&base);
     }
 
     pub(crate) fn register_close_handler(&mut self, window: &mut Window, cx: &mut Context<Self>) {

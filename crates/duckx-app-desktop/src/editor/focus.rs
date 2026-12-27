@@ -258,28 +258,31 @@ impl Editor {
         let ids: Vec<ObjectId> = self.session.selection().iter().collect();
         if ids.is_empty() {
             if self.viewport_focus_restore {
-                self.session
-                    .context_mut()
-                    .viewport_mut()
-                    .set_zoom(UNFOCUS_ZOOM);
+                self.animate_camera_to(None, Some(UNFOCUS_ZOOM), cx);
                 self.viewport_focus_restore = false;
-                self.note_zoom_interaction(cx);
             } else {
                 self.show_toast(SnackbarKind::Info, "Nothing to focus", cx);
             }
             cx.notify();
             return;
         }
-        if self.fit_objects(&ids) {
+        if self.animate_fit_objects(&ids, cx) {
             self.viewport_focus_restore = true;
             self.quick_look = None;
-            self.note_zoom_interaction(cx);
         } else {
             self.show_toast(SnackbarKind::Info, "Nothing to focus", cx);
         }
         cx.notify();
     }
 
+    pub(crate) fn animate_fit_objects(&mut self, ids: &[ObjectId], cx: &mut Context<Self>) -> bool {
+        let Some(bounds) = union_world_bounds(&self.session, ids) else {
+            return false;
+        };
+        self.animate_camera_fit_bounds(bounds, FOCUS_FILL_RATIO, cx)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn fit_objects(&mut self, ids: &[ObjectId]) -> bool {
         let Some(bounds) = union_world_bounds(&self.session, ids) else {
             return false;
@@ -306,9 +309,8 @@ impl Editor {
             return;
         };
         self.session.select_only(object_id);
-        if self.fit_objects(&[object_id]) {
+        if self.animate_fit_objects(&[object_id], cx) {
             self.viewport_focus_restore = true;
-            self.note_zoom_interaction(cx);
         }
         self.quick_look = None;
         self.set_tool("select", window, cx);

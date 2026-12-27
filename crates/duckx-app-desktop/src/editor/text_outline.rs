@@ -3,10 +3,13 @@
 use super::*;
 
 use duckx_core::{
-    AddObject, AddObjectsBatch, ConvertTextToPaths, NewObject, NodeParams, ObjectId, OpResult,
-    Payload, TextPathReplacement, Vec2,
+    AddObject, AddObjectsBatch, ConnectSockets, ConvertTextToPaths, NewObject, NodeParams,
+    ObjectId, OpResult, Payload, Rgba, SocketKey, TextPathReplacement, Transform2D, Vec2,
 };
-use duckx_render::{text_to_vector_in_world, text_to_vector_local_opts};
+use duckx_render::{
+    text_to_vector_in_world_with_options, text_to_vector_local_with_options,
+    vector_paths_to_svg_output,
+};
 use gpui_duckx::{ObjectBarButton, ObjectBarItem, UI_FONT_FAMILY};
 
 impl Editor {
@@ -30,7 +33,14 @@ impl Editor {
             let Some(Payload::Text(text)) = self.session.document().object_payload(text_id) else {
                 continue;
             };
-            match text_to_vector_in_world(&text, transform, UI_FONT_FAMILY, fonts) {
+            match text_to_vector_in_world_with_options(
+                &text,
+                transform,
+                UI_FONT_FAMILY,
+                fonts,
+                true,
+                true,
+            ) {
                 Ok(imported) => {
                     skipped_total += imported.skipped.len();
                     path_count += imported.items.len();
@@ -51,7 +61,10 @@ impl Editor {
             return;
         }
 
-        match self.session.exec(ConvertTextToPaths { replacements }) {
+        match self.session.exec(ConvertTextToPaths {
+            replacements,
+            group_per_text: true,
+        }) {
             OpResult::Done(_) => {
                 if skipped_total > 0 {
                     self.show_toast(
@@ -90,8 +103,13 @@ impl Editor {
         };
 
         let fonts = super::rasterize::collect_bundled_fonts(cx);
-        let imported =
-            match text_to_vector_local_opts(&src_text, UI_FONT_FAMILY, fonts, split_by_color) {
+        let imported = match text_to_vector_local_with_options(
+            &src_text,
+            UI_FONT_FAMILY,
+            fonts,
+            split_by_color,
+            true,
+        ) {
                 Ok(imported) => imported,
                 Err(err) => {
                     self.show_toast(SnackbarKind::Warning, err, cx);
@@ -132,6 +150,97 @@ impl Editor {
             cx.notify();
         } else {
             self.show_toast(SnackbarKind::Error, "Failed to place outlines", cx);
+        }
+    }
+
+    pub(crate) fn place_svg_from_node(
+        &mut self,
+        node_id: ObjectId,
+        connect: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let split_by_color = match self.session.document().object_payload(node_id) {
+            Some(Payload::Node(node)) => match node.params {
+                NodeParams::CreateOutline { split_by_color } => split_by_color,
+                _ => return,
+            },
+            _ => return,
+        };
+        let Some((_, src_text)) = self.session.document().connected_text_source(node_id) else {
+            self.show_toast(SnackbarKind::Warning, "Connect a Text source first", cx);
+            return;
+        };
+
+        let fonts = super::rasterize::collect_bundled_fonts(cx);
+        let imported = match text_to_vector_local_with_options(
+            &src_text,
+            UI_FONT_FAMILY,
+            fonts,
+            split_by_color,
+            true,
+        ) {
+            Ok(imported) => imported,
+            Err(err) => {
+                self.show_toast(SnackbarKind::Warning, err, cx);
+                return;
+            }
+        };
+        if imported.items.is_empty() {
+            self.show_toast(SnackbarKind::Warning, "No outlineable glyphs found", cx);
+            return;
+        }
+
+        let svg_pairs: Vec<(duckx_core::VectorPath, Transform2D)> = imported
+            .items
+            .iter()
+            .map(|(_, path, xform)| (path.clone(), *xform))
+            .collect();
+        let out = vector_paths_to_svg_output(&svg_pairs);
+        let width = out.width.abs().max(1.0);
+        let height = out.height.abs().max(1.0);
+        let (base_x, base_y) = self
+            .session
+            .document()
+            .world_aabb(node_id)
+            .map(|aabb| (aabb.max.x + 32.0, aabb.min.y))
+            .unwrap_or((0.0, 0.0));
+
+        if let OpResult::Done(svg_id) = self.session.exec(AddObject {
+            name: "Text Outline".to_string(),
+            object: NewObject::Svg {
+                width,
+                height,
+                color: Rgba::new(1.0, 1.0, 1.0, 1.0),
+                preserve_colors: true,
+                bytes: out.svg.into_bytes(),
+            },
+            transform: Transform2D {
+                translation: Vec2::new(base_x, base_y),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) {
+            if connect {
+                let _ = self.session.exec(ConnectSockets {
+                    from_object: node_id,
+                    from_socket: SocketKey::PATH,
+                    to_object: svg_id,
+                    to_socket: SocketKey::PATH,
+                });
+            }
+            self.session.select_only(svg_id);
+            self.show_toast(
+                SnackbarKind::Info,
+                if connect {
+                    "Placed and connected SVG object"
+                } else {
+                    "Placed SVG object"
+                },
+                cx,
+            );
+            cx.notify();
+        } else {
+            self.show_toast(SnackbarKind::Error, "Failed to place SVG object", cx);
         }
     }
 

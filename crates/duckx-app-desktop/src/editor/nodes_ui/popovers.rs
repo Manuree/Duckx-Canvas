@@ -737,14 +737,17 @@ impl Editor {
                     .density(density);
 
                     layer = layer.child(
-                        div()
-                            .id("canvas-get-socket-popup")
-                            .absolute()
-                            .left(origin.x)
-                            .top(origin.y)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                            .child(picker),
+                        deferred(
+                            div()
+                                .id("canvas-get-socket-popup")
+                                .absolute()
+                                .left(origin.x)
+                                .top(origin.y)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                .child(picker),
+                        )
+                        .with_priority(5),
                     );
                 }
             }
@@ -790,14 +793,17 @@ impl Editor {
                     .density(density);
 
                     layer = layer.child(
-                        div()
-                            .id("canvas-set-socket-popup")
-                            .absolute()
-                            .left(origin.x)
-                            .top(origin.y)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                            .child(picker),
+                        deferred(
+                            div()
+                                .id("canvas-set-socket-popup")
+                                .absolute()
+                                .left(origin.x)
+                                .top(origin.y)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                .child(picker),
+                        )
+                        .with_priority(5),
                     );
                 }
             }
@@ -856,14 +862,17 @@ impl Editor {
                     .theme(theme.clone())
                     .density(density);
                     layer = layer.child(
-                        div()
-                            .id("canvas-wire-move-popup")
-                            .absolute()
-                            .left(origin.x)
-                            .top(origin.y)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                            .child(menu),
+                        deferred(
+                            div()
+                                .id("canvas-wire-move-popup")
+                                .absolute()
+                                .left(origin.x)
+                                .top(origin.y)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                .child(menu),
+                        )
+                        .with_priority(5),
                     );
                 }
             }

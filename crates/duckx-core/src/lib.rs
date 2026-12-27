@@ -25,9 +25,11 @@ mod io_recover;
 mod io_v2;
 mod io_v3;
 pub mod legacy;
+pub mod live;
 pub mod recovery;
 pub mod lint;
 pub mod math;
+pub mod observe;
 pub mod ops;
 pub mod paths;
 pub mod schema;
@@ -38,6 +40,7 @@ pub mod share;
 mod history_orders;
 pub mod snap_source;
 pub mod snap_targets;
+pub mod spatial_view;
 pub mod style;
 
 pub use duckx_geom::snap::{Axis, SnapKind};
@@ -49,6 +52,11 @@ pub use snap_source::{ObjectSnapGeometry, extract_object_snap_geometry};
 pub use snap_targets::{
     SNAP_TARGET_BUDGET, SnapAnchor, SnapConfig, SnapGuideOverlay, SnapLine, SnapQuery, SnapResult,
     SnapTargets,
+};
+pub use spatial_view::{
+    ContainmentRelation, MapOptions, NeighborAxis, NeighborRelation, OcclusionKind,
+    OcclusionRelation, SpatialOptions, SpatialReport, analyze_spatial, analyze_spatial_ids,
+    render_ascii_map, render_ascii_map_ids,
 };
 
 pub use bento::{
@@ -128,7 +136,7 @@ pub use data::{
     types_compatible, union_tight_aabb,
     WorleyFeature,
 };
-pub use events::SessionEvent;
+pub use events::{SessionEvent, SessionEventDto};
 pub use host::{ClipboardEffects, PlatformHost, TextMeasurer};
 pub use id::{Arena, AssetId, ConnectionId, GenerationalId, LinkId, ObjectId, PayloadId};
 pub use image_format::{
@@ -150,6 +158,11 @@ pub use io_flow::{flow_from_json, flow_json_merge_patch, flow_to_json};
 pub use legacy::{LegacyImport, SkipReason, SkippedObject, load_legacy_v4};
 pub use lint::{LintCode, LintFinding, LintOptions, LintReport, LintSeverity, lint_document};
 pub use math::{Aabb, Affine2, Transform2D, Vec2};
+pub use observe::{
+    CanvasDelta, CanvasSnapshot, ObjectDelta, ObjectObservation, ObserveOptions, diff_snapshots,
+    format_live_context_text, format_object_line, observe_delta_text, observe_document_text,
+    observe_ids_text, observe_subtree_text,
+};
 pub use ops::{
     ActiveScaleSnap, AddFlow, AddObject, AddObjectsBatch, AlignKind, AlignObjectIds, AlignObjects, AlignPathPoints,
     AlignTarget, ApplyPayloads, ApplyTransforms, AssignComicPanelImages, Cardinal, CommittedEdit,
@@ -177,11 +190,19 @@ pub use ops::{
     merge_frame_into_document, path_contours_fill_contains, path_points_world_aabb,
     transform_path_points, world_subpath_to_local,
 };
+pub use live::{
+    DerivedCursorStep, LIVE_MAX_LINE_BYTES, LIVE_PROTOCOL_VERSION, LiveContextSnapshot,
+    LiveInstanceInfo, LiveRequest, LiveResponse, LiveSelectionItem, LiveViewportSnapshot,
+    LiveWireRequest, extract_derived_cursor_steps, generate_live_token, list_live_instances,
+    list_live_instances_in_dir, now_epoch_ms, remove_instance_manifest, resolve_live_instance,
+    resolve_live_instance_in_dir, write_instance_manifest, write_instance_manifest_in_dir,
+};
 pub use paths::AppPaths;
 pub use schema::{
     DocumentInspect, FlowEndInspect, FlowInspect, FlowPointerInspect, InspectOptions,
     NodeCatalogEntry, ObjectInspect, SocketInfo, TransformInspect, WireInspect,
-    canonical_kind_name, collect_subtree_ids, default_payload_for_kind, flows_text,
+    build_session_snapshot, canonical_kind_name, collect_subtree_ids, default_payload_for_kind,
+    flows_text,
     format_object_reference, inspect_document, inspect_document_with_options, inspect_flows,
     inspect_object, inspect_object_with_options, inspect_subtree, inspect_subtree_with_options,
     json_merge_patch, node_catalog, node_from_json, object_hierarchy_path, patch_existing_payload,

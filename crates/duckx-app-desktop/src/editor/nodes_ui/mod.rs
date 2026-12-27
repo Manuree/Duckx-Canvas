@@ -26,7 +26,7 @@ use duckx_core::{
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, DispatchPhase, ElementId, InteractiveElement,
     IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    SharedString, Size, Styled, canvas, div, point, px, size,
+    SharedString, Size, Styled, canvas, deferred, div, point, px, size,
 };
 use gpui_duckx::{
     Button, CanvasGesture, ClampedImage, Color, ColorFill, Density, DropdownItem, DropdownOption,
@@ -153,14 +153,13 @@ pub(super) fn socket_menu_origin(
             (area.stage_size.height - insets.top - insets.bottom).max(px(0.0)),
         ),
     );
-    socket_picker_at_cursor(
-        cursor,
-        size(
-            picker_w,
-            socket_picker_height(row_count, area.theme, area.density),
-        ),
-        safe,
-    )
+    let picker_h = socket_picker_height(row_count, area.theme, area.density);
+    let top = if cursor.y + picker_h > safe.bottom() {
+        cursor.y - picker_h - px(20.0)
+    } else {
+        cursor.y
+    };
+    socket_picker_at_cursor(point(cursor.x, top), size(picker_w, picker_h), safe)
 }
 
 pub(super) fn node_key(id: ObjectId) -> String {

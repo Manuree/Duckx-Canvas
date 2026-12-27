@@ -20,8 +20,8 @@ use crate::models::{ModelCategory, ModelRegistry};
 
 use super::manifest::{PluginConfig, PluginError, discover_plugins};
 use super::worker::{
-    LoadedModelsResponse, PythonWorker, SyncPluginsResponse, UnloadModelsResponse, WorkerEvent,
-    WorkerHealth, detect_python,
+    LoadedModelsResponse, PythonWorker, ScriptExecResult, SyncPluginsResponse,
+    UnloadModelsResponse, WorkerEvent, WorkerHealth, detect_python,
 };
 
 #[derive(Clone, Debug)]
@@ -308,6 +308,150 @@ impl SharedPythonWorker {
                     .as_ref()
                     .ok_or_else(|| PluginError::Worker("Worker restart failed".to_string()))?;
                 worker.execute_object(type_id, inputs, params, cancel_flag, on_event)
+            }
+        }
+    }
+
+    /// Executes a registered `duckx.Script` with a read-only `doc_snapshot`, restarting once on crash.
+    pub fn execute_script<F>(
+        &self,
+        script_id: &str,
+        doc_snapshot: serde_json::Value,
+        inputs: serde_json::Value,
+        params: serde_json::Value,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        on_event: F,
+    ) -> Result<ScriptExecResult, PluginError>
+    where
+        F: FnMut(WorkerEvent),
+    {
+        self.execute_with_doc(
+            "script",
+            script_id,
+            inputs,
+            params,
+            Some(doc_snapshot),
+            cancel_flag,
+            on_event,
+        )
+    }
+
+    /// Executes a registered declarative UI event handler (`kind == "ui_event"`).
+    pub fn execute_ui_event<F>(
+        &self,
+        handler_id: &str,
+        event: serde_json::Value,
+        doc_snapshot: serde_json::Value,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        on_event: F,
+    ) -> Result<ScriptExecResult, PluginError>
+    where
+        F: FnMut(WorkerEvent),
+    {
+        let inputs = serde_json::json!({ "event": event });
+        self.execute_with_doc(
+            "ui_event",
+            handler_id,
+            inputs,
+            serde_json::json!({}),
+            Some(doc_snapshot),
+            cancel_flag,
+            on_event,
+        )
+    }
+
+    /// Executes a registered `addon.on_event` hook with a batch of `SessionEventDto`s.
+    pub fn execute_event_hook<F>(
+        &self,
+        hook_id: &str,
+        events: &[duckx_core::SessionEventDto],
+        doc_snapshot: serde_json::Value,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        on_event: F,
+    ) -> Result<ScriptExecResult, PluginError>
+    where
+        F: FnMut(WorkerEvent),
+    {
+        let first = events
+            .first()
+            .map(|e| serde_json::to_value(e).unwrap_or_default())
+            .unwrap_or(serde_json::Value::Null);
+        let inputs = serde_json::json!({
+            "event": first,
+            "events": events,
+        });
+        self.execute_with_doc(
+            "event_hook",
+            hook_id,
+            inputs,
+            serde_json::json!({}),
+            Some(doc_snapshot),
+            cancel_flag,
+            on_event,
+        )
+    }
+
+    /// Executes any plugin target with an optional `doc_snapshot`, restarting once on crash.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_with_doc<F>(
+        &self,
+        kind: &str,
+        target_id: &str,
+        inputs: serde_json::Value,
+        params: serde_json::Value,
+        doc_snapshot: Option<serde_json::Value>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        mut on_event: F,
+    ) -> Result<ScriptExecResult, PluginError>
+    where
+        F: FnMut(WorkerEvent),
+    {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PluginError::Worker("Worker mutex poisoned".to_string()))?;
+        ensure_ready_locked(&mut guard, &self.epoch)?;
+        let res = {
+            let worker = guard
+                .worker
+                .as_ref()
+                .ok_or_else(|| PluginError::Worker("Worker unavailable".to_string()))?;
+            worker.execute_with_doc(
+                kind,
+                target_id,
+                inputs.clone(),
+                params.clone(),
+                doc_snapshot.clone(),
+                cancel_flag.clone(),
+                &mut on_event,
+            )
+        };
+        match res {
+            Ok(out) => Ok(out),
+            Err(PluginError::Cancelled) => Err(PluginError::Cancelled),
+            Err(err) => {
+                let alive = guard.worker.as_ref().is_some_and(|w| w.health().is_ok());
+                if alive {
+                    return Err(err);
+                }
+                if let Some(mut dead) = guard.worker.take() {
+                    dead.shutdown();
+                }
+                guard.needs_sync = true;
+                ensure_ready_locked(&mut guard, &self.epoch)?;
+                let worker = guard
+                    .worker
+                    .as_ref()
+                    .ok_or_else(|| PluginError::Worker("Worker restart failed".to_string()))?;
+                worker.execute_with_doc(
+                    kind,
+                    target_id,
+                    inputs,
+                    params,
+                    doc_snapshot,
+                    cancel_flag,
+                    on_event,
+                )
             }
         }
     }

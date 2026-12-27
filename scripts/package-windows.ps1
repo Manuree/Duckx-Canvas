@@ -170,6 +170,23 @@ if (-not $CliOnly) {
 if (-not (Test-Path -LiteralPath $BuiltCliExe -PathType Leaf)) {
     throw "Release CLI binary not found: $BuiltCliExe. Build it or omit -SkipBuild."
 }
+$StaleDebugCliExe = Join-Path $RepoRoot "target\debug\duckx-cli.exe"
+if (Test-Path -LiteralPath $StaleDebugCliExe -PathType Leaf) {
+    try {
+        $debugTime = (Get-Item -LiteralPath $StaleDebugCliExe).LastWriteTimeUtc
+        $releaseTime = (Get-Item -LiteralPath $BuiltCliExe).LastWriteTimeUtc
+        if ($debugTime -lt $releaseTime) {
+            Remove-Item -LiteralPath $StaleDebugCliExe -Force -ErrorAction SilentlyContinue
+            $StaleDebugCliPdb = Join-Path $RepoRoot "target\debug\duckx-cli.pdb"
+            if (Test-Path -LiteralPath $StaleDebugCliPdb -PathType Leaf) {
+                Remove-Item -LiteralPath $StaleDebugCliPdb -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "Removed stale debug binary: $StaleDebugCliExe"
+        }
+    } catch {
+        # Best-effort cleanup only.
+    }
+}
 foreach ($licenseFile in $LicenseFiles) {
     $licensePath = Join-Path $RepoRoot $licenseFile
     if (-not (Test-Path -LiteralPath $licensePath -PathType Leaf)) {

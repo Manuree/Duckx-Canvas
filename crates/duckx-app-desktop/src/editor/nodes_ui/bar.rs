@@ -29,9 +29,10 @@ impl Editor {
                 .selected(open)
                 .tooltip("Pull Socket")
                 .tooltip_description("Choose an output socket to pull a wire")
-                .on_click(move |_, cx| {
+                .on_click(move |window, cx| {
+                    let pos = window.mouse_position();
                     view.update(cx, |this, cx| {
-                        this.toggle_object_pull_socket(id, cx);
+                        this.toggle_object_pull_socket(id, Some(pos), cx);
                     });
                 })
                 .into(),
@@ -39,7 +40,12 @@ impl Editor {
     }
 
     /// Opens or closes the output picker for the object behind a Pull Socket button.
-    pub(crate) fn toggle_object_pull_socket(&mut self, id: ObjectId, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_object_pull_socket(
+        &mut self,
+        id: ObjectId,
+        cursor: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(
             self.nodes.flow,
             NodeConnectFlow::PickingOutput { source } if source == id
@@ -49,7 +55,7 @@ impl Editor {
             cx.notify();
             return;
         }
-        self.open_output_picker(id, None, cx);
+        self.open_output_picker(id, cursor, cx);
     }
 
     /// Compact follow [`ObjectBar`] for a single selected [`NodeKind::Reroute`] hub.

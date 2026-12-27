@@ -494,11 +494,129 @@ def _normalize_model_category(category: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Execution Context passed to every duckx.Node and duckx.Tool method
+# Read-only Session / Document Snapshot Wrapper (Task 7: Scripting API)
+# ---------------------------------------------------------------------------
+
+class DocumentView:
+    """Read-only view over a serialized `duckx_core::build_session_snapshot` payload."""
+
+    def __init__(self, snapshot: Optional[Dict[str, Any]] = None) -> None:
+        raw = dict(snapshot or {})
+        doc = raw.get("document") if isinstance(raw.get("document"), dict) else {}
+        self._raw = raw
+        self._doc = doc
+
+    @property
+    def raw(self) -> Dict[str, Any]:
+        return self._raw
+
+    @property
+    def epoch(self) -> int:
+        return int(self._raw.get("epoch", 0) or 0)
+
+    @property
+    def dirty(self) -> bool:
+        return bool(self._raw.get("dirty", False))
+
+    @property
+    def can_undo(self) -> bool:
+        return bool(self._raw.get("can_undo", False))
+
+    @property
+    def can_redo(self) -> bool:
+        return bool(self._raw.get("can_redo", False))
+
+    @property
+    def selection(self) -> List[str]:
+        sel = self._raw.get("selection")
+        return list(sel) if isinstance(sel, list) else []
+
+    @property
+    def isolated_group(self) -> Optional[str]:
+        val = self._raw.get("isolated_group")
+        return str(val) if isinstance(val, str) and val else None
+
+    @property
+    def viewport(self) -> Dict[str, Any]:
+        vp = self._raw.get("viewport")
+        return dict(vp) if isinstance(vp, dict) else {}
+
+    @property
+    def meta(self) -> Dict[str, Any]:
+        m = self._doc.get("meta")
+        return dict(m) if isinstance(m, dict) else {}
+
+    @property
+    def items(self) -> List[Dict[str, Any]]:
+        its = self._doc.get("items")
+        return list(its) if isinstance(its, list) else []
+
+    @property
+    def objects(self) -> List[Dict[str, Any]]:
+        return self.items
+
+    @property
+    def wires(self) -> List[Dict[str, Any]]:
+        ws = self._doc.get("wires")
+        return list(ws) if isinstance(ws, list) else []
+
+    @property
+    def flows(self) -> List[Dict[str, Any]]:
+        fs = self._doc.get("flows")
+        return list(fs) if isinstance(fs, list) else []
+
+    @property
+    def selected_objects(self) -> List[Dict[str, Any]]:
+        sel_set = set(self.selection)
+        return [item for item in self.items if item.get("key") in sel_set]
+
+    def get(self, key_or_name: str) -> Optional[Dict[str, Any]]:
+        target = str(key_or_name or "")
+        for item in self.items:
+            if item.get("key") == target:
+                return item
+        for item in self.items:
+            if item.get("name") == target:
+                return item
+        return None
+
+    def query(
+        self,
+        *,
+        kind: Optional[str] = None,
+        name: Optional[str] = None,
+        parent: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        needle = name.lower() if name else None
+        for item in self.items:
+            if kind is not None and item.get("kind") != kind:
+                continue
+            if needle is not None and needle not in str(item.get("name", "")).lower():
+                continue
+            if parent is not None:
+                if parent == "root":
+                    if item.get("parent_key") is not None:
+                        continue
+                elif item.get("parent_key") != parent:
+                    continue
+            out.append(item)
+        return out
+
+    def meta_of(self, key: str) -> Dict[str, Any]:
+        item = self.get(key)
+        if not item:
+            return {}
+        m = item.get("meta")
+        return dict(m) if isinstance(m, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# Execution Context passed to every duckx.Node, duckx.Tool, and duckx.Script
 # ---------------------------------------------------------------------------
 
 class Context:
-    """Runtime execution context passed as the first argument to plugin node/tool functions."""
+    """Runtime execution context passed as the first argument to plugin functions."""
 
     def __init__(
         self,
@@ -511,6 +629,7 @@ class Context:
         models_dir: str,
         extra_model_paths: Optional[Dict[str, List[str]]] = None,
         temp_dir: str = "",
+        doc_snapshot: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.job_id = job_id
         self._cancel_event = cancel_event
@@ -520,6 +639,104 @@ class Context:
         self.models_dir = Path(models_dir) if models_dir else Path(".")
         self.extra_model_paths = extra_model_paths or {}
         self.temp_dir = Path(temp_dir) if temp_dir else Path(".")
+        self.doc: DocumentView = DocumentView(doc_snapshot)
+        self._queued_commands: List[Dict[str, Any]] = []
+
+    @property
+    def commands(self) -> List[Dict[str, Any]]:
+        """Read-only copy of queued `duckx_core::Command` dicts."""
+        return list(self._queued_commands)
+
+    def exec(self, commands: Any) -> "Context":
+        """Queues one `duckx_core::Command` dict or a list of command dicts.
+
+        Applied atomically by the host as a single undo step when the script/tool returns.
+        """
+        if isinstance(commands, dict):
+            self._queued_commands.append(dict(commands))
+        elif isinstance(commands, (list, tuple)):
+            for cmd in commands:
+                if not isinstance(cmd, dict):
+                    raise TypeError(f"ctx.exec() command entries must be dicts; got {type(cmd).__name__}")
+                self._queued_commands.append(dict(cmd))
+        else:
+            raise TypeError(f"ctx.exec() expects a dict or list of dicts; got {type(commands).__name__}")
+        return self
+
+    def add_rect(
+        self,
+        name: str = "Rect",
+        *,
+        x: float = 0.0,
+        y: float = 0.0,
+        width: float = 160.0,
+        height: float = 100.0,
+        corner_radius: float = 0.0,
+        fill: Optional[Dict[str, float]] = None,
+        parent_key: Optional[str] = None,
+        as_ref: Optional[str] = None,
+    ) -> "Context":
+        cmd: Dict[str, Any] = {
+            "cmd": "add_rect",
+            "name": name,
+            "x": float(x),
+            "y": float(y),
+            "width": float(width),
+            "height": float(height),
+            "corner_radius": float(corner_radius),
+        }
+        if fill is not None:
+            cmd["fill"] = fill
+        if parent_key is not None:
+            cmd["parent_key"] = parent_key
+        if as_ref is not None:
+            cmd["as"] = as_ref
+        return self.exec(cmd)
+
+    def add_text(
+        self,
+        text: str,
+        *,
+        name: Optional[str] = None,
+        x: float = 0.0,
+        y: float = 0.0,
+        width: float = 240.0,
+        font_size: float = 16.0,
+        color: Optional[Dict[str, float]] = None,
+        parent_key: Optional[str] = None,
+        as_ref: Optional[str] = None,
+    ) -> "Context":
+        cmd: Dict[str, Any] = {
+            "cmd": "add_text",
+            "name": name or (text[:24] if text else "Text"),
+            "text": str(text),
+            "x": float(x),
+            "y": float(y),
+            "width": float(width),
+            "font_size": float(font_size),
+        }
+        if color is not None:
+            cmd["color"] = color
+        if parent_key is not None:
+            cmd["parent_key"] = parent_key
+        if as_ref is not None:
+            cmd["as"] = as_ref
+        return self.exec(cmd)
+
+    def patch(self, key: str, patch: Dict[str, Any]) -> "Context":
+        return self.exec({"cmd": "patch_object", "key": str(key), "patch": dict(patch)})
+
+    def delete(self, keys: Sequence[str]) -> "Context":
+        return self.exec({"cmd": "delete_by_keys", "keys": [str(k) for k in keys]})
+
+    def select(self, keys: Sequence[str]) -> "Context":
+        return self.exec({"cmd": "select_by_keys", "keys": [str(k) for k in keys]})
+
+    def set_meta(self, key: str, meta_key: str, value: Any) -> "Context":
+        return self.exec({"cmd": "set_object_meta", "key": str(key), "meta_key": str(meta_key), "value": value})
+
+    def set_doc_meta(self, meta_key: str, value: Any) -> "Context":
+        return self.exec({"cmd": "set_document_meta", "meta_key": str(meta_key), "value": value})
 
     @property
     def is_cancelled(self) -> bool:
@@ -747,6 +964,338 @@ class Tool:
         raise NotImplementedError(f"{type(self).__name__}.run(ctx, ...) must be implemented")
 
 
+class Script:
+    """Base class for a Document & Canvas Scripting action (`ctx.doc` + `ctx.exec(...)`)."""
+
+    id: str = ""
+    title: str = ""
+    category: str = "Scripts"
+    description: str = ""
+    needs_selection: bool = False
+    full_snapshot: bool = True
+    params: Sequence[Dict[str, Any]] = ()
+
+    @classmethod
+    def schema(cls, plugin_id: str = "") -> Dict[str, Any]:
+        raw_id = str(getattr(cls, "id", "") or "").strip()
+        if raw_id:
+            script_id = raw_id
+        else:
+            slug = _snake_case(cls.__name__)
+            script_id = f"{plugin_id}.{slug}" if plugin_id else slug
+
+        title = str(getattr(cls, "title", "") or "").strip() or _human_title(cls.__name__)
+        category = str(getattr(cls, "category", "") or "Scripts").strip() or "Scripts"
+        description = str(getattr(cls, "description", "") or "").strip() or (cls.__doc__ or "").strip()
+        param_list = list(getattr(cls, "params", ()) or ())
+        defaults = {p["key"]: p.get("default") for p in param_list if isinstance(p, dict) and "key" in p}
+        return {
+            "id": script_id,
+            "title": title,
+            "category": category,
+            "description": description,
+            "needs_selection": bool(getattr(cls, "needs_selection", False)),
+            "full_snapshot": bool(getattr(cls, "full_snapshot", True)),
+            "param_defs": param_list,
+            "default_params": defaults,
+            "plugin_id": plugin_id,
+        }
+
+    def run(self, ctx: Context, **kwargs: Any) -> Any:
+        raise NotImplementedError(f"{type(self).__name__}.run(ctx, ...) must be implemented")
+
+
+class Importer:
+    """Base class for a custom file format importer (`duckx.Importer`)."""
+
+    id: str = ""
+    title: str = ""
+    extensions: Sequence[str] = ()
+    mime_types: Sequence[str] = ()
+    description: str = ""
+    params: Sequence[Dict[str, Any]] = ()
+
+    @classmethod
+    def schema(cls, plugin_id: str = "") -> Dict[str, Any]:
+        raw_id = str(getattr(cls, "id", "") or "").strip()
+        imp_id = raw_id or (f"{plugin_id}.{_snake_case(cls.__name__)}" if plugin_id else _snake_case(cls.__name__))
+        title = str(getattr(cls, "title", "") or "").strip() or _human_title(cls.__name__)
+        exts = [str(e).strip().lstrip(".").lower() for e in (getattr(cls, "extensions", ()) or ()) if str(e).strip()]
+        mimes = [str(m).strip().lower() for m in (getattr(cls, "mime_types", ()) or ()) if str(m).strip()]
+        param_list = list(getattr(cls, "params", ()) or ())
+        defaults = {p["key"]: p.get("default") for p in param_list if isinstance(p, dict) and "key" in p}
+        return {
+            "id": imp_id,
+            "title": title,
+            "extensions": exts,
+            "mime_types": mimes,
+            "description": str(getattr(cls, "description", "") or "").strip() or (cls.__doc__ or "").strip(),
+            "param_defs": param_list,
+            "default_params": defaults,
+            "plugin_id": plugin_id,
+        }
+
+    def import_file(self, ctx: Context, path: str, **kwargs: Any) -> Any:
+        raise NotImplementedError(f"{type(self).__name__}.import_file(ctx, path, ...) must be implemented")
+
+
+class Exporter:
+    """Base class for a custom file format exporter (`duckx.Exporter`)."""
+
+    id: str = ""
+    title: str = ""
+    extensions: Sequence[str] = ()
+    mime_types: Sequence[str] = ()
+    scope: str = "document"
+    description: str = ""
+    params: Sequence[Dict[str, Any]] = ()
+
+    @classmethod
+    def schema(cls, plugin_id: str = "") -> Dict[str, Any]:
+        raw_id = str(getattr(cls, "id", "") or "").strip()
+        exp_id = raw_id or (f"{plugin_id}.{_snake_case(cls.__name__)}" if plugin_id else _snake_case(cls.__name__))
+        title = str(getattr(cls, "title", "") or "").strip() or _human_title(cls.__name__)
+        exts = [str(e).strip().lstrip(".").lower() for e in (getattr(cls, "extensions", ()) or ()) if str(e).strip()]
+        mimes = [str(m).strip().lower() for m in (getattr(cls, "mime_types", ()) or ()) if str(m).strip()]
+        scope = str(getattr(cls, "scope", "document") or "document").strip().lower()
+        if scope not in ("document", "selection", "image"):
+            scope = "document"
+        param_list = list(getattr(cls, "params", ()) or ())
+        defaults = {p["key"]: p.get("default") for p in param_list if isinstance(p, dict) and "key" in p}
+        return {
+            "id": exp_id,
+            "title": title,
+            "extensions": exts,
+            "mime_types": mimes,
+            "scope": scope,
+            "description": str(getattr(cls, "description", "") or "").strip() or (cls.__doc__ or "").strip(),
+            "param_defs": param_list,
+            "default_params": defaults,
+            "plugin_id": plugin_id,
+        }
+
+    def export_file(self, ctx: Context, out_path: str, image_path: Optional[str] = None, **kwargs: Any) -> Any:
+        raise NotImplementedError(f"{type(self).__name__}.export_file(ctx, out_path, ...) must be implemented")
+
+
+# ---------------------------------------------------------------------------
+# Declarative UI Extensions (Task 9: Panel, UiTool, ObjectBar, Menu, Modal, Keybinding)
+# ---------------------------------------------------------------------------
+
+class ui:
+    """Namespace of declarative UI widget builders for `duckx.Panel`, `Modal`, and `ObjectBarWidget`."""
+
+    @staticmethod
+    def Label(text: str, *, muted: bool = False) -> Dict[str, Any]:
+        return {"type": "label", "text": str(text), "muted": bool(muted)}
+
+    @staticmethod
+    def Button(action_id: str, label: str, *, icon: Optional[str] = None, variant: Optional[str] = None) -> Dict[str, Any]:
+        d: Dict[str, Any] = {"type": "button", "action_id": str(action_id), "label": str(label)}
+        if icon:
+            d["icon"] = str(icon)
+        if variant:
+            d["variant"] = str(variant)
+        return d
+
+    @staticmethod
+    def Toggle(key: str, label: str, *, default: bool = False) -> Dict[str, Any]:
+        return {"type": "toggle", "key": str(key), "label": str(label), "default": bool(default)}
+
+    @staticmethod
+    def Number(key: str, label: str = "", *, icon: Optional[str] = None, min: float = 0.0, max: float = 100.0, step: float = 1.0, integer: bool = False, default: float = 0.0) -> Dict[str, Any]:
+        d: Dict[str, Any] = {"type": "number", "key": str(key), "label": str(label), "min": float(min), "max": float(max), "step": float(step), "integer": bool(integer), "default": float(default)}
+        if icon:
+            d["icon"] = str(icon)
+        return d
+
+    @staticmethod
+    def Slider(key: str, label: str, *, min: float = 0.0, max: float = 100.0, step: float = 1.0, default: float = 0.0) -> Dict[str, Any]:
+        return {"type": "slider", "key": str(key), "label": str(label), "min": float(min), "max": float(max), "step": float(step), "default": float(default)}
+
+    @staticmethod
+    def TextInput(key: str, label: str, *, placeholder: Optional[str] = None, default: str = "") -> Dict[str, Any]:
+        d: Dict[str, Any] = {"type": "text_input", "key": str(key), "label": str(label), "default": str(default)}
+        if placeholder:
+            d["placeholder"] = str(placeholder)
+        return d
+
+    @staticmethod
+    def Select(key: str, label: str, options: Sequence[str], *, default: Optional[str] = None) -> Dict[str, Any]:
+        opts = [str(o) for o in options]
+        return {"type": "select", "key": str(key), "label": str(label), "options": opts, "default": str(default if default is not None else (opts[0] if opts else ""))}
+
+    @staticmethod
+    def Color(key: str, label: str, *, default: str = "#3b82f6") -> Dict[str, Any]:
+        return {"type": "color", "key": str(key), "label": str(label), "default": str(default)}
+
+    @staticmethod
+    def Divider() -> Dict[str, Any]:
+        return {"type": "divider"}
+
+    @staticmethod
+    def Row(*children: Dict[str, Any]) -> Dict[str, Any]:
+        return {"type": "row", "children": list(children)}
+
+    @staticmethod
+    def Section(title: str, *children: Dict[str, Any], collapsible: bool = False) -> Dict[str, Any]:
+        return {"type": "section", "title": str(title), "collapsible": bool(collapsible), "children": list(children)}
+
+
+class Panel:
+    """Floating Island Panel declared by an add-on."""
+    id: str = ""
+    title: str = ""
+    icon: str = "puzzle"
+    side: str = "right"
+    width: float = 260.0
+    widgets: Sequence[Dict[str, Any]] = ()
+
+    @classmethod
+    def schema(cls, plugin_id: str = "") -> Dict[str, Any]:
+        pid = str(getattr(cls, "id", "") or "").strip() or (f"{plugin_id}.{_snake_case(cls.__name__)}" if plugin_id else _snake_case(cls.__name__))
+        return {
+            "id": pid,
+            "title": str(getattr(cls, "title", "") or "").strip() or _human_title(cls.__name__),
+            "icon": str(getattr(cls, "icon", "puzzle") or "puzzle"),
+            "side": str(getattr(cls, "side", "right") or "right"),
+            "width": float(getattr(cls, "width", 260.0) or 260.0),
+            "widgets": list(getattr(cls, "widgets", ()) or ()),
+            "plugin_id": plugin_id,
+        }
+
+    def on_event(self, ctx: Context, event: Dict[str, Any]) -> Any:
+        return None
+
+
+class UiTool:
+    """Toolbar Tool extension (`mode`: `'action' | 'click_canvas' | 'box_draft'`)."""
+    id: str = ""
+    title: str = ""
+    icon: str = "puzzle"
+    shortcut: Optional[str] = None
+    mode: str = "action"
+
+    @classmethod
+    def schema(cls, plugin_id: str = "") -> Dict[str, Any]:
+        tid = str(getattr(cls, "id", "") or "").strip() or (f"{plugin_id}.{_snake_case(cls.__name__)}" if plugin_id else _snake_case(cls.__name__))
+        d: Dict[str, Any] = {
+            "id": tid,
+            "title": str(getattr(cls, "title", "") or "").strip() or _human_title(cls.__name__),
+            "icon": str(getattr(cls, "icon", "puzzle") or "puzzle"),
+            "mode": str(getattr(cls, "mode", "action") or "action"),
+            "plugin_id": plugin_id,
+        }
+        sc = getattr(cls, "shortcut", None)
+        if sc:
+            d["shortcut"] = str(sc)
+        return d
+
+    def on_event(self, ctx: Context, event: Dict[str, Any]) -> Any:
+        return None
+
+
+class ObjectBarWidget:
+    """Compact ObjectBar widget extension."""
+    id: str = ""
+    target_kinds: Sequence[str] = ("*",)
+    items: Sequence[Dict[str, Any]] = ()
+
+    @classmethod
+    def schema(cls, plugin_id: str = "") -> Dict[str, Any]:
+        oid = str(getattr(cls, "id", "") or "").strip() or (f"{plugin_id}.{_snake_case(cls.__name__)}" if plugin_id else _snake_case(cls.__name__))
+        return {
+            "id": oid,
+            "target_kinds": [str(k) for k in (getattr(cls, "target_kinds", ("*",)) or ("*",))],
+            "items": list(getattr(cls, "items", ()) or ()),
+            "plugin_id": plugin_id,
+        }
+
+    def on_event(self, ctx: Context, event: Dict[str, Any]) -> Any:
+        return None
+
+
+class MenuItem:
+    """Context Menu entry extension."""
+    id: str = ""
+    label: str = ""
+    icon: Optional[str] = "puzzle"
+    target: str = "canvas"
+    target_kinds: Sequence[str] = ()
+    submenu: Optional[str] = None
+
+    @classmethod
+    def schema(cls, plugin_id: str = "") -> Dict[str, Any]:
+        mid = str(getattr(cls, "id", "") or "").strip() or (f"{plugin_id}.{_snake_case(cls.__name__)}" if plugin_id else _snake_case(cls.__name__))
+        d: Dict[str, Any] = {
+            "id": mid,
+            "label": str(getattr(cls, "label", "") or "").strip() or _human_title(cls.__name__),
+            "target": str(getattr(cls, "target", "canvas") or "canvas"),
+            "target_kinds": [str(k) for k in (getattr(cls, "target_kinds", ()) or ())],
+            "plugin_id": plugin_id,
+        }
+        icon = getattr(cls, "icon", None)
+        if icon:
+            d["icon"] = str(icon)
+        submenu = getattr(cls, "submenu", None)
+        if submenu:
+            d["submenu"] = str(submenu)
+        return d
+
+    def on_event(self, ctx: Context, event: Dict[str, Any]) -> Any:
+        return None
+
+
+class Modal:
+    """Declarative modal dialog extension."""
+    id: str = ""
+    title: str = ""
+    width: float = 380.0
+    confirm_label: str = "Apply"
+    cancel_label: str = "Cancel"
+    widgets: Sequence[Dict[str, Any]] = ()
+
+    @classmethod
+    def schema(cls, plugin_id: str = "") -> Dict[str, Any]:
+        mid = str(getattr(cls, "id", "") or "").strip() or (f"{plugin_id}.{_snake_case(cls.__name__)}" if plugin_id else _snake_case(cls.__name__))
+        return {
+            "id": mid,
+            "title": str(getattr(cls, "title", "") or "").strip() or _human_title(cls.__name__),
+            "width": float(getattr(cls, "width", 380.0) or 380.0),
+            "confirm_label": str(getattr(cls, "confirm_label", "Apply") or "Apply"),
+            "cancel_label": str(getattr(cls, "cancel_label", "Cancel") or "Cancel"),
+            "widgets": list(getattr(cls, "widgets", ()) or ()),
+            "plugin_id": plugin_id,
+        }
+
+    def on_event(self, ctx: Context, event: Dict[str, Any]) -> Any:
+        return None
+
+
+class Keybinding:
+    """Declarative keybinding extension."""
+    id: str = ""
+    keystroke: str = ""
+    action_id: str = ""
+    description: str = ""
+    when: str = "canvas"
+
+    @classmethod
+    def schema(cls, plugin_id: str = "") -> Dict[str, Any]:
+        kid = str(getattr(cls, "id", "") or "").strip() or (f"{plugin_id}.{_snake_case(cls.__name__)}" if plugin_id else _snake_case(cls.__name__))
+        return {
+            "id": kid,
+            "keystroke": str(getattr(cls, "keystroke", "") or "").strip().lower(),
+            "action_id": str(getattr(cls, "action_id", "") or kid).strip(),
+            "description": str(getattr(cls, "description", "") or "").strip(),
+            "when": str(getattr(cls, "when", "canvas") or "canvas").strip().lower(),
+            "plugin_id": plugin_id,
+        }
+
+    def on_event(self, ctx: Context, event: Dict[str, Any]) -> Any:
+        return None
+
+
 class Object:
     """Base class for future custom Duckx Canvas Objects (preview/schema-only for now)."""
 
@@ -823,12 +1372,51 @@ class _RegisteredObject:
     plugin_id: str
 
 
+@dataclass
+class _RegisteredScript:
+    schema: Dict[str, Any]
+    fn: Callable[..., Any]
+    plugin_id: str
+
+
+@dataclass
+class _RegisteredEventHook:
+    schema: Dict[str, Any]
+    fn: Callable[..., Any]
+    plugin_id: str
+
+
+@dataclass
+class _RegisteredImporter:
+    schema: Dict[str, Any]
+    fn: Callable[..., Any]
+    plugin_id: str
+
+
+@dataclass
+class _RegisteredExporter:
+    schema: Dict[str, Any]
+    fn: Callable[..., Any]
+    plugin_id: str
+
+
 class _AddonRegistry:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.nodes: Dict[str, _RegisteredNode] = {}
         self.tools: Dict[str, _RegisteredTool] = {}
         self.objects: Dict[str, _RegisteredObject] = {}
+        self.scripts: Dict[str, _RegisteredScript] = {}
+        self.event_hooks: Dict[str, _RegisteredEventHook] = {}
+        self.importers: Dict[str, _RegisteredImporter] = {}
+        self.exporters: Dict[str, _RegisteredExporter] = {}
+        self.ui_handlers: Dict[str, Tuple[str, Callable[..., Any]]] = {}
+        self.ui_panels: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        self.ui_toolbar_tools: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        self.ui_object_bars: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        self.ui_context_menus: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        self.ui_modals: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        self.ui_keybindings: Dict[str, Tuple[str, Dict[str, Any]]] = {}
         self.current_plugin_id: str = ""
 
     def clear_plugin(self, plugin_id: str) -> None:
@@ -836,6 +1424,17 @@ class _AddonRegistry:
             self.nodes = {k: v for k, v in self.nodes.items() if v.plugin_id != plugin_id}
             self.tools = {k: v for k, v in self.tools.items() if v.plugin_id != plugin_id}
             self.objects = {k: v for k, v in self.objects.items() if v.plugin_id != plugin_id}
+            self.scripts = {k: v for k, v in self.scripts.items() if v.plugin_id != plugin_id}
+            self.event_hooks = {k: v for k, v in self.event_hooks.items() if v.plugin_id != plugin_id}
+            self.importers = {k: v for k, v in self.importers.items() if v.plugin_id != plugin_id}
+            self.exporters = {k: v for k, v in self.exporters.items() if v.plugin_id != plugin_id}
+            self.ui_handlers = {k: v for k, v in self.ui_handlers.items() if v[0] != plugin_id}
+            self.ui_panels = {k: v for k, v in self.ui_panels.items() if v[0] != plugin_id}
+            self.ui_toolbar_tools = {k: v for k, v in self.ui_toolbar_tools.items() if v[0] != plugin_id}
+            self.ui_object_bars = {k: v for k, v in self.ui_object_bars.items() if v[0] != plugin_id}
+            self.ui_context_menus = {k: v for k, v in self.ui_context_menus.items() if v[0] != plugin_id}
+            self.ui_modals = {k: v for k, v in self.ui_modals.items() if v[0] != plugin_id}
+            self.ui_keybindings = {k: v for k, v in self.ui_keybindings.items() if v[0] != plugin_id}
 
     def register_node(self, schema: Dict[str, Any], fn: Callable[..., Any]) -> None:
         type_id = str(schema["type_id"]).strip()
@@ -879,6 +1478,50 @@ class _AddonRegistry:
         with self._lock:
             self.objects.pop(type_id, None)
 
+    def register_script(self, schema: Dict[str, Any], fn: Callable[..., Any]) -> None:
+        script_id = str(schema["id"]).strip()
+        if not script_id:
+            raise ValueError("Script `id` cannot be empty")
+        pid = self.current_plugin_id or schema.get("plugin_id", "")
+        full = dict(schema)
+        full["plugin_id"] = pid
+        with self._lock:
+            self.scripts[script_id] = _RegisteredScript(schema=full, fn=fn, plugin_id=pid)
+
+    def unregister_script(self, script_id: str) -> None:
+        with self._lock:
+            self.scripts.pop(script_id, None)
+
+    def register_event_hook(self, schema: Dict[str, Any], fn: Callable[..., Any]) -> None:
+        hook_id = str(schema["id"]).strip()
+        if not hook_id:
+            raise ValueError("Event hook `id` cannot be empty")
+        pid = self.current_plugin_id or schema.get("plugin_id", "")
+        full = dict(schema)
+        full["plugin_id"] = pid
+        with self._lock:
+            self.event_hooks[hook_id] = _RegisteredEventHook(schema=full, fn=fn, plugin_id=pid)
+
+    def register_importer(self, schema: Dict[str, Any], fn: Callable[..., Any]) -> None:
+        imp_id = str(schema["id"]).strip()
+        if not imp_id:
+            raise ValueError("Importer `id` cannot be empty")
+        pid = self.current_plugin_id or schema.get("plugin_id", "")
+        full = dict(schema)
+        full["plugin_id"] = pid
+        with self._lock:
+            self.importers[imp_id] = _RegisteredImporter(schema=full, fn=fn, plugin_id=pid)
+
+    def register_exporter(self, schema: Dict[str, Any], fn: Callable[..., Any]) -> None:
+        exp_id = str(schema["id"]).strip()
+        if not exp_id:
+            raise ValueError("Exporter `id` cannot be empty")
+        pid = self.current_plugin_id or schema.get("plugin_id", "")
+        full = dict(schema)
+        full["plugin_id"] = pid
+        with self._lock:
+            self.exporters[exp_id] = _RegisteredExporter(schema=full, fn=fn, plugin_id=pid)
+
 
 _REGISTRY = _AddonRegistry()
 
@@ -896,7 +1539,48 @@ class Addon:
         self.nodes: List[Dict[str, Any]] = []
         self.tools: List[Dict[str, Any]] = []
         self.objects: List[Dict[str, Any]] = []
+        self.scripts: List[Dict[str, Any]] = []
+        self.event_hooks: List[Dict[str, Any]] = []
+        self.importers: List[Dict[str, Any]] = []
+        self.exporters: List[Dict[str, Any]] = []
         self.on_unload: Optional[Callable[[], None]] = None
+
+    def on_event(
+        self,
+        events: Any,
+        fn: Optional[Callable[..., Any]] = None,
+        *,
+        debounce_ms: int = 150,
+        id: Optional[str] = None,
+    ) -> Any:
+        """Subscribes a callback to `SessionEvent` kinds (works as call or decorator).
+
+        Supported event kinds: `"committed"`, `"undone"`, `"redone"`, `"selection_changed"`,
+        `"document_replaced"`, or `"*"` for all events.
+        """
+        if isinstance(events, str):
+            event_list = [events.strip().lower()]
+        elif isinstance(events, (list, tuple, set)):
+            event_list = [str(e).strip().lower() for e in events if str(e).strip()]
+        else:
+            raise TypeError("addon.on_event() expects a string or sequence of event kind strings")
+
+        def _register(callback: Callable[..., Any]) -> Callable[..., Any]:
+            hook_name = getattr(callback, "__name__", "hook")
+            hook_id = str(id or f"{self.id}.{hook_name}" if self.id else hook_name).strip()
+            schema = {
+                "id": hook_id,
+                "plugin_id": self.id,
+                "events": event_list or ["*"],
+                "debounce_ms": max(16, min(5000, int(debounce_ms))),
+            }
+            _REGISTRY.register_event_hook(schema, callback)
+            self.event_hooks.append(schema)
+            return callback
+
+        if fn is not None:
+            return _register(fn)
+        return _register
 
     def add(self, *items: Any) -> "Addon":
         """Registers one or more `Node`, `Tool`, or `Object` subclasses/instances (or lists thereof)."""
@@ -928,10 +1612,67 @@ class Addon:
                 schema = item.schema(self.id)
                 _REGISTRY.register_object(schema, item.render)
                 self.objects.append(schema)
+            elif isinstance(item, type) and issubclass(item, Script) and item is not Script:
+                inst = item()
+                schema = inst.schema(self.id)
+                _REGISTRY.register_script(schema, inst.run)
+                self.scripts.append(schema)
+            elif isinstance(item, Script):
+                schema = item.schema(self.id)
+                _REGISTRY.register_script(schema, item.run)
+                self.scripts.append(schema)
+            elif isinstance(item, type) and issubclass(item, Importer) and item is not Importer:
+                inst = item()
+                schema = inst.schema(self.id)
+                _REGISTRY.register_importer(schema, inst.import_file)
+                self.importers.append(schema)
+            elif isinstance(item, Importer):
+                schema = item.schema(self.id)
+                _REGISTRY.register_importer(schema, item.import_file)
+                self.importers.append(schema)
+            elif isinstance(item, type) and issubclass(item, Exporter) and item is not Exporter:
+                inst = item()
+                schema = inst.schema(self.id)
+                _REGISTRY.register_exporter(schema, inst.export_file)
+                self.exporters.append(schema)
+            elif isinstance(item, Exporter):
+                schema = item.schema(self.id)
+                _REGISTRY.register_exporter(schema, item.export_file)
+                self.exporters.append(schema)
+            elif (isinstance(item, type) and issubclass(item, Panel) and item is not Panel) or isinstance(item, Panel):
+                inst = item() if isinstance(item, type) else item
+                schema = inst.schema(self.id)
+                _REGISTRY.ui_panels[schema["id"]] = (self.id, schema)
+                _REGISTRY.ui_handlers[schema["id"]] = (self.id, inst.on_event)
+            elif (isinstance(item, type) and issubclass(item, UiTool) and item is not UiTool) or isinstance(item, UiTool):
+                inst = item() if isinstance(item, type) else item
+                schema = inst.schema(self.id)
+                _REGISTRY.ui_toolbar_tools[schema["id"]] = (self.id, schema)
+                _REGISTRY.ui_handlers[schema["id"]] = (self.id, inst.on_event)
+            elif (isinstance(item, type) and issubclass(item, ObjectBarWidget) and item is not ObjectBarWidget) or isinstance(item, ObjectBarWidget):
+                inst = item() if isinstance(item, type) else item
+                schema = inst.schema(self.id)
+                _REGISTRY.ui_object_bars[schema["id"]] = (self.id, schema)
+                _REGISTRY.ui_handlers[schema["id"]] = (self.id, inst.on_event)
+            elif (isinstance(item, type) and issubclass(item, MenuItem) and item is not MenuItem) or isinstance(item, MenuItem):
+                inst = item() if isinstance(item, type) else item
+                schema = inst.schema(self.id)
+                _REGISTRY.ui_context_menus[schema["id"]] = (self.id, schema)
+                _REGISTRY.ui_handlers[schema["id"]] = (self.id, inst.on_event)
+            elif (isinstance(item, type) and issubclass(item, Modal) and item is not Modal) or isinstance(item, Modal):
+                inst = item() if isinstance(item, type) else item
+                schema = inst.schema(self.id)
+                _REGISTRY.ui_modals[schema["id"]] = (self.id, schema)
+                _REGISTRY.ui_handlers[schema["id"]] = (self.id, inst.on_event)
+            elif (isinstance(item, type) and issubclass(item, Keybinding) and item is not Keybinding) or isinstance(item, Keybinding):
+                inst = item() if isinstance(item, type) else item
+                schema = inst.schema(self.id)
+                _REGISTRY.ui_keybindings[schema["id"]] = (self.id, schema)
+                _REGISTRY.ui_handlers[schema["id"]] = (self.id, inst.on_event)
             else:
                 raise TypeError(
-                    "addon.add() expects duckx.Node, duckx.Tool, or duckx.Object "
-                    f"subclasses/instances; got {item!r}"
+                    "addon.add() expects a duckx extension subclass/instance; "
+                    f"got {item!r}"
                 )
         return self
 
@@ -1081,6 +1822,7 @@ def app(
 __all__ = [
     "CancelledError",
     "Context",
+    "DocumentView",
     "ModelCache",
     "HandleStore",
     "Socket",
@@ -1114,6 +1856,16 @@ __all__ = [
     "Node",
     "Tool",
     "Object",
+    "Script",
+    "Importer",
+    "Exporter",
+    "ui",
+    "Panel",
+    "UiTool",
+    "ObjectBarWidget",
+    "MenuItem",
+    "Modal",
+    "Keybinding",
     "Addon",
     "app",
 ]

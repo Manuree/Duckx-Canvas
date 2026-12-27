@@ -106,7 +106,7 @@ The application follows the **Floating Island UI** design concept, providing a p
 ### 💻 10. Headless CLI & MCP Server (`duckx-cli`)
 *   **Zero-GUI Automation:** Create, inspect, query, edit, lint (`--strict`), rasterize, and export `.duckx` v3 packages and image-processing node graphs headlessly from scripts or CI.
 *   **JSON Command Batches (`exec`):** Execute atomic multi-step edits with `"as"` / `"$alias"` object wiring, `stack_layout` / `place_relative`, multi-format `export` (`png`, `jpg`, `webp`, `bmp`), `render-node` (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`), and local `ocr`.
-*   **Built-in MCP Server (`duckx-cli mcp`):** Stdio JSON-RPC 2.0 server with workspace sandboxing (`--allow-dir` / `--no-fs`), checkpoints/rollback, and inline preview rendering. See the **[CLI & MCP Guide](docs/CLI.md)**.
+*   **Built-in MCP Server (`duckx-cli mcp`):** Stdio JSON-RPC 2.0 server with workspace sandboxing (`--allow-dir` / `--no-fs`), **Live AI Bridge** (`--attach` / `--live` with derived multi-agent cursors and live checkpoints/rollback), and a **Non-Vision / Local Model Mode** (`--profile compact --no-images`) featuring a 4-tool lean schema, compact delta observations, zero-token-when-clean visual-bug lint (`TEXT_OVERFLOW`, `LOW_CONTRAST`, `OCCLUDED_TEXT`, `FLOW_CROSSES_OBJECT`), a 2D `spatial` relation/occlusion graph, and a semantic ASCII `map`. See the **[CLI & MCP Guide](docs/CLI.md)**.
 
 ### ⌨️ 11. Keyboard Shortcuts
 

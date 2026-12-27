@@ -255,6 +255,128 @@ fn default_object_size() -> [f32; 2] {
     [240.0, 120.0]
 }
 
+/// Scripting action descriptor exported by a Python addon (`duckx.Script`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginScriptSchema {
+    pub id: String,
+    pub title: String,
+    #[serde(default = "default_script_category")]
+    pub category: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub needs_selection: bool,
+    #[serde(default = "default_true")]
+    pub full_snapshot: bool,
+    #[serde(default)]
+    pub param_defs: Vec<CustomNodeParamDef>,
+    #[serde(default)]
+    pub default_params: serde_json::Value,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugin_id: String,
+}
+
+/// Event hook subscription exported by a Python addon (`addon.on_event(...)`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginEventHookSchema {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugin_id: String,
+    /// Subscribed event kinds (`"committed"`, `"undone"`, `"redone"`, `"selection_changed"`,
+    /// `"document_replaced"`, or `"*"`).
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default = "default_hook_debounce_ms")]
+    pub debounce_ms: u32,
+}
+
+fn default_hook_debounce_ms() -> u32 {
+    150
+}
+
+impl PluginEventHookSchema {
+    pub fn matches(&self, event_kind: &str) -> bool {
+        let needle = event_kind.trim().to_ascii_lowercase();
+        self.events.iter().any(|e| {
+            let pat = e.trim().to_ascii_lowercase();
+            pat == "*" || pat == "all" || pat == needle
+        })
+    }
+}
+
+/// Custom file format importer descriptor exported by a Python addon (`duckx.Importer`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginImporterSchema {
+    pub id: String,
+    pub title: String,
+    /// Lowercase dotless extensions (e.g. `["psd", "ora"]`).
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub mime_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub param_defs: Vec<CustomNodeParamDef>,
+    #[serde(default)]
+    pub default_params: serde_json::Value,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugin_id: String,
+}
+
+impl PluginImporterSchema {
+    pub fn matches_extension(&self, ext: &str) -> bool {
+        let needle = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        !needle.is_empty()
+            && self
+                .extensions
+                .iter()
+                .any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&needle))
+    }
+}
+
+/// Custom file format exporter descriptor exported by a Python addon (`duckx.Exporter`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginExporterSchema {
+    pub id: String,
+    pub title: String,
+    /// Lowercase dotless extensions (e.g. `["kra", "dxtxt"]`).
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub mime_types: Vec<String>,
+    /// `"document"`, `"selection"`, or `"image"`.
+    #[serde(default = "default_exporter_scope")]
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub param_defs: Vec<CustomNodeParamDef>,
+    #[serde(default)]
+    pub default_params: serde_json::Value,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugin_id: String,
+}
+
+fn default_exporter_scope() -> String {
+    "document".to_string()
+}
+
+impl PluginExporterSchema {
+    pub fn matches_extension(&self, ext: &str) -> bool {
+        let needle = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        !needle.is_empty()
+            && self
+                .extensions
+                .iter()
+                .any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&needle))
+    }
+}
+
+fn default_script_category() -> String {
+    "Scripts".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -271,6 +393,16 @@ pub struct CachedPluginSchemas {
     pub tools: Vec<PluginToolSchema>,
     #[serde(default)]
     pub objects: Vec<PluginObjectSchema>,
+    #[serde(default)]
+    pub scripts: Vec<PluginScriptSchema>,
+    #[serde(default)]
+    pub event_hooks: Vec<PluginEventHookSchema>,
+    #[serde(default)]
+    pub importers: Vec<PluginImporterSchema>,
+    #[serde(default)]
+    pub exporters: Vec<PluginExporterSchema>,
+    #[serde(default)]
+    pub ui: super::ui_schema::PluginUiExtensionBundle,
 }
 
 /// Persistent schema cache stored in `plugins_schema_cache.json` so `Shift+A` and Settings list
@@ -350,6 +482,90 @@ impl PluginSchemaCache {
         objects: &[PluginObjectSchema],
         errors: &BTreeMap<String, String>,
     ) {
+        self.apply_sync_full(plugins, nodes, tools, objects, &[], errors);
+    }
+
+    /// Updates cached schemas including scripts and newer plugin extension descriptors.
+    pub fn apply_sync_full(
+        &mut self,
+        plugins: &[InstalledPlugin],
+        nodes: &[PluginNodeSchema],
+        tools: &[PluginToolSchema],
+        objects: &[PluginObjectSchema],
+        scripts: &[PluginScriptSchema],
+        errors: &BTreeMap<String, String>,
+    ) {
+        self.apply_sync_response(plugins, nodes, tools, objects, scripts, &[], errors);
+    }
+
+    /// Updates cached schemas from all known extension collections returned by `/v1/plugins/sync`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_sync_response(
+        &mut self,
+        plugins: &[InstalledPlugin],
+        nodes: &[PluginNodeSchema],
+        tools: &[PluginToolSchema],
+        objects: &[PluginObjectSchema],
+        scripts: &[PluginScriptSchema],
+        event_hooks: &[PluginEventHookSchema],
+        errors: &BTreeMap<String, String>,
+    ) {
+        self.apply_sync_all(
+            plugins,
+            nodes,
+            tools,
+            objects,
+            scripts,
+            event_hooks,
+            &[],
+            &[],
+            errors,
+        );
+    }
+
+    /// Updates cached schemas from every extension collection returned by `/v1/plugins/sync`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_sync_all(
+        &mut self,
+        plugins: &[InstalledPlugin],
+        nodes: &[PluginNodeSchema],
+        tools: &[PluginToolSchema],
+        objects: &[PluginObjectSchema],
+        scripts: &[PluginScriptSchema],
+        event_hooks: &[PluginEventHookSchema],
+        importers: &[PluginImporterSchema],
+        exporters: &[PluginExporterSchema],
+        errors: &BTreeMap<String, String>,
+    ) {
+        self.apply_sync_complete(
+            plugins,
+            nodes,
+            tools,
+            objects,
+            scripts,
+            event_hooks,
+            importers,
+            exporters,
+            &super::ui_schema::PluginUiExtensionBundle::default(),
+            errors,
+        );
+    }
+
+    /// Updates cached schemas from every extension collection including declarative UI extensions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_sync_complete(
+        &mut self,
+        plugins: &[InstalledPlugin],
+        nodes: &[PluginNodeSchema],
+        tools: &[PluginToolSchema],
+        objects: &[PluginObjectSchema],
+        scripts: &[PluginScriptSchema],
+        event_hooks: &[PluginEventHookSchema],
+        importers: &[PluginImporterSchema],
+        exporters: &[PluginExporterSchema],
+        ui: &super::ui_schema::PluginUiExtensionBundle,
+        errors: &BTreeMap<String, String>,
+    ) {
         self.entries.retain(|id, _| {
             plugins
                 .iter()
@@ -379,6 +595,27 @@ impl PluginSchemaCache {
                 .filter(|o| o.plugin_id.eq_ignore_ascii_case(pid))
                 .cloned()
                 .collect();
+            let matched_scripts: Vec<PluginScriptSchema> = scripts
+                .iter()
+                .filter(|s| s.plugin_id.eq_ignore_ascii_case(pid))
+                .cloned()
+                .collect();
+            let matched_hooks: Vec<PluginEventHookSchema> = event_hooks
+                .iter()
+                .filter(|h| h.plugin_id.eq_ignore_ascii_case(pid))
+                .cloned()
+                .collect();
+            let matched_importers: Vec<PluginImporterSchema> = importers
+                .iter()
+                .filter(|i| i.plugin_id.eq_ignore_ascii_case(pid))
+                .cloned()
+                .collect();
+            let matched_exporters: Vec<PluginExporterSchema> = exporters
+                .iter()
+                .filter(|e| e.plugin_id.eq_ignore_ascii_case(pid))
+                .cloned()
+                .collect();
+            let matched_ui = ui.filter_for_plugin(pid);
 
             self.entries.insert(
                 pid.clone(),
@@ -387,9 +624,124 @@ impl PluginSchemaCache {
                     nodes: matched_nodes,
                     tools: matched_tools,
                     objects: matched_objects,
+                    scripts: matched_scripts,
+                    event_hooks: matched_hooks,
+                    importers: matched_importers,
+                    exporters: matched_exporters,
+                    ui: matched_ui,
                 },
             );
         }
+    }
+
+    pub fn collect_enabled_ui(
+        &self,
+        plugins: &[InstalledPlugin],
+    ) -> super::ui_schema::PluginUiExtensionBundle {
+        let mut out = super::ui_schema::PluginUiExtensionBundle::default();
+        for plugin in plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            if let Some(entry) = self.find_entry(&plugin.manifest.id) {
+                out.extend(&entry.ui);
+            }
+        }
+        out
+    }
+
+    pub fn collect_enabled_importers(
+        &self,
+        plugins: &[InstalledPlugin],
+    ) -> Vec<PluginImporterSchema> {
+        let mut out = Vec::new();
+        for plugin in plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            if let Some(entry) = self.find_entry(&plugin.manifest.id) {
+                for imp in &entry.importers {
+                    let mut copy = imp.clone();
+                    if copy.plugin_id.is_empty() {
+                        copy.plugin_id = plugin.manifest.id.clone();
+                    }
+                    out.push(copy);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn collect_enabled_exporters(
+        &self,
+        plugins: &[InstalledPlugin],
+    ) -> Vec<PluginExporterSchema> {
+        let mut out = Vec::new();
+        for plugin in plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            if let Some(entry) = self.find_entry(&plugin.manifest.id) {
+                for exp in &entry.exporters {
+                    let mut copy = exp.clone();
+                    if copy.plugin_id.is_empty() {
+                        copy.plugin_id = plugin.manifest.id.clone();
+                    }
+                    out.push(copy);
+                }
+            }
+        }
+        out
+    }
+
+    /// Collects all enabled plugin event hook subscriptions.
+    pub fn collect_enabled_event_hooks(
+        &self,
+        plugins: &[InstalledPlugin],
+    ) -> Vec<PluginEventHookSchema> {
+        let mut out = Vec::new();
+        for plugin in plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            if let Some(entry) = self.find_entry(&plugin.manifest.id) {
+                for hook in &entry.event_hooks {
+                    let mut copy = hook.clone();
+                    if copy.plugin_id.is_empty() {
+                        copy.plugin_id = plugin.manifest.id.clone();
+                    }
+                    out.push(copy);
+                }
+            }
+        }
+        out
+    }
+
+    /// Collects all enabled plugin script schemas.
+    pub fn collect_enabled_scripts(&self, plugins: &[InstalledPlugin]) -> Vec<PluginScriptSchema> {
+        let mut out = Vec::new();
+        for plugin in plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            out.extend(self.plugin_scripts_for(plugin));
+        }
+        out
+    }
+
+    /// Returns cached script schemas for a single plugin.
+    pub fn plugin_scripts_for(&self, plugin: &InstalledPlugin) -> Vec<PluginScriptSchema> {
+        let mut out = Vec::new();
+        if let Some(entry) = self.find_entry(&plugin.manifest.id) {
+            for script in &entry.scripts {
+                let mut copy = script.clone();
+                if copy.plugin_id.is_empty() {
+                    copy.plugin_id = plugin.manifest.id.clone();
+                }
+                out.push(copy);
+            }
+        }
+        out
     }
 
     /// Removes cached schemas for an uninstalled plugin (case-insensitive ID match).

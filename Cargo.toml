@@ -19,7 +19,7 @@ members = [
 default-members = ["crates/gpui-duckx-story"]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.6.2"
 license = "Apache-2.0"
 edition = "2024"
 rust-version = "1.100"
@@ -55,6 +55,7 @@ pollster = "0.4"
 # Same wgpu/naga version as the GPUI renderer, so the lockfile keeps one wgpu.
 wgpu = { version = "31.0.1", default-features = false }
 naga = "31.0.1"
+wasmi = "0.44"
 
 gpui-duckx = { path = "crates/gpui-duckx" }
 gpui-duckx-theme = { path = "crates/gpui-duckx-theme" }

@@ -17,7 +17,7 @@ use crate::CliError;
 pub(crate) fn cmd_plugins(args: &[String]) -> Result<String, CliError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(CliError::usage(
-            "Missing subcommand for `plugins`: expected `list`, `install`, `enable`, `disable`, `remove`, `check`, `run`, `check-builtin`, `update-builtin`, `runtime`, `setup-venv`, or `install-deps`",
+            "Missing subcommand for `plugins`: expected `list`, `install`, `enable`, `disable`, `remove`, `check`, `run`, `run-script`, `check-builtin`, `update-builtin`, `runtime`, `setup-venv`, or `install-deps`",
         ));
     };
     match sub {
@@ -28,15 +28,141 @@ pub(crate) fn cmd_plugins(args: &[String]) -> Result<String, CliError> {
         "remove" | "uninstall" => cmd_plugins_remove(&args[1..]),
         "check" => cmd_plugins_check(&args[1..]),
         "run" => cmd_plugins_run(&args[1..]),
+        "run-script" => cmd_plugins_run_script(&args[1..]),
         "check-builtin" => cmd_plugins_check_builtin(&args[1..]),
         "update-builtin" => cmd_plugins_update_builtin(&args[1..]),
         "runtime" => cmd_plugins_runtime(&args[1..]),
         "setup-venv" => cmd_plugins_setup_venv(&args[1..]),
         "install-deps" => cmd_plugins_install_deps(&args[1..]),
         other => Err(CliError::usage(format!(
-            "Unknown `plugins` subcommand `{other}` (expected list, install, enable, disable, remove, check, run, check-builtin, update-builtin, runtime, setup-venv, install-deps)"
+            "Unknown `plugins` subcommand `{other}` (expected list, install, enable, disable, remove, check, run, run-script, check-builtin, update-builtin, runtime, setup-venv, install-deps)"
         ))),
     }
+}
+
+pub(crate) fn cmd_import(args: &[String]) -> Result<String, CliError> {
+    use duckx_core::{
+        Command, FsPolicy, SaveOptions, Session, Vec2, build_session_snapshot, save_duckx_to_path,
+    };
+    use duckx_services::plugins::{find_importer_for_path, run_importer_direct};
+
+    let opts = parse_plugin_args(args)?;
+    let board_path = opts
+        .positionals
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| CliError::usage("Missing `<file.duckx>` for `import`"))?;
+    let input_path = opts
+        .from_local
+        .clone()
+        .or_else(|| opts.positionals.get(1).map(PathBuf::from))
+        .ok_or_else(|| CliError::usage("Missing `--from <input-file>` or `<input-file>` for `import`"))?;
+
+    let fs_policy = if opts.no_fs {
+        FsPolicy::Disabled
+    } else if let Some(dir) = opts.allow_dirs.first() {
+        FsPolicy::AllowDir(dir.clone())
+    } else {
+        FsPolicy::Unrestricted
+    };
+    let safe_in = fs_policy
+        .check_read(&input_path)
+        .map_err(CliError::sandbox)?;
+    let safe_board = fs_policy
+        .check_read(&board_path)
+        .map_err(CliError::sandbox)?;
+    let loaded = crate::load_package_for_mutation(&safe_board, opts.allow_recovery)?;
+    let mut session = Session::new(Vec2::new(1280.0, 720.0));
+    session.replace_document(loaded.document);
+    session.select_set(loaded.selection);
+
+    let cfg = PluginConfig::load_from(&opts.config_path);
+    let interp = detect_python(opts.python_override.as_deref().or(cfg.python_path.as_deref()))
+        .map_err(|e| CliError::exec(e.to_string()))?;
+    let plugins = discover_plugins(&opts.plugins_dir, &cfg);
+    let runtime_dir = opts
+        .config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("runtime")
+        .join("python");
+
+    let mut worker = PythonWorker::start_with_dirs(
+        &interp,
+        &runtime_dir,
+        &opts.models_dir,
+        cfg.max_loaded_models,
+    )
+    .map_err(|e| CliError::exec(e.to_string()))?;
+    let sync = worker
+        .sync_plugins(
+            &plugins,
+            &opts.models_dir,
+            &BTreeMap::new(),
+            cfg.max_loaded_models,
+        )
+        .map_err(|e| CliError::exec(e.to_string()))?;
+    let Some(importer) = find_importer_for_path(&sync.importers, &safe_in) else {
+        worker.shutdown();
+        return Err(CliError::not_found(format!(
+            "No enabled add-on importer matches `{}`",
+            safe_in.display()
+        )));
+    };
+    let importer_id = importer.id.clone();
+    let params: serde_json::Value = match &opts.params_json {
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| CliError::parse(format!("Invalid `--params` JSON: {e}")))?,
+        None => serde_json::json!({}),
+    };
+    let snap = build_session_snapshot(&session, true);
+    let imp_res = run_importer_direct(&worker, &importer_id, &safe_in, snap, params, None, |_| {});
+    worker.shutdown();
+    let imp = imp_res.map_err(|e| CliError::exec(e.to_string()))?;
+
+    let mut commands = Vec::with_capacity(imp.commands.len());
+    for (idx, raw) in imp.commands.iter().enumerate() {
+        let cmd: Command = serde_json::from_value(raw.clone())
+            .map_err(|e| CliError::parse(format!("Invalid command #{idx} from importer: {e}")))?;
+        commands.push(cmd);
+    }
+    let command_results = if commands.is_empty() {
+        Vec::new()
+    } else {
+        session
+            .dispatch_batch_atomic_with_policy(
+                commands,
+                Some(format!("Import: {}", safe_in.display())),
+                &fs_policy,
+            )
+            .map_err(CliError::exec)?
+    };
+    let target_out = opts.out_path.as_deref().unwrap_or(&safe_board);
+    let safe_out = fs_policy
+        .check_write(target_out)
+        .map_err(CliError::sandbox)?;
+    crate::backup_existing_file_best_effort(&safe_out);
+    save_duckx_to_path(
+        &safe_out,
+        session.document(),
+        SaveOptions {
+            view: None,
+            selection: session.selection().iter().collect(),
+            app_name: Some("duckx-cli".to_string()),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        },
+    )
+    .map_err(|e| CliError::io(format!("Failed to save `{}`: {e}", safe_out.display())))?;
+
+    let payload = serde_json::json!({
+        "ok": true,
+        "importer": importer_id,
+        "file": safe_in.display().to_string(),
+        "out": safe_out.display().to_string(),
+        "applied_commands": command_results.len(),
+        "outputs": imp.outputs,
+    });
+    serde_json::to_string_pretty(&payload).map_err(|e| CliError::parse(e.to_string()))
 }
 
 struct CommonOpts {
@@ -53,6 +179,11 @@ struct CommonOpts {
     params_json: Option<String>,
     as_tool: bool,
     as_object: bool,
+    as_script: bool,
+    out_path: Option<PathBuf>,
+    no_fs: bool,
+    allow_recovery: bool,
+    allow_dirs: Vec<PathBuf>,
     check_updates: bool,
     upgrade: bool,
     install_all: bool,
@@ -76,6 +207,11 @@ fn parse_plugin_args(args: &[String]) -> Result<CommonOpts, CliError> {
     let mut params_json = None;
     let mut as_tool = false;
     let mut as_object = false;
+    let mut as_script = false;
+    let mut out_path: Option<PathBuf> = None;
+    let mut no_fs = false;
+    let mut allow_recovery = false;
+    let mut allow_dirs: Vec<PathBuf> = Vec::new();
     let mut check_updates = false;
     let mut upgrade = false;
     let mut install_all = false;
@@ -151,6 +287,23 @@ fn parse_plugin_args(args: &[String]) -> Result<CommonOpts, CliError> {
             }
             "--tool" => as_tool = true,
             "--object" => as_object = true,
+            "--script" => as_script = true,
+            "--out" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--out`"))?;
+                out_path = Some(PathBuf::from(v));
+            }
+            "--no-fs" => no_fs = true,
+            "--allow-recovery" => allow_recovery = true,
+            "--allow-dir" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--allow-dir`"))?;
+                allow_dirs.push(PathBuf::from(v));
+            }
             "--check-updates" => check_updates = true,
             "--upgrade" => upgrade = true,
             "--all" => install_all = true,
@@ -198,6 +351,11 @@ fn parse_plugin_args(args: &[String]) -> Result<CommonOpts, CliError> {
         params_json,
         as_tool,
         as_object,
+        as_script,
+        out_path,
+        no_fs,
+        allow_recovery,
+        allow_dirs,
         check_updates,
         upgrade,
         install_all,
@@ -546,7 +704,11 @@ fn cmd_plugins_run(args: &[String]) -> Result<String, CliError> {
         )
         .map_err(|e| CliError::exec(e.to_string()))?;
 
-    let res = if opts.as_object {
+    let res = if opts.as_script {
+        worker
+            .execute_script(target_id, serde_json::json!({}), inputs, params, None, |_| {})
+            .map(|r| serde_json::json!({ "outputs": r.outputs, "commands": r.commands }))
+    } else if opts.as_object {
         worker.execute_object(target_id, inputs, params, None, |_| {})
     } else if opts.as_tool {
         worker.execute_tool(target_id, inputs, params, None, |_| {})
@@ -557,7 +719,9 @@ fn cmd_plugins_run(args: &[String]) -> Result<String, CliError> {
 
     let outputs = res.map_err(|e| CliError::exec(e.to_string()))?;
     if opts.as_json {
-        let kind = if opts.as_object {
+        let kind = if opts.as_script {
+            "script"
+        } else if opts.as_object {
             "object"
         } else if opts.as_tool {
             "tool"
@@ -574,6 +738,130 @@ fn cmd_plugins_run(args: &[String]) -> Result<String, CliError> {
     } else {
         serde_json::to_string_pretty(&outputs).map_err(|e| CliError::parse(e.to_string()))
     }
+}
+
+fn cmd_plugins_run_script(args: &[String]) -> Result<String, CliError> {
+    use duckx_core::{
+        Command, FsPolicy, SaveOptions, Session, Vec2, build_session_snapshot, save_duckx_to_path,
+    };
+
+    let opts = parse_plugin_args(args)?;
+    let script_id = opts
+        .positionals
+        .first()
+        .ok_or_else(|| CliError::usage("Missing `<script-id>` for `plugins run-script`"))?;
+    let file_path = opts
+        .positionals
+        .get(1)
+        .map(PathBuf::from)
+        .ok_or_else(|| CliError::usage("Missing `<file.duckx>` for `plugins run-script`"))?;
+
+    let fs_policy = if opts.no_fs {
+        FsPolicy::Disabled
+    } else if let Some(dir) = opts.allow_dirs.first() {
+        FsPolicy::AllowDir(dir.clone())
+    } else {
+        FsPolicy::Unrestricted
+    };
+    let safe_in = fs_policy
+        .check_read(&file_path)
+        .map_err(CliError::sandbox)?;
+    let loaded = crate::load_package_for_mutation(&safe_in, opts.allow_recovery)?;
+    let mut session = Session::new(Vec2::new(1280.0, 720.0));
+    session.replace_document(loaded.document);
+    session.select_set(loaded.selection);
+    let saved_view = loaded.view.and_then(|v| match v {
+        duckx_core::LoadedView::WorldCenter(sv) => Some(sv),
+        _ => None,
+    });
+
+    let params: serde_json::Value = match &opts.params_json {
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| CliError::parse(format!("Invalid `--params` JSON: {e}")))?,
+        None => serde_json::json!({}),
+    };
+    let snapshot = build_session_snapshot(&session, true);
+
+    let cfg = PluginConfig::load_from(&opts.config_path);
+    let interp = detect_python(opts.python_override.as_deref().or(cfg.python_path.as_deref()))
+        .map_err(|e| CliError::exec(e.to_string()))?;
+    let plugins = discover_plugins(&opts.plugins_dir, &cfg);
+    let runtime_dir = opts
+        .config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("runtime")
+        .join("python");
+
+    let mut worker = PythonWorker::start_with_dirs(
+        &interp,
+        &runtime_dir,
+        &opts.models_dir,
+        cfg.max_loaded_models,
+    )
+    .map_err(|e| CliError::exec(e.to_string()))?;
+    let _ = worker
+        .sync_plugins(
+            &plugins,
+            &opts.models_dir,
+            &BTreeMap::new(),
+            cfg.max_loaded_models,
+        )
+        .map_err(|e| CliError::exec(e.to_string()))?;
+    let exec_res = worker.execute_script(
+        script_id,
+        snapshot,
+        serde_json::json!({}),
+        params,
+        None,
+        |_| {},
+    );
+    worker.shutdown();
+    let script_out = exec_res.map_err(|e| CliError::exec(e.to_string()))?;
+
+    let mut commands = Vec::with_capacity(script_out.commands.len());
+    for (idx, raw) in script_out.commands.iter().enumerate() {
+        let cmd: Command = serde_json::from_value(raw.clone())
+            .map_err(|e| CliError::parse(format!("Invalid command #{idx} from script: {e}")))?;
+        commands.push(cmd);
+    }
+    let command_results = if commands.is_empty() {
+        Vec::new()
+    } else {
+        session
+            .dispatch_batch_atomic_with_policy(
+                commands,
+                Some(format!("Script: {script_id}")),
+                &fs_policy,
+            )
+            .map_err(CliError::exec)?
+    };
+
+    let target_out = opts.out_path.as_deref().unwrap_or(&safe_in);
+    let safe_out = fs_policy
+        .check_write(target_out)
+        .map_err(CliError::sandbox)?;
+    if !command_results.is_empty() || opts.out_path.is_some() {
+        let save_opts = SaveOptions {
+            view: saved_view,
+            selection: session.selection().iter().collect(),
+            app_name: Some("duckx-cli".to_string()),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        };
+        crate::backup_existing_file_best_effort(&safe_out);
+        save_duckx_to_path(&safe_out, session.document(), save_opts)
+            .map_err(|e| CliError::io(format!("Failed to save `{}`: {e}", safe_out.display())))?;
+    }
+
+    let payload = serde_json::json!({
+        "ok": true,
+        "script_id": script_id,
+        "applied_commands": command_results.len(),
+        "command_results": command_results,
+        "outputs": script_out.outputs,
+        "file": safe_out.display().to_string(),
+    });
+    serde_json::to_string_pretty(&payload).map_err(|e| CliError::parse(e.to_string()))
 }
 
 fn cmd_plugins_runtime(args: &[String]) -> Result<String, CliError> {

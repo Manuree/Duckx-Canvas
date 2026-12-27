@@ -605,6 +605,7 @@ impl Submenu {
                                 });
                         let small_r = px(theme.frame.radius(FrameTier::Small));
                         let hover_bg = to_hsla(theme.button_hover_bg());
+                        let hover_border = to_hsla(theme.button.border_hover);
                         let active_bg = to_hsla(theme.button_active_bg());
                         let is_selected =
                             Self::is_action_selected(&action, render_ctx.active_id);
@@ -697,7 +698,14 @@ impl Submenu {
                                 } else {
                                     hover_bg
                                 };
-                                let mut d = d.cursor_pointer().hover(move |s| s.bg(bg));
+                                let border = if is_selected || is_branch_open {
+                                    to_hsla(theme.button.border_active)
+                                } else {
+                                    hover_border
+                                };
+                                let mut d = d
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(bg).border_color(border));
                                 if let Some(on_sub) = render_ctx.on_submenu_change {
                                     let cb_hover = on_sub.clone();
                                     let id_hover = action_id.clone();
@@ -935,6 +943,7 @@ impl Submenu {
         let interactive = !action.disabled;
 
         let hover_bg = to_hsla(theme.button_hover_bg());
+        let hover_border = to_hsla(theme.button.border_hover);
         let active_bg = to_hsla(theme.button_active_bg());
         let danger_hover = to_hsla(theme.button.danger_hover_bg);
         let danger_active = to_hsla(theme.button.danger_active_bg);
@@ -1048,7 +1057,14 @@ impl Submenu {
                         .active(move |s| s.bg(danger_active));
                 } else {
                     let bg = if is_selected { active_bg } else { hover_bg };
-                    d = d.hover(move |s| s.bg(bg)).active(move |s| s.bg(active_bg));
+                    let border = if is_selected {
+                        to_hsla(theme.button.border_active)
+                    } else {
+                        hover_border
+                    };
+                    d = d
+                        .hover(move |s| s.bg(bg).border_color(border))
+                        .active(move |s| s.bg(active_bg));
                 }
 
                 let action_id = action.id.clone();

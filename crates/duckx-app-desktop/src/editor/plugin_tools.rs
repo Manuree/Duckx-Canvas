@@ -403,6 +403,15 @@ impl Editor {
         let src_aabb = document
             .world_aabb(source)
             .unwrap_or_else(|| src_transform.world_aabb(src_size));
+        let extra_commands = done.output.commands.clone();
+        if !extra_commands.is_empty()
+            && let Err(err) =
+                super::plugin_scripts::apply_plugin_commands(self, &title, &extra_commands, cx)
+        {
+            self.tasks.fail(task_id, err.clone());
+            self.show_toast(SnackbarKind::Error, err, cx);
+            return None;
+        }
 
         if let (Some(bytes), Some((dw, dh))) = (done.output.image.clone(), done.dims) {
             let out_h = (src_size.x * dh as f32 / dw.max(1) as f32).max(1.0);

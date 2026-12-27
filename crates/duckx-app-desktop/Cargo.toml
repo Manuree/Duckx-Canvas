@@ -18,6 +18,9 @@ image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ic
 smallvec.workspace = true
 log.workspace = true
 env_logger.workspace = true
+# Temporary: route `icu_provider` debug warnings through `log` so `env_logger` can silence
+# `No segmentation model for complex script: Thai` until upstream `zed-industries/gpui` fixes line wrapping.
+icu_provider = { version = "2", default-features = false, features = ["logging"] }
 serde.workspace = true
 serde_json.workspace = true
 unicode-segmentation = "1"

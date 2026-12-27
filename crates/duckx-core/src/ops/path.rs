@@ -1062,11 +1062,16 @@ pub struct TextPathReplacement {
     pub items: Vec<(String, VectorPath, Transform2D)>,
 }
 
-/// Replaces one or more `Payload::Text` objects with converted glyph-outline
-/// `VectorPath` objects in a single undo step.
+/// Replaces one or more `Payload::Text` objects with converted vector paths
+/// in a single undo step.
+///
+/// When `group_per_text` is `true`, any replacement that produces more than one
+/// path (for example, a background path plus glyph outlines, or multi-color runs)
+/// is wrapped inside a [`Group`](crate::data::Group).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConvertTextToPaths {
     pub replacements: Vec<TextPathReplacement>,
+    pub group_per_text: bool,
 }
 
 impl OneShot for ConvertSvgToPaths {
@@ -1135,13 +1140,15 @@ impl OneShot for ConvertTextToPaths {
 
     fn execute(self, session: &mut Session) -> OpResult<Vec<ObjectId>> {
         let mut remove_ids = Vec::with_capacity(self.replacements.len());
-        let mut new_items = Vec::new();
+        let mut per_text_items = Vec::with_capacity(self.replacements.len());
         for replacement in self.replacements {
             let Some(text_obj) = session.document.object(replacement.text_id) else {
                 return OpResult::Rejected(OpReject::PollFailed);
             };
             let parent = text_obj.parent();
+            let text_name = text_obj.name().to_string();
             remove_ids.push(replacement.text_id);
+            let mut items = Vec::with_capacity(replacement.items.len());
             for (name, mut path, mut transform) in replacement.items {
                 let shift = path.shift_to_origin();
                 if shift.x != 0.0 || shift.y != 0.0 {
@@ -1149,17 +1156,170 @@ impl OneShot for ConvertTextToPaths {
                     transform.translation.x += mapped.x;
                     transform.translation.y += mapped.y;
                 }
-                new_items.push((name, path, transform, parent));
+                items.push((name, path, transform, parent));
             }
+            per_text_items.push((text_name, parent, items));
         }
-        let created =
-            replace_objects_with_paths(session, &remove_ids, new_items, CommittedEdit::TextToPaths);
+
+        if !self.group_per_text {
+            let new_items = per_text_items
+                .into_iter()
+                .flat_map(|(_, _, items)| items)
+                .collect();
+            let created = replace_objects_with_paths(
+                session,
+                &remove_ids,
+                new_items,
+                CommittedEdit::TextToPaths,
+            );
+            return if created.is_empty() {
+                OpResult::Rejected(OpReject::PollFailed)
+            } else {
+                OpResult::Done(created)
+            };
+        }
+
+        let created = replace_texts_with_grouped_paths(
+            session,
+            &remove_ids,
+            per_text_items,
+            CommittedEdit::TextToPaths,
+        );
         if created.is_empty() {
             OpResult::Rejected(OpReject::PollFailed)
         } else {
             OpResult::Done(created)
         }
     }
+}
+
+fn replace_texts_with_grouped_paths(
+    session: &mut Session,
+    remove_ids: &[ObjectId],
+    per_text_items: Vec<(
+        String,
+        Option<ObjectId>,
+        Vec<(String, VectorPath, Transform2D, Option<ObjectId>)>,
+    )>,
+    edit: CommittedEdit,
+) -> Vec<ObjectId> {
+    let remove_set: HashSet<ObjectId> = remove_ids.iter().copied().collect();
+    let mut deltas = Vec::new();
+    let mut parent_before = Vec::new();
+
+    for &id in remove_ids {
+        let Some(state) = session.document.snapshot(id) else {
+            continue;
+        };
+        for child in session.document.children(id) {
+            if !remove_set.contains(&child) {
+                let p = session.document.object(child).and_then(|o| o.parent());
+                parent_before.push((child, p));
+            }
+        }
+        deltas.push(ObjectDelta::Remove { id, state });
+    }
+    for (conn_id, connection) in session.document.connections_touching(&remove_set) {
+        deltas.push(ObjectDelta::Disconnect {
+            id: conn_id,
+            connection,
+        });
+    }
+
+    // Add new objects BEFORE removing old ones so arena slots stay disjoint across undo/redo.
+    let mut top_level_created = Vec::with_capacity(per_text_items.len());
+    for (text_name, parent, items) in per_text_items {
+        let valid_parent = parent.filter(|p| session.document.object(*p).is_some());
+        let mut rep_ids = Vec::with_capacity(items.len());
+        for (name, path, transform, _) in items {
+            if let Ok(id) = session
+                .document
+                .add_path(name, path, transform, valid_parent)
+                && let Some(state) = session.document.snapshot(id)
+            {
+                deltas.push(ObjectDelta::Add { id, state });
+                rep_ids.push(id);
+            }
+        }
+        if rep_ids.is_empty() {
+            continue;
+        }
+        if rep_ids.len() == 1 {
+            top_level_created.push(rep_ids[0]);
+            continue;
+        }
+        let Some(bounds) = crate::data::union_tight_aabb(&session.document, &rep_ids) else {
+            top_level_created.extend(rep_ids);
+            continue;
+        };
+        let width = (bounds.max.x - bounds.min.x).max(crate::data::Group::MIN_EXTENT);
+        let height = (bounds.max.y - bounds.min.y).max(crate::data::Group::MIN_EXTENT);
+        let group_transform = Transform2D {
+            translation: Vec2::new(bounds.min.x, bounds.min.y),
+            ..Transform2D::IDENTITY
+        };
+        let group_name = if text_name.trim().is_empty() {
+            "Text Outline".to_string()
+        } else {
+            text_name
+        };
+        let Ok(group_id) = session.document.add_group(
+            group_name,
+            crate::data::Group::new(width, height),
+            group_transform,
+            valid_parent,
+        ) else {
+            top_level_created.extend(rep_ids);
+            continue;
+        };
+        if let Some(group_state) = session.document.snapshot(group_id) {
+            deltas.push(ObjectDelta::Add {
+                id: group_id,
+                state: group_state,
+            });
+        }
+        for &child_id in &rep_ids {
+            let before = session.document.object(child_id).and_then(|o| o.parent());
+            if before == Some(group_id) {
+                continue;
+            }
+            if session.document.set_parent(child_id, Some(group_id)).is_ok() {
+                deltas.push(ObjectDelta::Parent {
+                    id: child_id,
+                    before,
+                    after: Some(group_id),
+                });
+            }
+        }
+        top_level_created.push(group_id);
+    }
+
+    for delta in &deltas {
+        if let Some(payload) = delta.retained_payload() {
+            session.document.retain_payload(payload);
+        }
+    }
+    let flows = crate::ops::delete::FlowDetach::capture(&session.document, &remove_set);
+    for &id in remove_ids {
+        session.remove_object(id);
+    }
+    flows.finish(&session.document, &mut deltas);
+    for (child, before) in parent_before {
+        let after = session.document.object(child).and_then(|o| o.parent());
+        if before != after {
+            deltas.push(ObjectDelta::Parent {
+                id: child,
+                before,
+                after,
+            });
+        }
+    }
+
+    if !top_level_created.is_empty() {
+        session.select_set(top_level_created.iter().copied());
+    }
+    session.commit_held(edit, deltas);
+    top_level_created
 }
 
 fn replace_objects_with_paths(
@@ -1618,6 +1778,7 @@ mod tests {
         };
 
         let OpResult::Done(created) = session.exec(ConvertTextToPaths {
+            group_per_text: false,
             replacements: vec![
                 TextPathReplacement {
                     text_id: text_a,
@@ -1669,6 +1830,73 @@ mod tests {
         for id in &created {
             assert!(session.document().object(*id).is_none());
         }
+    }
+
+    #[test]
+    fn convert_text_to_paths_groups_multi_item_replacement_and_undoes_cleanly() {
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let OpResult::Done(text_id) = session.exec(crate::ops::AddObject {
+            name: "Banner".into(),
+            object: crate::ops::NewObject::Text(crate::data::Text::new("Hi")),
+            transform: Transform2D {
+                translation: Vec2::new(20.0, 30.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add text");
+        };
+
+        let OpResult::Done(created) = session.exec(ConvertTextToPaths {
+            group_per_text: true,
+            replacements: vec![TextPathReplacement {
+                text_id,
+                items: vec![
+                    (
+                        "Text Background".into(),
+                        VectorPath::rectangle(120.0, 48.0, 8.0),
+                        Transform2D {
+                            translation: Vec2::new(20.0, 30.0),
+                            ..Transform2D::IDENTITY
+                        },
+                    ),
+                    (
+                        "Text Outline".into(),
+                        VectorPath::rectangle(40.0, 20.0, 0.0),
+                        Transform2D {
+                            translation: Vec2::new(60.0, 44.0),
+                            ..Transform2D::IDENTITY
+                        },
+                    ),
+                ],
+            }],
+        }) else {
+            panic!("convert grouped text");
+        };
+
+        assert_eq!(created.len(), 1);
+        let group_id = created[0];
+        assert!(session.document().object(text_id).is_none());
+        assert!(matches!(
+            session.document().object_payload(group_id),
+            Some(Payload::Group(_))
+        ));
+        let children = session.document().children(group_id);
+        assert_eq!(children.len(), 2);
+        assert_eq!(session.selection().active(), Some(group_id));
+        assert_eq!(session.selection().len(), 1);
+
+        assert!(session.undo());
+        assert!(session.document().object(text_id).is_some());
+        assert!(session.document().object(group_id).is_none());
+        for child in &children {
+            assert!(session.document().object(*child).is_none());
+        }
+
+        assert!(session.redo());
+        assert!(session.document().object(text_id).is_none());
+        assert!(session.document().object(group_id).is_some());
+        assert_eq!(session.document().children(group_id).len(), 2);
     }
 
     #[test]
