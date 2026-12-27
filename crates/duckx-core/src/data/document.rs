@@ -448,7 +448,7 @@ impl Document {
             let mut aabb = self.object_tight_aabb(id)?;
             if let Some(Payload::Path(path)) = self.object_payload_ref(id)
                 && path.stroke_width > 0.0
-                && path.stroke.a > 0.001
+                && path.stroke.is_visible()
             {
                 let pad = path.stroke_outward_pad() + 1.0;
                 aabb = Aabb {
@@ -664,8 +664,8 @@ impl Document {
         let mut world_bez = path.resolved_geometry(transform.scale).to_bezpath();
         world_bez.apply_affine(transform.to_affine(path.size()));
         let pt = duckx_geom::Point::new(f64::from(point.x), f64::from(point.y));
-        let has_fill = path.fill.is_none_or(|c| c.a > 0.001);
-        let has_stroke = path.stroke_width > 0.001 && path.stroke.a > 0.001;
+        let has_fill = path.has_visible_fill();
+        let has_stroke = path.stroke_width > 0.001 && path.stroke.is_visible();
         if has_fill && duckx_geom::hit::fill_contains(&world_bez, path.fill_rule(), pt) {
             return true;
         }

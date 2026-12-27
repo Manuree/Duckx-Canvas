@@ -365,8 +365,8 @@ pub fn text_to_vector_local_with_options(
                 continue;
             }
             let mut path = VectorPath::from_geometry(geom);
-            path.fill = Some(bucket.color);
-            path.stroke = Rgba::TRANSPARENT;
+            path.fill = Some(duckx_core::Paint::Solid(bucket.color));
+            path.stroke = duckx_core::Paint::TRANSPARENT;
             path.stroke_width = 0.0;
             path.url = url.clone();
             glyph_items.push((
@@ -413,13 +413,13 @@ pub fn text_background_path(text: &Text) -> Option<VectorPath> {
     let width = text.width.abs().max(0.5);
     let height = text.height.abs().max(0.5);
     let mut path = VectorPath::rectangle(width, height, text.corner_radius);
-    path.fill = Some(if has_fill {
+    path.fill = Some(duckx_core::Paint::Solid(if has_fill {
         text.fill
     } else {
         Rgba::TRANSPARENT
-    });
+    }));
     if has_stroke {
-        path.stroke = text.stroke;
+        path.stroke = duckx_core::Paint::Solid(text.stroke);
         path.stroke_width = text.stroke_width;
         path.border_dashed = text.border_dashed;
         path.border_dash_length = text.border_dash_length;
@@ -430,7 +430,7 @@ pub fn text_background_path(text: &Text) -> Option<VectorPath> {
             duckx_geom::StrokeAlign::Inner
         };
     } else {
-        path.stroke = Rgba::TRANSPARENT;
+        path.stroke = duckx_core::Paint::TRANSPARENT;
         path.stroke_width = 0.0;
     }
     path.url = text.url.clone();
@@ -714,7 +714,7 @@ mod tests {
             "expected at least one contour"
         );
         assert!(path.geometry.subpaths.iter().all(|sp| sp.closed));
-        assert_eq!(path.fill, Some(text.color));
+        assert_eq!(path.fill, Some(duckx_core::Paint::Solid(text.color)));
     }
 
     #[test]
@@ -749,7 +749,7 @@ mod tests {
         let fills: Vec<_> = imported
             .items
             .iter()
-            .filter_map(|(_, p, _)| p.fill)
+            .filter_map(|(_, p, _)| p.fill.as_ref().map(duckx_core::Paint::representative_rgba))
             .collect();
         assert!(fills.iter().any(|c| color_eq(*c, text.color)));
         assert!(
@@ -839,7 +839,7 @@ mod tests {
         }];
         let merged = text_to_vector_local_opts(&text, "sans-serif", &[], false).expect("merged AB");
         assert_eq!(merged.items.len(), 1);
-        assert_eq!(merged.items[0].1.fill, Some(text.color));
+        assert_eq!(merged.items[0].1.fill, Some(duckx_core::Paint::Solid(text.color)));
 
         let mut kern_on = sample_text("AVATAR");
         kern_on.kerning = true;
@@ -989,8 +989,8 @@ mod tests {
         assert_eq!(with_bg.items[0].0, "Text Background");
         assert_eq!(with_bg.items[1].0, "Text Outline");
         let bg = &with_bg.items[0].1;
-        assert_eq!(bg.fill, Some(text.fill));
-        assert_eq!(bg.stroke, text.stroke);
+        assert_eq!(bg.fill, Some(duckx_core::Paint::Solid(text.fill)));
+        assert_eq!(bg.stroke, duckx_core::Paint::Solid(text.stroke));
         assert_eq!(bg.stroke_width, text.stroke_width);
         assert_eq!(bg.corner_radius, text.corner_radius);
         assert_eq!(bg.stroke_align, duckx_geom::StrokeAlign::Inner);
@@ -1015,7 +1015,7 @@ mod tests {
             .expect("outline with dashed border");
         assert_eq!(imported.items.len(), 2);
         let bg = &imported.items[0].1;
-        assert_eq!(bg.fill, Some(Rgba::TRANSPARENT));
+        assert_eq!(bg.fill, Some(duckx_core::Paint::TRANSPARENT));
         assert_eq!(bg.stroke_align, duckx_geom::StrokeAlign::Center);
         assert!(bg.border_dashed);
         assert_eq!(bg.border_dash_length, 8.0);
@@ -1031,7 +1031,7 @@ mod tests {
             .expect("empty text with background");
         assert_eq!(imported.items.len(), 1);
         assert_eq!(imported.items[0].0, "Text Background");
-        assert_eq!(imported.items[0].1.fill, Some(text.fill));
+        assert_eq!(imported.items[0].1.fill, Some(duckx_core::Paint::Solid(text.fill)));
 
         let err = text_to_vector_local_with_options(&text, "sans-serif", &[], true, false)
             .expect_err("text only empty text must error");

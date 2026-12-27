@@ -112,9 +112,9 @@ pub struct VectorPath {
     pub geometry: duckx_geom::PathData,
     /// Non-destructive corner fillet radius applied to sharp straight-edge vertices at render time.
     pub corner_radius: f32,
-    /// `None` keeps the canvas accent fill. `Some` is the chosen color, including transparent.
-    pub fill: Option<Rgba>,
-    pub stroke: Rgba,
+    /// `None` keeps the canvas accent fill. `Some` is the chosen paint, including transparent.
+    pub fill: Option<crate::data::Paint>,
+    pub stroke: crate::data::Paint,
     pub stroke_width: f32,
     pub stroke_cap: duckx_geom::StrokeCap,
     pub stroke_join: duckx_geom::StrokeJoin,
@@ -157,7 +157,7 @@ impl VectorPath {
             geometry,
             corner_radius: 0.0,
             fill: None,
-            stroke: Rgba::TRANSPARENT,
+            stroke: crate::data::Paint::TRANSPARENT,
             stroke_width: 0.0,
             stroke_cap: duckx_geom::StrokeCap::default(),
             stroke_join: duckx_geom::StrokeJoin::default(),
@@ -484,9 +484,31 @@ impl VectorPath {
         !self.geometry.subpaths.is_empty() && self.geometry.subpaths.iter().all(|sp| sp.closed)
     }
 
+    /// True when the fill is visible (`None` uses the canvas accent fill).
+    pub fn has_visible_fill(&self) -> bool {
+        self.fill
+            .as_ref()
+            .is_none_or(crate::data::Paint::is_visible)
+    }
+
+    /// True when the stroke has positive finite width and visible paint.
+    pub fn has_visible_stroke(&self) -> bool {
+        self.stroke_width.is_finite() && self.stroke_width > 0.0 && self.stroke.is_visible()
+    }
+
+    /// True when either the fill or an active stroke uses a gradient.
+    pub fn has_gradient(&self) -> bool {
+        self.fill
+            .as_ref()
+            .is_some_and(crate::data::Paint::is_gradient)
+            || (self.stroke_width.is_finite()
+                && self.stroke_width > 0.0
+                && self.stroke.is_gradient())
+    }
+
     /// Outward padding beyond tight curve bounds needed for rasterization of the stroke.
     pub fn stroke_outward_pad(&self) -> f32 {
-        if !self.stroke_width.is_finite() || self.stroke_width <= 0.0 || self.stroke.a <= 0.001 {
+        if !self.stroke_width.is_finite() || self.stroke_width <= 0.0 || !self.stroke.is_visible() {
             return 0.0;
         }
         match self.stroke_align {
@@ -543,7 +565,7 @@ impl VectorPath {
         if !self.stroke_width.is_finite() || self.stroke_width <= 0.0 {
             return None;
         }
-        if require_visible_stroke && self.stroke.a <= 0.001 {
+        if require_visible_stroke && !self.stroke.is_visible() {
             return None;
         }
         if !include_center

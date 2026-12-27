@@ -211,6 +211,23 @@ impl Editor {
                 if self.try_flow_select_down(world, screen, pointer.click_count, window, cx) {
                     return;
                 }
+                let gradient_mode = self.active_gradient_target().is_some();
+                let alt_down = pointer.alt || window.modifiers().alt;
+                if self.try_gradient_select_down(screen, alt_down, window, cx) {
+                    return;
+                }
+                let picker_dismissed = self.gradient_edit.consume_recent_picker_close();
+                if (gradient_mode || self.picker.is_some() || picker_dismissed)
+                    && !self.gradient_edit.is_dragging()
+                {
+                    // Clicking canvas while a ColorPicker is open (or just dismissed by
+                    // outside-click in the same pointer event) only dismisses the picker
+                    // without clearing the current single or multi-selection.
+                    self.picker = None;
+                    self.gradient_edit.selected_stop = None;
+                    cx.notify();
+                    return;
+                }
                 if self.session.context().mode() == EditorMode::EditAscii {
                     self.handle_ascii_edit_mouse_down(pointer, window, cx);
                     return;
@@ -454,6 +471,9 @@ impl Editor {
         if self.delete_selected_comic_cut(cx) {
             return;
         }
+        if self.delete_selected_gradient_stop(cx) {
+            return;
+        }
         if self.inline_edit.target.is_some() {
             self.finish_text_edit(window, cx);
         }
@@ -470,6 +490,10 @@ impl Editor {
     }
 
     pub(super) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_gradient_gesture() {
+            cx.notify();
+            return;
+        }
         if self.cancel_flow_gesture() {
             cx.notify();
             return;
@@ -582,6 +606,11 @@ impl Editor {
             return;
         }
         if self.stroke_dash_open.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.picker.take().is_some() {
+            self.gradient_edit.selected_stop = None;
             cx.notify();
             return;
         }
@@ -805,7 +834,8 @@ impl Editor {
         if matches!(
             self.session.context().mode(),
             EditorMode::EditPath | EditorMode::EditAscii | EditorMode::EditComicGrid
-        ) {
+        ) || self.active_gradient_target().is_some()
+        {
             return;
         }
         let tool = self.session.context().tool();
@@ -949,6 +979,10 @@ impl Editor {
         let screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
         let world = self.session.context().viewport().screen_to_world(screen);
         if self.flow_drag_move(world, keys.alt) {
+            cx.notify();
+            return;
+        }
+        if self.gradient_drag_move(screen, world, keys) {
             cx.notify();
             return;
         }
@@ -1232,6 +1266,9 @@ impl Editor {
         if self.flow_drag_up(screen, keys.alt, cx) {
             return;
         }
+        if self.gradient_drag_up(cx) {
+            return;
+        }
         if self.finish_pen_drag(cx) {
             if self.path_edit.pen.is_none() {
                 self.end_snap();
@@ -1418,6 +1455,7 @@ impl Editor {
     pub(super) fn tracking_pointer(&self) -> bool {
         self.drag.is_some()
             || self.flow.busy()
+            || self.gradient_edit.is_dragging()
             || self
                 .path_edit
                 .pen

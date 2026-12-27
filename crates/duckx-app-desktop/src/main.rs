@@ -17,6 +17,7 @@ mod editor;
 mod emoji_library;
 mod file_ops;
 mod font_store;
+mod gradient_path_cache;
 mod images;
 mod package_recovery_modal;
 mod picker;

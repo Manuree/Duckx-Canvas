@@ -430,9 +430,9 @@ fn apply_legacy_shape_style(
     border_dash_gap: f32,
     url: Option<String>,
 ) {
-    path.fill = fill.map(Rgba::from);
+    path.fill = fill.map(|c| crate::Paint::Solid(Rgba::from(c)));
     if let Some(stroke) = stroke {
-        path.stroke = stroke.into();
+        path.stroke = crate::Paint::Solid(stroke.into());
     }
     if let Some(width) = border_width {
         path.stroke_width = if width.is_finite() {

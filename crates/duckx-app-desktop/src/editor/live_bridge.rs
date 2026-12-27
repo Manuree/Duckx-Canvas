@@ -899,10 +899,10 @@ fn extract_draw_gesture(
                 }
             }
             if !polylines.is_empty() {
-                let stroke_color = if vp.stroke.a > 0.01 {
-                    Some(vp.stroke)
+                let stroke_color = if vp.stroke.is_visible() {
+                    Some(vp.stroke.representative_rgba())
                 } else {
-                    vp.fill
+                    vp.fill.as_ref().map(duckx_core::Paint::representative_rgba)
                 };
                 return DrawGesture::PathTrace {
                     polylines,

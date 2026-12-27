@@ -135,7 +135,7 @@ pub type AsciiCellSelection = (ObjectId, (usize, usize), (usize, usize));
 
 /// Visible shapes, selection boxes, and the grid, all in stage pixels.
 /// Transient per-view state passed from the editor into [`project_with_documents`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct DocumentViewState<'a> {
     pub editing_body: Option<ObjectId>,
     pub editing_filename: Option<ObjectId>,
@@ -174,6 +174,10 @@ pub struct DocumentViewState<'a> {
     pub defer_text_engine_init: bool,
     /// Objects temporarily hidden while the Live AI cursor animates toward them.
     pub hidden_objects: Option<&'a HashSet<ObjectId>>,
+    /// Generation-keyed GPU texture cache for gradient-filled or gradient-stroked `VectorPath`s.
+    pub gradient_path_cache: Option<&'a mut crate::gradient_path_cache::GradientPathCanvasCache>,
+    /// Window DPI scale factor for crisp gradient path rasterization.
+    pub scale_factor: f32,
 }
 
 impl Default for DocumentViewState<'_> {
@@ -210,6 +214,8 @@ impl Default for DocumentViewState<'_> {
             clip_mask_preview: None,
             defer_text_engine_init: false,
             hidden_objects: None,
+            gradient_path_cache: None,
+            scale_factor: 1.0,
         }
     }
 }
@@ -242,7 +248,7 @@ pub fn project(
 pub fn project_with_documents(
     session: &Session,
     placeholder_fills: (Color, Color),
-    docs: DocumentViewState<'_>,
+    mut docs: DocumentViewState<'_>,
     mut image_frame: impl FnMut(AssetId, f32) -> Option<Arc<RenderImage>>,
     mut svg_frame: impl FnMut(
         AssetId,
@@ -384,25 +390,49 @@ pub fn project_with_documents(
             comic_grid,
             copy_files,
         ) = match &payload {
-            Payload::Path(path) => (
-                path.fill.map(core_color).unwrap_or(rectangle_fill),
-                0.0,
-                core_color(path.stroke),
-                path.stroke_width * zoom,
-                path.border_dashed,
-                path.border_dash_length * zoom,
-                path.border_dash_gap * zoom,
-                None,
-                None,
-                Vec::new(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
+            Payload::Path(path) => {
+                // Keep hit-test alpha non-zero for any visible gradient (even if stop 0 is transparent).
+                let path_fill = if path.has_gradient() {
+                    let mut c = path
+                        .fill
+                        .as_ref()
+                        .map(|p| core_color(p.representative_rgba()))
+                        .unwrap_or(rectangle_fill);
+                    c.a = if path.has_visible_fill() { 1.0 } else { 0.0 };
+                    c
+                } else {
+                    path.fill
+                        .as_ref()
+                        .map(|p| core_color(p.representative_rgba()))
+                        .unwrap_or(rectangle_fill)
+                };
+                let path_stroke = if path.has_gradient() {
+                    let mut c = core_color(path.stroke.representative_rgba());
+                    c.a = if path.has_visible_stroke() { 1.0 } else { 0.0 };
+                    c
+                } else {
+                    core_color(path.stroke.representative_rgba())
+                };
+                (
+                    path_fill,
+                    0.0,
+                    path_stroke,
+                    path.stroke_width * zoom,
+                    path.border_dashed,
+                    path.border_dash_length * zoom,
+                    path.border_dash_gap * zoom,
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
             Payload::Image(image) => {
                 let tex = image_frame(image.asset, object.transform().rotation.to_degrees());
                 if tex.is_some() {
@@ -1198,12 +1228,17 @@ pub fn project_with_documents(
                     ),
                     None => resolved_path_outline(viewport, object.transform(), path, path.size()),
                 };
+                let fill_opaque = path
+                    .fill
+                    .as_ref()
+                    .map(duckx_core::Paint::is_fully_opaque)
+                    .unwrap_or(rectangle_fill.a >= 0.999);
                 let needs_stroke_geom = path.stroke_align != duckx_core::StrokeAlign::Center
                     && path.stroke_width > 0.0
-                    && path.stroke.a > 0.001
+                    && path.stroke.is_visible()
                     && path.has_closed_contours()
                     && !(path.stroke_align == duckx_core::StrokeAlign::Outer
-                        && fill.a >= 0.999
+                        && fill_opaque
                         && path.all_contours_closed());
                 let cached_stroke = if needs_stroke_geom {
                     path_cache
@@ -1217,7 +1252,7 @@ pub fn project_with_documents(
                     viewport,
                     object.transform(),
                     path,
-                    fill.a,
+                    if fill_opaque { 1.0 } else { 0.0 },
                     path.size(),
                     cached_stroke.as_deref(),
                 );
@@ -1278,6 +1313,35 @@ pub fn project_with_documents(
             Payload::AnimatedImage(anim) => duckx_core::AnimatedImage::clamp_opacity(anim.opacity),
             _ => 1.0,
         };
+        let (shape_origin, shape_size, shape_rot, image) = if let Payload::Path(path) = &payload
+            && path.has_gradient()
+            && let Some(cache) = docs.gradient_path_cache.as_deref_mut()
+            && let Some((tex, world_aabb)) = cache.frame(
+                id,
+                object.generation(),
+                path,
+                object.transform(),
+                Rgba::new(
+                    rectangle_fill.r,
+                    rectangle_fill.g,
+                    rectangle_fill.b,
+                    rectangle_fill.a,
+                ),
+                viewport,
+                docs.scale_factor,
+            )
+        {
+            let tl = viewport.world_to_screen(world_aabb.min);
+            let br = viewport.world_to_screen(world_aabb.max);
+            (
+                point(px(tl.x), px(tl.y)),
+                size(px((br.x - tl.x).max(1.0)), px((br.y - tl.y).max(1.0))),
+                0.0,
+                Some(tex),
+            )
+        } else {
+            (placed.origin, placed.size, placed.rotation_degrees, image)
+        };
         let image_edge_pad = image_edge_pad_override.unwrap_or_else(|| {
             image
                 .as_ref()
@@ -1285,9 +1349,9 @@ pub fn project_with_documents(
         });
         shapes.push(CanvasShape {
             id: object_key(id.index(), id.generation()).into(),
-            origin: placed.origin,
-            size: placed.size,
-            rotation_degrees: placed.rotation_degrees,
+            origin: shape_origin,
+            size: shape_size,
+            rotation_degrees: shape_rot,
             corner_radius: px(radius.max(0.0)),
             fill,
             stroke,
@@ -1736,7 +1800,7 @@ pub(crate) fn attach_path_stroke_outline(
     if path.stroke_align == duckx_core::StrokeAlign::Center
         || !path.stroke_width.is_finite()
         || path.stroke_width <= 0.0
-        || path.stroke.a <= 0.001
+        || !path.stroke.is_visible()
         || !path.has_closed_contours()
         || (path.stroke_align == duckx_core::StrokeAlign::Outer
             && effective_fill_a >= 0.999
@@ -5040,5 +5104,75 @@ mod tests {
             .as_ref()
             .unwrap();
         assert!(broken.panels[0].broken);
+    }
+
+    #[test]
+    fn gradient_path_projects_cached_image_with_vector_outline_while_solid_stays_vector() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let mut grad = VectorPath::rectangle(120.0, 60.0, 0.0);
+        grad.fill = Some(duckx_core::Paint::Linear(
+            duckx_core::LinearGradient::from_angle(
+                90.0,
+                vec![
+                    duckx_core::GradientStop::new(0.0, Rgba::new(1.0, 0.0, 0.0, 0.0)),
+                    duckx_core::GradientStop::new(1.0, Rgba::new(0.0, 0.0, 1.0, 1.0)),
+                ],
+            ),
+        ));
+        let OpResult::Done(grad_id) = session.exec(AddObject {
+            name: "Grad".into(),
+            object: NewObject::Path(grad),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add grad");
+        };
+        let mut solid = VectorPath::rectangle(80.0, 40.0, 0.0);
+        solid.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.2, 0.6, 0.9, 1.0)));
+        let OpResult::Done(solid_id) = session.exec(AddObject {
+            name: "Solid".into(),
+            object: NewObject::Path(solid),
+            transform: Transform2D {
+                translation: Vec2::new(200.0, 0.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add solid");
+        };
+
+        let mut cache = crate::gradient_path_cache::GradientPathCanvasCache::new();
+        let (shapes, _, _) = project_with_documents(
+            &session,
+            (Color::hex(0x4c8dff), Color::hex(0x222222)),
+            DocumentViewState {
+                gradient_path_cache: Some(&mut cache),
+                scale_factor: 1.0,
+                ..DocumentViewState::default()
+            },
+            |_, _| None,
+            |_, _, _, _, _, _| None,
+            |_| None,
+            |_, _| None,
+            None,
+            None,
+        );
+        let grad_key = object_key(grad_id.index(), grad_id.generation());
+        let solid_key = object_key(solid_id.index(), solid_id.generation());
+        let grad_shape = shapes
+            .iter()
+            .find(|s| s.id.as_ref() == grad_key.as_str())
+            .expect("grad shape");
+        assert!(grad_shape.image.is_some());
+        assert!(grad_shape.outline.is_some());
+        // Even though stop 0 is transparent, fill hit-test alpha stays visible.
+        assert!(grad_shape.fill.a > 0.99);
+
+        let solid_shape = shapes
+            .iter()
+            .find(|s| s.id.as_ref() == solid_key.as_str())
+            .expect("solid shape");
+        assert!(solid_shape.image.is_none());
+        assert!(solid_shape.outline.is_some());
     }
 }

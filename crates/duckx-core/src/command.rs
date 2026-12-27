@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::data::{
     CustomNodeData, Document, Flow, FlowAnchor, FlowDirection, FlowEnd, FlowPointer, FlowSide,
     Frame, Line,
-    NodeParams, NodePayload, Payload, Rgba, SocketKey, Text, TextAlign, VectorPath,
+    NodeParams, NodePayload, Paint, Payload, Rgba, SocketKey, Text, TextAlign, VectorPath,
     expand_frame_members, group_tight_aabb, is_frame,
 };
 use crate::math::{Aabb, Transform2D, Vec2};
@@ -290,9 +290,9 @@ pub enum Command {
         #[serde(default)]
         corner_radius: f32,
         #[serde(default)]
-        fill: Option<Rgba>,
+        fill: Option<Paint>,
         #[serde(default)]
-        stroke: Option<Rgba>,
+        stroke: Option<Paint>,
         #[serde(default)]
         stroke_width: f32,
         #[serde(default)]
@@ -311,9 +311,9 @@ pub enum Command {
         width: f32,
         height: f32,
         #[serde(default)]
-        fill: Option<Rgba>,
+        fill: Option<Paint>,
         #[serde(default)]
-        stroke: Option<Rgba>,
+        stroke: Option<Paint>,
         #[serde(default)]
         stroke_width: f32,
         #[serde(default)]
@@ -333,9 +333,9 @@ pub enum Command {
         width: f32,
         height: f32,
         #[serde(default)]
-        fill: Option<Rgba>,
+        fill: Option<Paint>,
         #[serde(default)]
-        stroke: Option<Rgba>,
+        stroke: Option<Paint>,
         #[serde(default)]
         stroke_width: f32,
         #[serde(default)]
@@ -1207,16 +1207,16 @@ fn resolve_image_dimensions(
 
 fn apply_path_style(
     path: &mut VectorPath,
-    fill: Option<Rgba>,
-    stroke: Option<Rgba>,
+    fill: Option<Paint>,
+    stroke: Option<Paint>,
     stroke_width: f32,
     stroke_align: StrokeAlign,
 ) {
     if let Some(fill) = fill {
-        path.fill = Some(fill);
+        path.fill = Some(fill.sanitized());
     }
     if let Some(stroke) = stroke {
-        path.stroke = stroke;
+        path.stroke = stroke.sanitized();
         path.stroke_width = if stroke_width.is_finite() && stroke_width > 0.0 {
             stroke_width
         } else {
@@ -3952,5 +3952,136 @@ mod tests {
         assert_eq!(path.contour_count(), 2);
         assert!(!path.contour_closed(0));
         assert_eq!(path.contour_points(0).len(), 2);
+    }
+
+    #[test]
+    fn gradient_paint_commands_and_patch_round_trip() {
+        let mut session = Session::new(Vec2::new(600.0, 400.0));
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "cmd": "add_rect",
+                "name": "GradRect",
+                "width": 120.0,
+                "height": 80.0,
+                "fill": {
+                    "kind": "linear",
+                    "start": [0.0, 0.5],
+                    "end": [1.0, 0.5],
+                    "spread": "reflect",
+                    "stops": [
+                        { "offset": 0.0, "color": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 } },
+                        { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 } }
+                    ]
+                },
+                "stroke": { "r": 0.1, "g": 0.1, "b": 0.1, "a": 1.0 },
+                "stroke_width": 2.0,
+                "as": "rect"
+            },
+            {
+                "cmd": "add_ellipse",
+                "name": "GradEllipse",
+                "width": 100.0,
+                "height": 100.0,
+                "fill": {
+                    "kind": "radial",
+                    "center": [0.5, 0.5],
+                    "radius": 0.5,
+                    "stops": [
+                        { "offset": 0.0, "color": { "r": 1.0, "g": 1.0, "b": 0.0, "a": 1.0 } },
+                        { "offset": 1.0, "color": { "r": 0.0, "g": 0.5, "b": 1.0, "a": 1.0 } }
+                    ]
+                },
+                "stroke": {
+                    "kind": "linear",
+                    "start": [0.0, 0.0],
+                    "end": [1.0, 1.0],
+                    "stops": [
+                        { "offset": 0.0, "color": { "r": 0.0, "g": 1.0, "b": 0.0, "a": 1.0 } },
+                        { "offset": 1.0, "color": { "r": 1.0, "g": 0.0, "b": 1.0, "a": 1.0 } }
+                    ]
+                },
+                "as": "ellipse"
+            },
+            {
+                "cmd": "add_polygon",
+                "name": "GradPoly",
+                "sides": 6,
+                "width": 90.0,
+                "height": 90.0,
+                "fill": { "r": 0.2, "g": 0.4, "b": 0.8, "a": 1.0 },
+                "as": "poly"
+            },
+            {
+                "cmd": "patch_object",
+                "key": "$poly",
+                "patch": {
+                    "fill": {
+                        "kind": "linear",
+                        "start": [0.0, 0.0],
+                        "end": [1.0, 0.0],
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 0.9, "g": 0.1, "b": 0.1, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 0.1, "g": 0.9, "b": 0.1, "a": 1.0 } }
+                        ]
+                    }
+                }
+            },
+            {
+                "cmd": "patch_object",
+                "key": "$poly",
+                "patch": {
+                    "fill": {
+                        "kind": "radial",
+                        "center": [0.4, 0.4],
+                        "radius": 0.6,
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 } }
+                        ]
+                    }
+                }
+            },
+            {
+                "cmd": "patch_object",
+                "key": "$poly",
+                "patch": {
+                    "fill": { "r": 0.5, "g": 0.5, "b": 0.5, "a": 1.0 }
+                }
+            }
+        ]))
+        .expect("parse gradient batch");
+
+        let results = session.dispatch_batch(batch).expect("exec gradient batch");
+        assert_eq!(results.len(), 6);
+
+        let CommandResult::ObjectCreated { key: rect_key } = &results[0] else {
+            panic!("expected ObjectCreated for rect");
+        };
+        let CommandResult::ObjectCreated { key: ellipse_key } = &results[1] else {
+            panic!("expected ObjectCreated for ellipse");
+        };
+        let CommandResult::ObjectCreated { key: poly_key } = &results[2] else {
+            panic!("expected ObjectCreated for poly");
+        };
+
+        let rect_id = session.document().object_by_key(rect_key).unwrap();
+        let Payload::Path(rect) = session.document().object_payload(rect_id).unwrap() else {
+            panic!("expected path");
+        };
+        assert!(matches!(rect.fill, Some(Paint::Linear(_))));
+        assert!(matches!(rect.stroke, Paint::Solid(_)));
+
+        let ellipse_id = session.document().object_by_key(ellipse_key).unwrap();
+        let Payload::Path(ellipse) = session.document().object_payload(ellipse_id).unwrap() else {
+            panic!("expected path");
+        };
+        assert!(matches!(ellipse.fill, Some(Paint::Radial(_))));
+        assert!(matches!(ellipse.stroke, Paint::Linear(_)));
+
+        let poly_id = session.document().object_by_key(poly_key).unwrap();
+        let Payload::Path(poly) = session.document().object_payload(poly_id).unwrap() else {
+            panic!("expected path");
+        };
+        assert_eq!(poly.fill, Some(Paint::Solid(Rgba::new(0.5, 0.5, 0.5, 1.0))));
     }
 }

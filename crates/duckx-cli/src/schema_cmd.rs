@@ -39,7 +39,7 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "add_rect",
-            summary: "Create a rectangle VectorPath.",
+            summary: "Create a rectangle VectorPath. `fill` and `stroke` accept a Paint: solid `{r,g,b,a}`, linear `{\"kind\":\"linear\",\"start\":[x,y],\"end\":[x,y],\"stops\":[...]}`, or radial `{\"kind\":\"radial\",\"center\":[x,y],\"radius\":r,\"stops\":[...]}`.",
             required: &["name", "width", "height"],
             optional: &[
                 "x",
@@ -55,7 +55,7 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "add_ellipse",
-            summary: "Create an ellipse VectorPath.",
+            summary: "Create an ellipse VectorPath. `fill` and `stroke` accept a Paint: solid `{r,g,b,a}`, linear `{\"kind\":\"linear\",\"start\":[x,y],\"end\":[x,y],\"stops\":[...]}`, or radial `{\"kind\":\"radial\",\"center\":[x,y],\"radius\":r,\"stops\":[...]}`.",
             required: &["name", "width", "height"],
             optional: &[
                 "x",
@@ -70,7 +70,7 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "add_polygon",
-            summary: "Create a regular polygon VectorPath.",
+            summary: "Create a regular polygon VectorPath. `fill` and `stroke` accept a Paint: solid `{r,g,b,a}`, linear `{\"kind\":\"linear\",\"start\":[x,y],\"end\":[x,y],\"stops\":[...]}`, or radial `{\"kind\":\"radial\",\"center\":[x,y],\"radius\":r,\"stops\":[...]}`.",
             required: &["name", "sides", "width", "height"],
             optional: &[
                 "x",
@@ -213,7 +213,7 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "patch_object",
-            summary: "Partially merge-patch an existing object's payload or node params/output.",
+            summary: "Partially merge-patch an existing object's payload or node params/output. On `path` objects, `fill` and `stroke` accept solid, linear, or radial Paint JSON.",
             required: &["key", "patch"],
             optional: &[],
         },
@@ -791,6 +791,69 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
             if let Some(sub) = node.kind().subcategory() {
                 map.insert("subcategory".to_string(), serde_json::json!(sub.as_str()));
             }
+        }
+        if canonical == "path" {
+            value.as_object_mut().expect("schema object").insert(
+                "paint_formats".to_string(),
+                serde_json::json!({
+                    "solid": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 },
+                    "linear": {
+                        "kind": "linear",
+                        "start": [0.0, 0.5],
+                        "end": [1.0, 0.5],
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 } }
+                        ],
+                        "spread": "pad | reflect | repeat (optional, default pad)",
+                        "transform": "[sx, ky, kx, sy, tx, ty] (optional)"
+                    },
+                    "radial": {
+                        "kind": "radial",
+                        "center": [0.5, 0.5],
+                        "radius": 0.5,
+                        "focal": "[x, y] (optional, defaults to center)",
+                        "focal_radius": "f32 (optional, default 0.0)",
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 } }
+                        ],
+                        "spread": "pad | reflect | repeat (optional, default pad)",
+                        "transform": "[sx, ky, kx, sy, tx, ty] (optional)"
+                    },
+                    "conic": {
+                        "kind": "conic",
+                        "center": [0.5, 0.5],
+                        "angle": "f32 degrees (optional, default 0.0)",
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 } }
+                        ],
+                        "spread": "pad | reflect | repeat (optional, default pad)",
+                        "transform": "[sx, ky, kx, sy, tx, ty] (optional)"
+                    },
+                    "diamond": {
+                        "kind": "diamond",
+                        "center": [0.5, 0.5],
+                        "radius": 0.5,
+                        "angle": "f32 degrees (optional, default 0.0)",
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 } }
+                        ],
+                        "spread": "pad | reflect | repeat (optional, default pad)",
+                        "transform": "[sx, ky, kx, sy, tx, ty] (optional)"
+                    },
+                    "freeform": {
+                        "kind": "freeform",
+                        "points": [
+                            { "pos": [0.2, 0.2], "color": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 }, "spread": "f32 (optional, default 1.0)" },
+                            { "pos": [0.8, 0.8], "color": { "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 } }
+                        ],
+                        "transform": "[sx, ky, kx, sy, tx, ty] (optional)"
+                    }
+                }),
+            );
         }
         if canonical == "code_block" {
             let langs: Vec<serde_json::Value> = CODE_LANGUAGES

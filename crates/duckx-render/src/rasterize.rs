@@ -11,20 +11,24 @@ use std::sync::Arc;
 
 use cosmic_text::{CacheKey, CacheKeyFlags};
 use duckx_core::{
-    Aabb, AssetId, ComicGrid, Draw, Line, MAX_RASTER_EDGE, OutputImageFormat, Rgba, StrokeAlign,
-    Text, Transform2D, Vec2, VectorPath, inset_poly, poly_aabb, round_convex_poly,
+    Aabb, AssetId, ComicGrid, Draw, GradientSpread, GradientStop, Line, MAX_RASTER_EDGE,
+    OutputImageFormat, Paint as CorePaint, Rgba, StrokeAlign, Text, Transform2D, Vec2, VectorPath,
+    inset_poly, poly_aabb, round_convex_poly,
 };
+use duckx_geom::Affine;
 #[cfg(test)]
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use resvg::tiny_skia::{
-    BlendMode, Color as SkiaColor, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, Path,
-    PathBuilder, Pixmap, PixmapPaint, Stroke, StrokeDash, Transform as SkiaTransform,
+    BlendMode, Color as SkiaColor, FillRule, FilterQuality, GradientStop as SkiaGradientStop,
+    LineCap, LineJoin, LinearGradient as SkiaLinearGradient, Mask, Paint, Path, PathBuilder,
+    Pixmap, PixmapPaint, Point as SkiaPoint, RadialGradient as SkiaRadialGradient,
+    SpreadMode as SkiaSpreadMode, Stroke, StrokeDash, Transform as SkiaTransform,
 };
 
 use crate::comic::rasterize_comic_panel_image;
 use crate::decode::DecodedImage;
 use crate::masked_image::BakedMaskedImage;
-use crate::svg::parse_svg_tree;
+use crate::svg::{opt_affine, paint_box_size, parse_svg_tree};
 use crate::text_engine::{
     blend_swash_glyph, build_text_buffer, fill_premul_rect_clipped, from_cosmic_color,
     premul_rgba_to_straight_rgba, rgba_to_u8, with_text_engine,
@@ -972,7 +976,62 @@ fn abs_box_world_aabb(transform: Transform2D, local: Vec2) -> Aabb {
     abs_transform.world_aabb(local)
 }
 
-fn path_visual_bounds(transform: Transform2D, path: &VectorPath) -> Aabb {
+/// Rasterizes a single [`VectorPath`] (fill + stroke, including gradients) over `world_bounds`
+/// into straight BGRA bytes (`pixel_width × pixel_height × 4`) with transparent-border RGB
+/// bleeding suitable for GPU texture upload.
+pub fn rasterize_path_bgra(
+    path: &VectorPath,
+    transform: Transform2D,
+    fallback_fill: Rgba,
+    world_bounds: Aabb,
+    pixel_width: u32,
+    pixel_height: u32,
+) -> Option<Vec<u8>> {
+    if pixel_width == 0
+        || pixel_height == 0
+        || pixel_width > MAX_RASTER_EDGE
+        || pixel_height > MAX_RASTER_EDGE
+    {
+        return None;
+    }
+    let wb_w = world_bounds.width();
+    let wb_h = world_bounds.height();
+    if !wb_w.is_finite() || !wb_h.is_finite() || wb_w <= 1e-4 || wb_h <= 1e-4 {
+        return None;
+    }
+    let sx = pixel_width as f32 / wb_w;
+    let sy = pixel_height as f32 / wb_h;
+    let stroke_scale = 0.5 * (sx + sy);
+    let mut pixmap = Pixmap::new(pixel_width, pixel_height)?;
+    let ctx = RasterSpace {
+        world_bounds,
+        sx,
+        sy,
+        stroke_scale,
+    };
+    draw_path(&mut pixmap, ctx, transform, path, fallback_fill);
+    let premul = pixmap.data();
+    let mut bgra = Vec::with_capacity(premul.len());
+    for px in premul.chunks_exact(4) {
+        let [r, g, b, a] = [px[0], px[1], px[2], px[3]];
+        if a == 0 {
+            bgra.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            bgra.extend_from_slice(&[b, g, r, 255]);
+        } else {
+            let a16 = a as u16;
+            let half = a16 / 2;
+            let ur = (((r as u16 * 255) + half) / a16).min(255) as u8;
+            let ug = (((g as u16 * 255) + half) / a16).min(255) as u8;
+            let ub = (((b as u16 * 255) + half) / a16).min(255) as u8;
+            bgra.extend_from_slice(&[ub, ug, ur, a]);
+        }
+    }
+    crate::alpha::bleed_bgra_transparent_rgb(pixel_width, pixel_height, &mut bgra);
+    Some(bgra)
+}
+
+pub fn path_visual_bounds(transform: Transform2D, path: &VectorPath) -> Aabb {
     let size = path.size();
     let resolved = path.resolved_geometry(transform.scale);
     let mut aabb = Aabb::from_points(
@@ -985,7 +1044,7 @@ fn path_visual_bounds(transform: Transform2D, path: &VectorPath) -> Aabb {
     )
     .unwrap_or_else(|| transform.world_aabb(size));
     aabb = union_aabb(aabb, transform.world_aabb(size));
-    if path.stroke_width > 0.0 && path.stroke.a > 0.001 {
+    if path.stroke_width > 0.0 && path.stroke.is_visible() {
         aabb = expand_aabb(aabb, path.stroke_outward_pad() + 1.0);
         if path.stroke_align == StrokeAlign::Outer
             && let Some(stroke_geom) = path.resolved_stroke_geometry(transform.scale)
@@ -1394,16 +1453,232 @@ fn build_skia_geometry(
     pb.finish()
 }
 
+fn affine_to_skia(a: Affine) -> SkiaTransform {
+    let c = a.as_coeffs();
+    SkiaTransform::from_row(
+        c[0] as f32,
+        c[1] as f32,
+        c[2] as f32,
+        c[3] as f32,
+        c[4] as f32,
+        c[5] as f32,
+    )
+}
+
+fn skia_spread(spread: GradientSpread) -> SkiaSpreadMode {
+    match spread {
+        GradientSpread::Pad => SkiaSpreadMode::Pad,
+        GradientSpread::Reflect => SkiaSpreadMode::Reflect,
+        GradientSpread::Repeat => SkiaSpreadMode::Repeat,
+    }
+}
+
+fn skia_stops(stops: &[GradientStop]) -> Vec<SkiaGradientStop> {
+    stops
+        .iter()
+        .map(|s| SkiaGradientStop::new(s.offset.clamp(0.0, 1.0), skia_color(s.color)))
+        .collect()
+}
+
+pub(crate) fn is_procedural_paint(paint: &CorePaint) -> bool {
+    matches!(
+        paint,
+        CorePaint::Conic(_) | CorePaint::Diamond(_) | CorePaint::Freeform(_)
+    )
+}
+
+pub(crate) fn procedural_paint_transform(paint: &CorePaint) -> Option<[f32; 6]> {
+    match paint {
+        CorePaint::Conic(g) => g.transform,
+        CorePaint::Diamond(g) => g.transform,
+        CorePaint::Freeform(g) => g.transform,
+        _ => None,
+    }
+}
+
+pub(crate) fn eval_procedural_paint(paint: &CorePaint, p: Vec2) -> Rgba {
+    match paint {
+        CorePaint::Conic(g) => g.eval_at(p),
+        CorePaint::Diamond(g) => g.eval_at(p),
+        CorePaint::Freeform(g) => g.eval_at(p),
+        _ => paint.representative_rgba(),
+    }
+}
+
+fn paint_procedural_gradient(
+    pixmap: &mut Pixmap,
+    skia_path: &Path,
+    fill_rule: Option<FillRule>,
+    stroke: Option<&Stroke>,
+    paint: &CorePaint,
+    norm_to_pixel: Affine,
+) {
+    if !paint.is_visible() {
+        return;
+    }
+    let pb = skia_path.bounds();
+    let pad = stroke.map_or(1.5, |s| s.width * 0.5 + 2.0);
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let min_x = (pb.left() - pad).floor().clamp(0.0, pw as f32) as i32;
+    let min_y = (pb.top() - pad).floor().clamp(0.0, ph as f32) as i32;
+    let max_x = (pb.right() + pad).ceil().clamp(0.0, pw as f32) as i32;
+    let max_y = (pb.bottom() + pad).ceil().clamp(0.0, ph as f32) as i32;
+    let bw = (max_x - min_x).max(0) as u32;
+    let bh = (max_y - min_y).max(0) as u32;
+    if bw == 0 || bh == 0 {
+        return;
+    }
+
+    let grad_to_pixel = norm_to_pixel * opt_affine(procedural_paint_transform(paint));
+    let c = grad_to_pixel.as_coeffs();
+    let det = c[0] * c[3] - c[1] * c[2];
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return;
+    }
+    let pixel_to_grad = grad_to_pixel.inverse();
+
+    let Some(mut mask) = Pixmap::new(bw, bh) else {
+        return;
+    };
+    let mut white = Paint::default();
+    white.set_color_rgba8(255, 255, 255, 255);
+    white.anti_alias = true;
+    let mask_ts = SkiaTransform::from_translate(-(min_x as f32), -(min_y as f32));
+    if let Some(stroke) = stroke {
+        mask.stroke_path(skia_path, &white, stroke, mask_ts, None);
+    } else if let Some(rule) = fill_rule {
+        mask.fill_path(skia_path, &white, rule, mask_ts, None);
+    } else {
+        return;
+    }
+
+    let dst_w = pixmap.width() as usize;
+    let dst_data = pixmap.data_mut();
+    let mask_data = mask.data();
+    let min_xu = min_x as usize;
+    let min_yu = min_y as usize;
+    let bwu = bw as usize;
+
+    for ly in 0..(bh as usize) {
+        let wy = (min_y as f64) + (ly as f64) + 0.5;
+        let row_dst = (min_yu + ly) * dst_w;
+        let row_mask = ly * bwu;
+        for lx in 0..bwu {
+            let ma = mask_data[(row_mask + lx) * 4 + 3];
+            if ma == 0 {
+                continue;
+            }
+            let wx = (min_x as f64) + (lx as f64) + 0.5;
+            let gp = pixel_to_grad * duckx_geom::Point::new(wx, wy);
+            let rgba = eval_procedural_paint(paint, Vec2::new(gp.x as f32, gp.y as f32));
+            let sa = rgba.a.clamp(0.0, 1.0) * (f32::from(ma) / 255.0);
+            if sa <= 0.0001 {
+                continue;
+            }
+            let sr = rgba.r.clamp(0.0, 1.0) * sa;
+            let sg = rgba.g.clamp(0.0, 1.0) * sa;
+            let sb = rgba.b.clamp(0.0, 1.0) * sa;
+            let di = (row_dst + min_xu + lx) * 4;
+            let inv = 1.0 - sa;
+            let dr = f32::from(dst_data[di]) / 255.0;
+            let dg = f32::from(dst_data[di + 1]) / 255.0;
+            let db = f32::from(dst_data[di + 2]) / 255.0;
+            let da = f32::from(dst_data[di + 3]) / 255.0;
+            dst_data[di] = ((sr + dr * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+            dst_data[di + 1] = ((sg + dg * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+            dst_data[di + 2] = ((sb + db * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+            dst_data[di + 3] = ((sa + da * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+}
+
+fn build_skia_paint(paint: &CorePaint, norm_to_pixel: Affine) -> Option<Paint<'static>> {
+    match paint {
+        CorePaint::Solid(c) => {
+            if c.a <= 0.001 {
+                return None;
+            }
+            let mut p = Paint::default();
+            p.set_color(skia_color(*c));
+            p.anti_alias = true;
+            Some(p)
+        }
+        CorePaint::Linear(g) => {
+            let g = g.sanitized();
+            if !g.is_visible() {
+                return None;
+            }
+            let ts = affine_to_skia(norm_to_pixel * opt_affine(g.transform));
+            let stops = skia_stops(&g.stops);
+            if let Some(shader) = SkiaLinearGradient::new(
+                SkiaPoint::from_xy(g.start.x, g.start.y),
+                SkiaPoint::from_xy(g.end.x, g.end.y),
+                stops,
+                skia_spread(g.spread),
+                ts,
+            ) {
+                Some(Paint {
+                    shader,
+                    anti_alias: true,
+                    ..Paint::default()
+                })
+            } else {
+                let last = g.stops.last().map(|s| s.color).unwrap_or(Rgba::TRANSPARENT);
+                (last.a > 0.001).then(|| {
+                    let mut p = Paint::default();
+                    p.set_color(skia_color(last));
+                    p.anti_alias = true;
+                    p
+                })
+            }
+        }
+        CorePaint::Radial(g) => {
+            let g = g.sanitized();
+            if !g.is_visible() {
+                return None;
+            }
+            let ts = affine_to_skia(norm_to_pixel * opt_affine(g.transform));
+            let stops = skia_stops(&g.stops);
+            if let Some(shader) = SkiaRadialGradient::new(
+                SkiaPoint::from_xy(g.focal.x, g.focal.y),
+                g.focal_radius.max(0.0),
+                SkiaPoint::from_xy(g.center.x, g.center.y),
+                g.radius.max(0.0),
+                stops,
+                skia_spread(g.spread),
+                ts,
+            ) {
+                Some(Paint {
+                    shader,
+                    anti_alias: true,
+                    ..Paint::default()
+                })
+            } else {
+                let last = g.stops.last().map(|s| s.color).unwrap_or(Rgba::TRANSPARENT);
+                (last.a > 0.001).then(|| {
+                    let mut p = Paint::default();
+                    p.set_color(skia_color(last));
+                    p.anti_alias = true;
+                    p
+                })
+            }
+        }
+        CorePaint::Conic(_) | CorePaint::Diamond(_) | CorePaint::Freeform(_) => None,
+    }
+}
+
 fn stroke_skia_path(
     pixmap: &mut Pixmap,
     skia_path: &Path,
     ctx: RasterSpace,
     vector_path: &VectorPath,
+    norm_to_pixel: Affine,
     width_multiplier: f32,
 ) {
-    let mut paint = Paint::default();
-    paint.set_color(skia_color(vector_path.stroke));
-    paint.anti_alias = true;
+    if !vector_path.stroke.is_visible() {
+        return;
+    }
     let line_cap = match vector_path.stroke_cap {
         duckx_core::StrokeCap::Butt => LineCap::Butt,
         duckx_core::StrokeCap::Round => LineCap::Round,
@@ -1434,7 +1709,39 @@ fn stroke_skia_path(
         } * ctx.stroke_scale;
         stroke.dash = StrokeDash::new(vec![dash.max(0.5), gap.max(0.5)], 0.0);
     }
-    pixmap.stroke_path(skia_path, &paint, &stroke, SkiaTransform::identity(), None);
+    if is_procedural_paint(&vector_path.stroke) {
+        paint_procedural_gradient(
+            pixmap,
+            skia_path,
+            None,
+            Some(&stroke),
+            &vector_path.stroke,
+            norm_to_pixel,
+        );
+    } else if let Some(paint) = build_skia_paint(&vector_path.stroke, norm_to_pixel) {
+        pixmap.stroke_path(skia_path, &paint, &stroke, SkiaTransform::identity(), None);
+    }
+}
+
+fn fill_path_with_paint(
+    pixmap: &mut Pixmap,
+    skia_path: &Path,
+    fill_rule: FillRule,
+    paint_model: &CorePaint,
+    norm_to_pixel: Affine,
+) {
+    if is_procedural_paint(paint_model) {
+        paint_procedural_gradient(
+            pixmap,
+            skia_path,
+            Some(fill_rule),
+            None,
+            paint_model,
+            norm_to_pixel,
+        );
+    } else if let Some(paint) = build_skia_paint(paint_model, norm_to_pixel) {
+        pixmap.fill_path(skia_path, &paint, fill_rule, SkiaTransform::identity(), None);
+    }
 }
 
 fn draw_path(
@@ -1449,9 +1756,22 @@ fn draw_path(
         return;
     };
 
-    let fill = vector_path.fill.unwrap_or(fallback_fill);
-    let has_fill = fill.a > 0.001;
-    let has_stroke = vector_path.stroke_width > 0.0 && vector_path.stroke.a > 0.001;
+    let (pw, ph) = paint_box_size(vector_path.size());
+    let world_to_pixel = Affine::scale_non_uniform(f64::from(ctx.sx), f64::from(ctx.sy))
+        * Affine::translate((
+            -f64::from(ctx.world_bounds.min.x),
+            -f64::from(ctx.world_bounds.min.y),
+        ));
+    let norm_to_pixel = world_to_pixel
+        * transform.to_affine(vector_path.size())
+        * Affine::scale_non_uniform(pw, ph);
+
+    let fill_paint_model = vector_path
+        .fill
+        .clone()
+        .unwrap_or(CorePaint::Solid(fallback_fill));
+    let has_fill = fill_paint_model.is_visible();
+    let has_stroke = vector_path.stroke_width > 0.0 && vector_path.stroke.is_visible();
     let fill_rule = match resolved.fill_rule {
         duckx_core::FillRule::EvenOdd => FillRule::EvenOdd,
         duckx_core::FillRule::NonZero => FillRule::Winding,
@@ -1460,34 +1780,16 @@ fn draw_path(
     // Seamless fast path: an opaque closed fill painted over a 2x centered stroke leaves zero AA seam.
     if has_stroke
         && vector_path.stroke_align == StrokeAlign::Outer
-        && fill.a >= 0.999
+        && fill_paint_model.is_fully_opaque()
         && vector_path.all_contours_closed()
     {
-        stroke_skia_path(pixmap, &skia_path, ctx, vector_path, 2.0);
-        let mut paint = Paint::default();
-        paint.set_color(skia_color(fill));
-        paint.anti_alias = true;
-        pixmap.fill_path(
-            &skia_path,
-            &paint,
-            fill_rule,
-            SkiaTransform::identity(),
-            None,
-        );
+        stroke_skia_path(pixmap, &skia_path, ctx, vector_path, norm_to_pixel, 2.0);
+        fill_path_with_paint(pixmap, &skia_path, fill_rule, &fill_paint_model, norm_to_pixel);
         return;
     }
 
     if has_fill {
-        let mut paint = Paint::default();
-        paint.set_color(skia_color(fill));
-        paint.anti_alias = true;
-        pixmap.fill_path(
-            &skia_path,
-            &paint,
-            fill_rule,
-            SkiaTransform::identity(),
-            None,
-        );
+        fill_path_with_paint(pixmap, &skia_path, fill_rule, &fill_paint_model, norm_to_pixel);
     }
 
     if has_stroke {
@@ -1496,25 +1798,22 @@ fn draw_path(
                 if let Some(stroke_skia) =
                     build_skia_geometry(ctx, transform, &stroke_geom, vector_path.size())
                 {
-                    let mut paint = Paint::default();
-                    paint.set_color(skia_color(vector_path.stroke));
-                    paint.anti_alias = true;
                     let stroke_fill_rule = match stroke_geom.fill_rule {
                         duckx_core::FillRule::EvenOdd => FillRule::EvenOdd,
                         duckx_core::FillRule::NonZero => FillRule::Winding,
                     };
-                    pixmap.fill_path(
+                    fill_path_with_paint(
+                        pixmap,
                         &stroke_skia,
-                        &paint,
                         stroke_fill_rule,
-                        SkiaTransform::identity(),
-                        None,
+                        &vector_path.stroke,
+                        norm_to_pixel,
                     );
                 }
                 return;
             }
         }
-        stroke_skia_path(pixmap, &skia_path, ctx, vector_path, 1.0);
+        stroke_skia_path(pixmap, &skia_path, ctx, vector_path, norm_to_pixel, 1.0);
     }
 }
 
@@ -2141,7 +2440,7 @@ mod tests {
     #[test]
     fn rasterize_items_plain_vector_is_about_two_pixels_per_unit() {
         let mut rect = VectorPath::rectangle(100.0, 40.0, 0.0);
-        rect.fill = Some(Rgba::new(0.0, 0.0, 1.0, 1.0));
+        rect.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.0, 0.0, 1.0, 1.0)));
         let item = RasterItem {
             transform: Transform2D::IDENTITY,
             kind: RasterItemKind::Path {
@@ -2157,8 +2456,8 @@ mod tests {
     #[test]
     fn composites_image_over_path_preserving_z_order_and_stroke_overhang() {
         let mut rect = VectorPath::rectangle(100.0, 80.0, 0.0);
-        rect.fill = Some(Rgba::new(0.0, 0.0, 1.0, 0.5));
-        rect.stroke = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        rect.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.0, 0.0, 1.0, 0.5)));
+        rect.stroke = duckx_core::Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0));
         rect.stroke_width = 10.0;
 
         let path_item = RasterItem {
@@ -2215,8 +2514,8 @@ mod tests {
     #[test]
     fn rotated_image_and_rounded_dashed_path_expand_bounds() {
         let mut rect = VectorPath::rectangle(80.0, 40.0, 12.0);
-        rect.fill = Some(Rgba::new(0.8, 0.2, 0.9, 1.0));
-        rect.stroke = Rgba::new(0.1, 0.1, 0.1, 1.0);
+        rect.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.8, 0.2, 0.9, 1.0)));
+        rect.stroke = duckx_core::Paint::Solid(Rgba::new(0.1, 0.1, 0.1, 1.0));
         rect.stroke_width = 4.0;
         rect.border_dashed = true;
 
@@ -2393,7 +2692,7 @@ mod tests {
             ],
             true,
         );
-        path.fill = Some(Rgba::new(0.0, 0.4, 1.0, 1.0));
+        path.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.0, 0.4, 1.0, 1.0)));
         let item = RasterItem {
             transform: Transform2D::IDENTITY,
             kind: RasterItemKind::Path {
@@ -2532,7 +2831,7 @@ mod tests {
         );
         let mut donut =
             VectorPath::from_geometry(PathData::new(vec![outer, hole], GeomFillRule::EvenOdd));
-        donut.fill = Some(Rgba::new(1.0, 0.2, 0.1, 1.0));
+        donut.fill = Some(duckx_core::Paint::Solid(Rgba::new(1.0, 0.2, 0.1, 1.0)));
         let item = RasterItem {
             transform: Transform2D::IDENTITY,
             kind: RasterItemKind::Path {
@@ -2558,7 +2857,7 @@ mod tests {
     fn rasterize_items_masked_rgba_clips_path_to_triangle_mask() {
         use duckx_geom::{FillRule as GeomFillRule, PathAnchor, PathData, Point, SubPath};
         let mut rect = VectorPath::rectangle(100.0, 100.0, 0.0);
-        rect.fill = Some(Rgba::new(0.1, 0.6, 0.95, 1.0));
+        rect.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.1, 0.6, 0.95, 1.0)));
         let item = RasterItem {
             transform: Transform2D::IDENTITY,
             kind: RasterItemKind::Path {
@@ -2620,7 +2919,7 @@ mod tests {
             )
         };
         let mut rect = VectorPath::rectangle(100.0, 100.0, 0.0);
-        rect.fill = Some(Rgba::new(0.9, 0.2, 0.3, 1.0));
+        rect.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.9, 0.2, 0.3, 1.0)));
         let item = RasterItem {
             transform: Transform2D::IDENTITY,
             kind: RasterItemKind::Path {
@@ -2645,7 +2944,7 @@ mod tests {
     fn rasterize_items_masked_rgba_returns_none_for_disjoint_mask() {
         use duckx_geom::{FillRule as GeomFillRule, PathAnchor, PathData, Point, SubPath};
         let mut rect = VectorPath::rectangle(40.0, 40.0, 0.0);
-        rect.fill = Some(Rgba::new(0.9, 0.2, 0.3, 1.0));
+        rect.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.9, 0.2, 0.3, 1.0)));
         let item = RasterItem {
             transform: Transform2D::IDENTITY,
             kind: RasterItemKind::Path {
@@ -2673,8 +2972,8 @@ mod tests {
     fn rasterizes_inner_and_outer_strokes_at_expected_positions() {
         let make_rect = |align: StrokeAlign| {
             let mut rect = VectorPath::rectangle(100.0, 60.0, 0.0);
-            rect.fill = Some(Rgba::TRANSPARENT);
-            rect.stroke = Rgba::new(1.0, 0.0, 0.0, 1.0);
+            rect.fill = Some(duckx_core::Paint::TRANSPARENT);
+            rect.stroke = duckx_core::Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0));
             rect.stroke_width = 10.0;
             rect.stroke_align = align;
             RasterItem {
@@ -2721,5 +3020,177 @@ mod tests {
         // Outside band (50, -6) -> strong red; inside band (50, 6) -> transparent.
         assert!(sample(&outer_img, &outer_out, 50.0, -6.0)[0] > 200);
         assert_eq!(sample(&outer_img, &outer_out, 50.0, 6.0)[3], 0);
+    }
+
+    #[test]
+    fn rasterizes_linear_and_radial_gradient_fills_and_guards_outer_stroke_fast_path() {
+        let mut lin_rect = VectorPath::rectangle(100.0, 40.0, 0.0);
+        lin_rect.fill = Some(CorePaint::Linear(duckx_core::LinearGradient::from_angle(
+            90.0,
+            vec![
+                GradientStop::new(0.0, Rgba::new(1.0, 0.0, 0.0, 1.0)),
+                GradientStop::new(0.5, Rgba::new(0.0, 1.0, 0.0, 1.0)),
+                GradientStop::new(1.0, Rgba::new(0.0, 0.0, 1.0, 1.0)),
+            ],
+        )));
+        let lin_out = rasterize_items(
+            &[RasterItem {
+                transform: Transform2D::IDENTITY,
+                kind: RasterItemKind::Path {
+                    path: lin_rect,
+                    fallback_fill: Rgba::BLACK,
+                },
+            }],
+            RasterFormat::Png,
+            &[],
+        )
+        .unwrap();
+        let lin_img = image::load_from_memory(&lin_out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+        let left = lin_img.get_pixel(4, 40).0;
+        let mid = lin_img.get_pixel(100, 40).0;
+        let right = lin_img.get_pixel(195, 40).0;
+        assert!(left[0] > 220 && left[2] < 30, "left={left:?}");
+        assert!(mid[1] > 220 && mid[0] < 30 && mid[2] < 30, "mid={mid:?}");
+        assert!(right[2] > 220 && right[0] < 30, "right={right:?}");
+
+        // Transparent gradient fill with Outer stroke must NOT reveal hidden inner stroke half.
+        let mut fade_rect = VectorPath::rectangle(100.0, 60.0, 0.0);
+        fade_rect.fill = Some(CorePaint::Radial(duckx_core::RadialGradient::centered(
+            vec![
+                GradientStop::new(0.0, Rgba::new(0.0, 0.0, 1.0, 0.0)),
+                GradientStop::new(1.0, Rgba::new(0.0, 0.0, 1.0, 1.0)),
+            ],
+        )));
+        fade_rect.stroke = CorePaint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0));
+        fade_rect.stroke_width = 12.0;
+        fade_rect.stroke_align = StrokeAlign::Outer;
+        let fade_out = rasterize_items(
+            &[RasterItem {
+                transform: Transform2D::IDENTITY,
+                kind: RasterItemKind::Path {
+                    path: fade_rect,
+                    fallback_fill: Rgba::BLACK,
+                },
+            }],
+            RasterFormat::Png,
+            &[],
+        )
+        .unwrap();
+        let fade_img = image::load_from_memory(&fade_out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+        let sx = fade_out.pixel_width as f32 / fade_out.world_bounds.width();
+        let sy = fade_out.pixel_height as f32 / fade_out.world_bounds.height();
+        let sample = |wx: f32, wy: f32| {
+            let px = ((wx - fade_out.world_bounds.min.x) * sx)
+                .round()
+                .clamp(0.0, (fade_out.pixel_width - 1) as f32) as u32;
+            let py = ((wy - fade_out.world_bounds.min.y) * sy)
+                .round()
+                .clamp(0.0, (fade_out.pixel_height - 1) as f32) as u32;
+            fade_img.get_pixel(px, py).0
+        };
+        // Just inside the edge (50, 4) would be red if the 2x fast path fired erroneously!
+        let inside_edge = sample(50.0, 4.0);
+        assert!(
+            inside_edge[0] < 10 && inside_edge[2] > 100,
+            "inner stroke leaked under transparent gradient fill: {inside_edge:?}"
+        );
+        // Outside edge (50, -6) must be red outer stroke.
+        let outside_edge = sample(50.0, -6.0);
+        assert!(outside_edge[0] > 200, "outer stroke missing: {outside_edge:?}");
+    }
+
+    #[test]
+    fn rasterize_path_bgra_outputs_straight_bgra_and_bleeds_transparent_border() {
+        let mut path = VectorPath::rectangle(40.0, 20.0, 0.0);
+        path.fill = Some(CorePaint::Linear(duckx_core::LinearGradient::from_angle(
+            90.0,
+            vec![
+                GradientStop::new(0.0, Rgba::new(1.0, 0.0, 0.0, 1.0)),
+                GradientStop::new(1.0, Rgba::new(0.0, 0.0, 1.0, 1.0)),
+            ],
+        )));
+        let bounds = Aabb {
+            min: Vec2::new(-4.0, -4.0),
+            max: Vec2::new(44.0, 24.0),
+        };
+        let bgra = rasterize_path_bgra(&path, Transform2D::IDENTITY, Rgba::BLACK, bounds, 48, 28)
+            .expect("bgra");
+        assert_eq!(bgra.len(), 48 * 28 * 4);
+        // Interior left pixel (x=6, y=14) -> red in BGRA [B=low, G=low, R=high, A=255]
+        let left_i = (14 * 48 + 6) * 4;
+        assert!(bgra[left_i + 2] > 220 && bgra[left_i] < 40 && bgra[left_i + 3] == 255);
+        // Interior right pixel (x=41, y=14) -> blue in BGRA [B=high, G=low, R=low, A=255]
+        let right_i = (14 * 48 + 41) * 4;
+        assert!(bgra[right_i] > 220 && bgra[right_i + 2] < 40 && bgra[right_i + 3] == 255);
+        // Pixel immediately outside left edge (x=3, y=14) -> alpha=0, bled red RGB.
+        let pad_i = (14 * 48 + 3) * 4;
+        assert_eq!(bgra[pad_i + 3], 0);
+        assert!(bgra[pad_i + 2] > 200);
+    }
+
+    #[test]
+    fn rasterizes_conic_diamond_and_freeform_fills_and_strokes() {
+        let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let green = Rgba::new(0.0, 1.0, 0.0, 1.0);
+        let blue = Rgba::new(0.0, 0.0, 1.0, 1.0);
+        let bounds = Aabb {
+            min: Vec2::new(0.0, 0.0),
+            max: Vec2::new(80.0, 80.0),
+        };
+
+        // Conic: red at right (0°), blue at left (180°).
+        let mut conic_p = VectorPath::rectangle(80.0, 80.0, 0.0);
+        conic_p.fill = Some(CorePaint::Conic(duckx_core::ConicGradient::centered(
+            0.0,
+            vec![
+                GradientStop::new(0.0, red),
+                GradientStop::new(0.5, blue),
+                GradientStop::new(1.0, red),
+            ],
+        )));
+        let cb = rasterize_path_bgra(&conic_p, Transform2D::IDENTITY, Rgba::BLACK, bounds, 80, 80)
+            .unwrap();
+        let right = ((40 * 80 + 75) * 4) as usize;
+        let left = ((40 * 80 + 5) * 4) as usize;
+        assert!(cb[right + 2] > 220 && cb[right] < 40, "conic right");
+        assert!(cb[left] > 220 && cb[left + 2] < 40, "conic left");
+
+        // Diamond: red at center, blue outside L1 radius.
+        let mut diamond_p = VectorPath::rectangle(80.0, 80.0, 0.0);
+        diamond_p.fill = Some(CorePaint::Diamond(duckx_core::DiamondGradient::centered(
+            vec![GradientStop::new(0.0, red), GradientStop::new(1.0, blue)],
+        )));
+        let db = rasterize_path_bgra(&diamond_p, Transform2D::IDENTITY, Rgba::BLACK, bounds, 80, 80)
+            .unwrap();
+        let center = (40 * 80 + 40) * 4;
+        let corner = (2 * 80 + 2) * 4;
+        assert!(db[center + 2] > 220 && db[center] < 40, "diamond center");
+        assert!(db[corner] > 220 && db[corner + 2] < 40, "diamond corner");
+
+        // Freeform fill + Conic stroke.
+        let mut ff_p = VectorPath::rectangle(80.0, 80.0, 0.0);
+        ff_p.fill = Some(CorePaint::Freeform(duckx_core::FreeformGradient::new(vec![
+            duckx_core::FreeformPoint::new(Vec2::new(0.15, 0.5), red),
+            duckx_core::FreeformPoint::new(Vec2::new(0.85, 0.5), green),
+        ])));
+        ff_p.stroke = CorePaint::Conic(duckx_core::ConicGradient::centered(
+            0.0,
+            vec![
+                GradientStop::new(0.0, blue),
+                GradientStop::new(0.5, red),
+                GradientStop::new(1.0, blue),
+            ],
+        ));
+        ff_p.stroke_width = 6.0;
+        let fb = rasterize_path_bgra(&ff_p, Transform2D::IDENTITY, Rgba::BLACK, bounds, 80, 80)
+            .unwrap();
+        let ff_l = (40 * 80 + 12) * 4;
+        let ff_r = (40 * 80 + 68) * 4;
+        assert!(fb[ff_l + 2] > 200 && fb[ff_l + 1] < 60, "freeform left");
+        assert!(fb[ff_r + 1] > 200 && fb[ff_r + 2] < 60, "freeform right");
     }
 }

@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::data::{
-    ComicGrid, Document, Draw, Flow, Line, Payload, Rgba, Text, TextAlign, VectorPath,
+    ComicGrid, Document, Draw, Flow, GradientSpread, Line, Paint, Payload, Rgba, Text, TextAlign,
+    VectorPath,
 };
 use crate::{ObjectId, StrokeAlign};
 
@@ -22,8 +23,8 @@ fn default_true() -> bool {
 /// Last-used style for closed/open vector shapes (rectangle, ellipse, polygon, path).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecentShapesStyle {
-    pub fill: Rgba,
-    pub stroke: Rgba,
+    pub fill: Paint,
+    pub stroke: Paint,
     pub border_width: f32,
     #[serde(default)]
     pub stroke_align: StrokeAlign,
@@ -40,8 +41,8 @@ pub struct RecentShapesStyle {
 impl Default for RecentShapesStyle {
     fn default() -> Self {
         Self {
-            fill: Rgba::new(0.969, 0.6, 0.369, 0.24),
-            stroke: Rgba::new(0.251, 0.263, 0.298, 1.0),
+            fill: Paint::Solid(Rgba::new(0.969, 0.6, 0.369, 0.24)),
+            stroke: Paint::Solid(Rgba::new(0.251, 0.263, 0.298, 1.0)),
             border_width: 2.0,
             stroke_align: StrokeAlign::Center,
             border_dashed: false,
@@ -238,8 +239,11 @@ impl RecentStyles {
     pub fn capture_from_payload(&mut self, payload: &Payload, fallback_path_fill: Rgba) {
         match payload {
             Payload::Path(path) => {
-                self.shapes.fill = path.fill.unwrap_or(fallback_path_fill);
-                self.shapes.stroke = path.stroke;
+                self.shapes.fill = path
+                    .fill
+                    .clone()
+                    .unwrap_or(Paint::Solid(fallback_path_fill));
+                self.shapes.stroke = path.stroke.clone();
                 self.shapes.border_width = path.stroke_width;
                 self.shapes.stroke_align = path.stroke_align;
                 self.shapes.border_dashed = path.border_dashed;
@@ -381,8 +385,8 @@ impl RecentStyles {
     pub fn apply_to_path(&self, path: &mut VectorPath) {
         let s = &self.shapes;
         if path.primary_closed() {
-            path.fill = Some(s.fill);
-            path.stroke = s.stroke;
+            path.fill = Some(s.fill.clone());
+            path.stroke = s.stroke.clone();
             path.stroke_width = s.border_width;
             path.stroke_align = s.stroke_align;
             path.border_dashed = s.border_dashed;
@@ -392,9 +396,9 @@ impl RecentStyles {
                 path.corner_radius = s.radius.max(0.0);
             }
         } else {
-            path.fill = Some(Rgba::TRANSPARENT);
-            path.stroke = if s.stroke.a > 0.001 {
-                s.stroke
+            path.fill = Some(Paint::TRANSPARENT);
+            path.stroke = if s.stroke.is_visible() {
+                s.stroke.clone()
             } else {
                 RecentShapesStyle::default().stroke
             };
@@ -544,8 +548,11 @@ pub fn capture_preset_from_payload(
 ) -> Option<StylePresetPayload> {
     match payload {
         Payload::Path(path) => Some(StylePresetPayload::Shape(RecentShapesStyle {
-            fill: path.fill.unwrap_or(fallback_path_fill),
-            stroke: path.stroke,
+            fill: path
+                .fill
+                .clone()
+                .unwrap_or(Paint::Solid(fallback_path_fill)),
+            stroke: path.stroke.clone(),
             border_width: path.stroke_width,
             stroke_align: path.stroke_align,
             border_dashed: path.border_dashed,
@@ -697,8 +704,8 @@ fn apply_stroke_to_draw(
 pub fn apply_preset_to_payload(target: &mut Payload, preset: &StylePresetPayload) -> bool {
     match (target, preset) {
         (Payload::Path(path), StylePresetPayload::Shape(s)) => {
-            path.fill = Some(s.fill);
-            path.stroke = s.stroke;
+            path.fill = Some(s.fill.clone());
+            path.stroke = s.stroke.clone();
             path.stroke_width = s.border_width;
             path.stroke_align = s.stroke_align;
             path.border_dashed = s.border_dashed;
@@ -798,10 +805,10 @@ pub fn apply_preset_to_payload(target: &mut Payload, preset: &StylePresetPayload
 }
 
 /// Visual attributes for rendering a 42×42 Style Preset thumbnail swatch.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PresetSwatchLook {
-    pub fill: Rgba,
-    pub stroke: Rgba,
+    pub fill: Paint,
+    pub stroke: Paint,
     pub border_width: f32,
     pub radius: f32,
     pub text_color: Option<Rgba>,
@@ -811,29 +818,29 @@ pub struct PresetSwatchLook {
 pub fn preset_swatch_look(payload: &StylePresetPayload) -> PresetSwatchLook {
     match payload {
         StylePresetPayload::Shape(s) => PresetSwatchLook {
-            fill: s.fill,
-            stroke: s.stroke,
+            fill: s.fill.clone(),
+            stroke: s.stroke.clone(),
             border_width: s.border_width.clamp(0.0, 4.0),
             radius: s.radius.clamp(0.0, 21.0),
             text_color: None,
         },
         StylePresetPayload::DrawLine(d) => PresetSwatchLook {
-            fill: Rgba::TRANSPARENT,
-            stroke: d.stroke,
+            fill: Paint::TRANSPARENT,
+            stroke: Paint::Solid(d.stroke),
             border_width: d.stroke_width.clamp(2.0, 4.0),
             radius: 8.0,
             text_color: None,
         },
         StylePresetPayload::Arrow(a) => PresetSwatchLook {
-            fill: Rgba::TRANSPARENT,
-            stroke: a.stroke,
+            fill: Paint::TRANSPARENT,
+            stroke: Paint::Solid(a.stroke),
             border_width: a.stroke_width.clamp(2.0, 4.0),
             radius: 8.0,
             text_color: None,
         },
         StylePresetPayload::Text(t) => PresetSwatchLook {
-            fill: t.fill,
-            stroke: t.stroke,
+            fill: Paint::Solid(t.fill),
+            stroke: Paint::Solid(t.stroke),
             border_width: t.stroke_width.clamp(0.0, 4.0),
             radius: t.radius.clamp(0.0, 21.0),
             text_color: Some(t.color),
@@ -890,7 +897,7 @@ pub fn copy_style_from(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
         Payload::Path(path) => {
             let mut snapshot = path.clone();
             if snapshot.fill.is_none() {
-                snapshot.fill = Some(fallback_path_fill);
+                snapshot.fill = Some(Paint::Solid(fallback_path_fill));
             }
             Some(StyleClipboard {
                 source: Payload::Path(snapshot),
@@ -944,10 +951,10 @@ pub fn copy_style_from(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
 pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool {
     match (source, target) {
         (Payload::Path(src), Payload::Path(dst)) => {
-            if let Some(fill) = src.fill {
+            if let Some(fill) = src.fill.clone() {
                 dst.fill = Some(fill);
             }
-            dst.stroke = src.stroke;
+            dst.stroke = src.stroke.clone();
             dst.stroke_width = src.stroke_width;
             dst.stroke_align = src.stroke_align;
             dst.border_dashed = src.border_dashed;
@@ -994,7 +1001,7 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
         (Payload::Path(src), Payload::Draw(dst)) => {
             apply_stroke_to_draw(
                 dst,
-                src.stroke,
+                src.stroke.representative_rgba(),
                 src.stroke_width,
                 src.border_dashed,
                 src.border_dash_length,
@@ -1014,7 +1021,7 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
             true
         }
         (Payload::Draw(src), Payload::Path(dst)) => {
-            dst.stroke = src.default_stroke;
+            dst.stroke = Paint::Solid(src.default_stroke);
             dst.stroke_width = src.default_width;
             dst.border_dashed = src.default_dashed;
             dst.border_dash_length = src.default_dash_length;
@@ -1030,8 +1037,8 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
             true
         }
         (Payload::Text(src), Payload::Path(dst)) => {
-            dst.fill = Some(src.fill);
-            dst.stroke = src.stroke;
+            dst.fill = Some(Paint::Solid(src.fill));
+            dst.stroke = Paint::Solid(src.stroke);
             dst.stroke_width = src.stroke_width;
             dst.border_dashed = src.border_dashed;
             dst.border_dash_length = src.border_dash_length;
@@ -1042,10 +1049,10 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
             true
         }
         (Payload::Path(src), Payload::Text(dst)) => {
-            if let Some(fill) = src.fill {
-                dst.fill = fill;
+            if let Some(fill) = &src.fill {
+                dst.fill = fill.representative_rgba();
             }
-            dst.stroke = src.stroke;
+            dst.stroke = src.stroke.representative_rgba();
             dst.stroke_width = src.stroke_width;
             dst.border_dashed = src.border_dashed;
             dst.border_dash_length = src.border_dash_length;
@@ -1117,7 +1124,7 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
             true
         }
         (Payload::Line(src), Payload::Path(dst)) => {
-            dst.stroke = src.stroke;
+            dst.stroke = Paint::Solid(src.stroke);
             dst.stroke_width = src.stroke_width;
             dst.border_dashed = src.stroke_dashed;
             dst.border_dash_length = src.stroke_dash_length;
@@ -1125,7 +1132,7 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
             true
         }
         (Payload::Path(src), Payload::Line(dst)) => {
-            dst.stroke = src.stroke;
+            dst.stroke = src.stroke.representative_rgba();
             dst.set_stroke_width(src.stroke_width);
             dst.stroke_dashed = src.border_dashed;
             dst.set_dash_length(src.border_dash_length);
@@ -1185,18 +1192,18 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
             true
         }
         (Payload::Bookmark(src), Payload::Path(dst)) => {
-            dst.fill = Some(src.fill);
-            dst.stroke = src.stroke;
+            dst.fill = Some(Paint::Solid(src.fill));
+            dst.stroke = Paint::Solid(src.stroke);
             if dst.has_roundable_corners() {
                 dst.corner_radius = src.corner_radius.max(0.0);
             }
             true
         }
         (Payload::Path(src), Payload::Bookmark(dst)) => {
-            if let Some(fill) = src.fill {
-                dst.fill = fill;
+            if let Some(fill) = &src.fill {
+                dst.fill = fill.representative_rgba();
             }
-            dst.stroke = src.stroke;
+            dst.stroke = src.stroke.representative_rgba();
             dst.corner_radius = src.corner_radius.clamp(0.0, 255.0);
             true
         }
@@ -1224,8 +1231,8 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
             true
         }
         (Payload::ComicGrid(src), Payload::Path(dst)) => {
-            dst.fill = Some(src.fill);
-            dst.stroke = src.stroke;
+            dst.fill = Some(Paint::Solid(src.fill));
+            dst.stroke = Paint::Solid(src.stroke);
             dst.stroke_width = src.border_width;
             if dst.has_roundable_corners() {
                 dst.corner_radius = src.corner_radius.max(0.0);
@@ -1233,11 +1240,11 @@ pub fn apply_style_from_payload(target: &mut Payload, source: &Payload) -> bool 
             true
         }
         (Payload::Path(src), Payload::ComicGrid(dst)) => {
-            if let Some(fill) = src.fill {
-                dst.fill = fill;
+            if let Some(fill) = &src.fill {
+                dst.fill = fill.representative_rgba();
                 dst.clear_leaf_fills();
             }
-            dst.stroke = src.stroke;
+            dst.stroke = src.stroke.representative_rgba();
             dst.set_border_width(src.stroke_width);
             if src.has_roundable_corners() {
                 dst.set_corner_radius(src.corner_radius);
@@ -1295,6 +1302,41 @@ pub enum StyleFamily {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum StyleValue {
     Rgba([i32; 4]),
+    LinearGradient {
+        start: [i32; 2],
+        end: [i32; 2],
+        stops: Vec<(i32, [i32; 4])>,
+        spread: GradientSpread,
+        transform: Option<[i32; 6]>,
+    },
+    RadialGradient {
+        center: [i32; 2],
+        radius: i32,
+        focal: [i32; 2],
+        focal_radius: i32,
+        stops: Vec<(i32, [i32; 4])>,
+        spread: GradientSpread,
+        transform: Option<[i32; 6]>,
+    },
+    ConicGradient {
+        center: [i32; 2],
+        angle: i32,
+        stops: Vec<(i32, [i32; 4])>,
+        spread: GradientSpread,
+        transform: Option<[i32; 6]>,
+    },
+    DiamondGradient {
+        center: [i32; 2],
+        radius: i32,
+        angle: i32,
+        stops: Vec<(i32, [i32; 4])>,
+        spread: GradientSpread,
+        transform: Option<[i32; 6]>,
+    },
+    FreeformGradient {
+        points: Vec<([i32; 2], [i32; 4], i32)>,
+        transform: Option<[i32; 6]>,
+    },
     F32(i32),
     Bool(bool),
     StrokeAlign(StrokeAlign),
@@ -1313,6 +1355,69 @@ fn q_f32(value: f32) -> i32 {
 
 fn q_rgba(c: Rgba) -> StyleValue {
     StyleValue::Rgba([q_f32(c.r), q_f32(c.g), q_f32(c.b), q_f32(c.a)])
+}
+
+fn q_stops(stops: &[crate::data::GradientStop]) -> Vec<(i32, [i32; 4])> {
+    stops
+        .iter()
+        .map(|s| (q_f32(s.offset), [q_f32(s.color.r), q_f32(s.color.g), q_f32(s.color.b), q_f32(s.color.a)]))
+        .collect()
+}
+
+fn q_paint(paint: &Paint) -> StyleValue {
+    match paint {
+        Paint::Solid(c) => q_rgba(*c),
+        Paint::Linear(g) => StyleValue::LinearGradient {
+            start: [q_f32(g.start.x), q_f32(g.start.y)],
+            end: [q_f32(g.end.x), q_f32(g.end.y)],
+            stops: q_stops(&g.stops),
+            spread: g.spread,
+            transform: g.transform.map(|t| t.map(q_f32)),
+        },
+        Paint::Radial(g) => StyleValue::RadialGradient {
+            center: [q_f32(g.center.x), q_f32(g.center.y)],
+            radius: q_f32(g.radius),
+            focal: [q_f32(g.focal.x), q_f32(g.focal.y)],
+            focal_radius: q_f32(g.focal_radius),
+            stops: q_stops(&g.stops),
+            spread: g.spread,
+            transform: g.transform.map(|t| t.map(q_f32)),
+        },
+        Paint::Conic(g) => StyleValue::ConicGradient {
+            center: [q_f32(g.center.x), q_f32(g.center.y)],
+            angle: q_f32(g.angle),
+            stops: q_stops(&g.stops),
+            spread: g.spread,
+            transform: g.transform.map(|t| t.map(q_f32)),
+        },
+        Paint::Diamond(g) => StyleValue::DiamondGradient {
+            center: [q_f32(g.center.x), q_f32(g.center.y)],
+            radius: q_f32(g.radius),
+            angle: q_f32(g.angle),
+            stops: q_stops(&g.stops),
+            spread: g.spread,
+            transform: g.transform.map(|t| t.map(q_f32)),
+        },
+        Paint::Freeform(g) => StyleValue::FreeformGradient {
+            points: g
+                .points
+                .iter()
+                .map(|p| {
+                    (
+                        [q_f32(p.pos.x), q_f32(p.pos.y)],
+                        [
+                            q_f32(p.color.r),
+                            q_f32(p.color.g),
+                            q_f32(p.color.b),
+                            q_f32(p.color.a),
+                        ],
+                        q_f32(p.spread),
+                    )
+                })
+                .collect(),
+            transform: g.transform.map(|t| t.map(q_f32)),
+        },
+    }
 }
 
 type StyleEntry = (&'static str, StyleValue);
@@ -1336,8 +1441,14 @@ pub fn style_signature(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
             Some(StyleSignature {
                 family: StyleFamily::Path,
                 fields: vec![
-                    ("fill", q_rgba(path.fill.unwrap_or(fallback_path_fill))),
-                    ("stroke", q_rgba(path.stroke)),
+                    (
+                        "fill",
+                        path.fill
+                            .as_ref()
+                            .map(q_paint)
+                            .unwrap_or_else(|| q_rgba(fallback_path_fill)),
+                    ),
+                    ("stroke", q_paint(&path.stroke)),
                     ("stroke_width", StyleValue::F32(q_f32(path.stroke_width))),
                     ("stroke_align", StyleValue::StrokeAlign(path.stroke_align)),
                     ("border_dashed", StyleValue::Bool(path.border_dashed)),
@@ -1548,11 +1659,16 @@ pub fn objects_sharing_style(
 pub fn primary_style_fill(payload: &Payload, fallback_path_fill: Rgba) -> Rgba {
     match payload {
         Payload::Path(path) => {
-            let fill = path.fill.unwrap_or(fallback_path_fill);
+            let fill = path
+                .fill
+                .as_ref()
+                .map(Paint::representative_rgba)
+                .unwrap_or(fallback_path_fill);
+            let stroke = path.stroke.representative_rgba();
             if fill.a > 0.001 {
                 fill
-            } else if path.stroke.a > 0.001 {
-                path.stroke
+            } else if stroke.a > 0.001 {
+                stroke
             } else {
                 fill
             }
@@ -1625,16 +1741,16 @@ mod tests {
     fn recent_styles_capture_and_apply_shapes_preserving_radius_across_ellipses() {
         let mut recent = RecentStyles::default();
         let mut rect = VectorPath::rectangle(100.0, 80.0, 14.0);
-        rect.fill = Some(RED);
-        rect.stroke = GREEN;
+        rect.fill = Some(Paint::Solid(RED));
+        rect.stroke = Paint::Solid(GREEN);
         rect.stroke_width = 3.0;
         rect.border_dashed = true;
         rect.border_dash_length = 9.0;
         rect.border_dash_gap = 5.0;
 
         recent.capture_from_payload(&Payload::Path(rect), FALLBACK_ACCENT);
-        assert_eq!(recent.shapes.fill, RED);
-        assert_eq!(recent.shapes.stroke, GREEN);
+        assert_eq!(recent.shapes.fill, Paint::Solid(RED));
+        assert_eq!(recent.shapes.stroke, Paint::Solid(GREEN));
         assert_eq!(recent.shapes.border_width, 3.0);
         assert!(recent.shapes.border_dashed);
         assert_eq!(recent.shapes.border_dash_length, 9.0);
@@ -1643,14 +1759,14 @@ mod tests {
 
         // Capturing an ellipse (no roundable corners) preserves the saved corner radius.
         let mut ellipse = VectorPath::ellipse(60.0, 60.0);
-        ellipse.fill = Some(BLUE);
+        ellipse.fill = Some(Paint::Solid(BLUE));
         recent.capture_from_payload(&Payload::Path(ellipse), FALLBACK_ACCENT);
-        assert_eq!(recent.shapes.fill, BLUE);
+        assert_eq!(recent.shapes.fill, Paint::Solid(BLUE));
         assert_eq!(recent.shapes.radius, 14.0);
 
         let mut next_rect = VectorPath::rectangle(40.0, 40.0, 0.0);
         recent.apply_to_path(&mut next_rect);
-        assert_eq!(next_rect.fill, Some(BLUE));
+        assert_eq!(next_rect.fill, Some(Paint::Solid(BLUE)));
         assert_eq!(next_rect.corner_radius, 14.0);
         assert!(!next_rect.border_dashed);
     }
@@ -1658,7 +1774,7 @@ mod tests {
     #[test]
     fn recent_styles_open_path_keeps_transparent_fill_and_visible_stroke() {
         let mut recent = RecentStyles::default();
-        recent.shapes.stroke = Rgba::TRANSPARENT;
+        recent.shapes.stroke = Paint::TRANSPARENT;
         recent.shapes.border_width = 0.0;
 
         let mut open = VectorPath::try_new(
@@ -1670,9 +1786,9 @@ mod tests {
         )
         .unwrap();
         recent.apply_to_path(&mut open);
-        assert_eq!(open.fill, Some(Rgba::TRANSPARENT));
+        assert_eq!(open.fill, Some(Paint::TRANSPARENT));
         assert!(open.stroke_width >= 2.0);
-        assert!(open.stroke.a > 0.5);
+        assert!(open.stroke.is_visible());
     }
 
     #[test]
@@ -1707,8 +1823,8 @@ mod tests {
     #[test]
     fn style_presets_add_newest_first_remove_and_round_trip() {
         let mut rect = VectorPath::rectangle(100.0, 80.0, 12.0);
-        rect.fill = Some(RED);
-        rect.stroke = GREEN;
+        rect.fill = Some(Paint::Solid(RED));
+        rect.stroke = Paint::Solid(GREEN);
         rect.stroke_width = 4.0;
         let payload = capture_preset_from_payload(&Payload::Path(rect), FALLBACK_ACCENT).unwrap();
         assert_eq!(payload.family(), StylePresetFamily::Shape);
@@ -1731,8 +1847,8 @@ mod tests {
         let Payload::Path(applied) = target_path else {
             panic!("expected path");
         };
-        assert_eq!(applied.fill, Some(RED));
-        assert_eq!(applied.stroke, GREEN);
+        assert_eq!(applied.fill, Some(Paint::Solid(RED)));
+        assert_eq!(applied.stroke, Paint::Solid(GREEN));
         assert_eq!(applied.stroke_width, 4.0);
         assert_eq!(applied.corner_radius, 12.0);
 
@@ -1747,8 +1863,8 @@ mod tests {
     #[test]
     fn swatch_look_matches_legacy_clamping_and_text_preview() {
         let mut rect = VectorPath::rectangle(40.0, 40.0, 50.0);
-        rect.fill = Some(RED);
-        rect.stroke = BLUE;
+        rect.fill = Some(Paint::Solid(RED));
+        rect.stroke = Paint::Solid(BLUE);
         rect.stroke_width = 12.0;
         let shape_preset =
             capture_preset_from_payload(&Payload::Path(rect), FALLBACK_ACCENT).unwrap();
@@ -1781,8 +1897,8 @@ mod tests {
         let Payload::Path(rect) = rect_target else {
             panic!("expected path");
         };
-        assert_eq!(rect.fill, Some(RED));
-        assert_eq!(rect.stroke, GREEN);
+        assert_eq!(rect.fill, Some(Paint::Solid(RED)));
+        assert_eq!(rect.stroke, Paint::Solid(GREEN));
         assert_eq!(rect.stroke_width, 3.0);
         assert_eq!(rect.corner_radius, 6.0);
 
@@ -1802,11 +1918,11 @@ mod tests {
     fn style_signature_and_objects_sharing_style_match_accurately() {
         let mut doc = Document::new();
         let mut a = VectorPath::rectangle(100.0, 80.0, 8.0);
-        a.fill = Some(RED);
+        a.fill = Some(Paint::Solid(RED));
         let mut b = VectorPath::rectangle(200.0, 120.0, 8.0);
-        b.fill = Some(RED);
+        b.fill = Some(Paint::Solid(RED));
         let mut c = VectorPath::rectangle(50.0, 50.0, 12.0);
-        c.fill = Some(RED);
+        c.fill = Some(Paint::Solid(RED));
         let d = VectorPath::rectangle(40.0, 40.0, 0.0); // implicit fallback fill
 
         let id_a = doc.add_path("A", a, Transform2D::IDENTITY, None).unwrap();
@@ -1868,7 +1984,7 @@ mod tests {
         let Payload::Path(rect) = target_rect else {
             panic!("expected path");
         };
-        assert_eq!(rect.stroke, RED);
+        assert_eq!(rect.stroke, Paint::Solid(RED));
         assert_eq!(rect.stroke_width, 5.0);
         assert!(rect.border_dashed);
 
@@ -2137,5 +2253,85 @@ mod tests {
         assert!(applied.arrow_start);
         assert!(!applied.arrow_end);
         assert_eq!(applied.arrow_size_ratio, 7.5);
+    }
+
+    #[test]
+    fn gradient_styles_round_trip_legacy_compat_and_signature_matching() {
+        let lin_a = Paint::Linear(crate::LinearGradient::from_angle(
+            45.0,
+            vec![
+                crate::GradientStop::new(0.0, RED),
+                crate::GradientStop::new(1.0, BLUE),
+            ],
+        ));
+        let lin_b = Paint::Linear(crate::LinearGradient::from_angle(
+            135.0,
+            vec![
+                crate::GradientStop::new(0.0, RED),
+                crate::GradientStop::new(1.0, BLUE),
+            ],
+        ));
+
+        // Legacy solid RecentStyles JSON loads cleanly into Paint::Solid.
+        let legacy_recent = r#"{
+            "shapes": {
+                "fill": { "r": 0.9, "g": 0.3, "b": 0.2, "a": 1.0 },
+                "stroke": { "r": 0.1, "g": 0.1, "b": 0.1, "a": 1.0 },
+                "border_width": 2.0,
+                "radius": 6.0,
+                "polygon_sides": 6
+            }
+        }"#;
+        let parsed = RecentStyles::from_json(legacy_recent).unwrap();
+        assert_eq!(
+            parsed.shapes.fill,
+            Paint::Solid(Rgba::new(0.9, 0.3, 0.2, 1.0))
+        );
+
+        // Gradient RecentStyles + StylePresets JSON round-trip.
+        let mut rect = VectorPath::rectangle(100.0, 60.0, 8.0);
+        rect.fill = Some(lin_a.clone());
+        rect.stroke = lin_b.clone();
+        rect.stroke_width = 3.0;
+        let mut recent = RecentStyles::default();
+        recent.capture_from_payload(&Payload::Path(rect.clone()), FALLBACK_ACCENT);
+        let decoded_recent = RecentStyles::from_json(&recent.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(decoded_recent.shapes.fill, lin_a);
+        assert_eq!(decoded_recent.shapes.stroke, lin_b);
+
+        // StyleClipboard encodes/decodes gradient path and falls back to solid on Text target.
+        let clip = copy_style_from(&Payload::Path(rect.clone()), FALLBACK_ACCENT).unwrap();
+        let clip_json = clip.encode_json().unwrap();
+        let clip2 = StyleClipboard::decode_json(&clip_json).unwrap();
+        let mut dst_path = Payload::Path(VectorPath::rectangle(40.0, 40.0, 0.0));
+        assert!(apply_style_from_payload(&mut dst_path, clip2.source()));
+        let Payload::Path(applied_path) = dst_path else {
+            panic!("expected path");
+        };
+        assert_eq!(applied_path.fill, Some(lin_a.clone()));
+        assert_eq!(applied_path.stroke, lin_b.clone());
+
+        let mut dst_text = Payload::Text(Text::new("Hi"));
+        assert!(apply_style_from_payload(&mut dst_text, clip2.source()));
+        let Payload::Text(applied_text) = dst_text else {
+            panic!("expected text");
+        };
+        assert_eq!(applied_text.fill, RED);
+
+        // style_signature distinguishes different gradients and matches identical ones.
+        let mut doc = Document::new();
+        let mut p1 = VectorPath::rectangle(50.0, 50.0, 0.0);
+        p1.fill = Some(lin_a.clone());
+        let mut p2 = VectorPath::rectangle(80.0, 40.0, 0.0);
+        p2.fill = Some(lin_a);
+        let mut p3 = VectorPath::rectangle(50.0, 50.0, 0.0);
+        p3.fill = Some(lin_b);
+        let mut p4 = VectorPath::rectangle(50.0, 50.0, 0.0);
+        p4.fill = Some(Paint::Solid(RED));
+        let id1 = doc.add_path("P1", p1, Transform2D::IDENTITY, None).unwrap();
+        let id2 = doc.add_path("P2", p2, Transform2D::IDENTITY, None).unwrap();
+        let _id3 = doc.add_path("P3", p3, Transform2D::IDENTITY, None).unwrap();
+        let _id4 = doc.add_path("P4", p4, Transform2D::IDENTITY, None).unwrap();
+        assert_eq!(objects_sharing_style(&doc, id1, FALLBACK_ACCENT), vec![id2]);
     }
 }

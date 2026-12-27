@@ -25,6 +25,7 @@ use gpui_duckx_theme::{
 use crate::nodes::DrivenBadge;
 
 type ActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+type IndexCallback = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 type FloatCallback = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 type ColorCallback = Rc<dyn Fn(Color, &mut Window, &mut App)>;
 type FillCallback = Rc<dyn Fn(ColorFill, &mut Window, &mut App)>;
@@ -859,12 +860,17 @@ pub struct ObjectBarColor {
     id: SharedString,
     fill: ColorFill,
     allow_gradient: bool,
+    allow_radial_gradient: bool,
+    allow_extended_gradients: bool,
+    selected_index: Option<usize>,
     show_hex: bool,
     outline: bool,
     label: Option<SharedString>,
     tooltip_title: Option<SharedString>,
     tooltip_description: Option<SharedString>,
     open: bool,
+    draggable: bool,
+    close_on_outside_click: bool,
     width: Option<Pixels>,
     disabled: bool,
     driven: bool,
@@ -873,6 +879,7 @@ pub struct ObjectBarColor {
     custom_gradients: Vec<LinearGradient>,
     on_toggle_open: Option<ActionCallback>,
     on_close: Option<ActionCallback>,
+    on_select_index: Option<IndexCallback>,
     on_change: Option<ColorCallback>,
     on_fill_change: Option<FillCallback>,
     on_add_color: Option<ColorCallback>,
@@ -894,12 +901,17 @@ impl ObjectBarColor {
             id: id.into(),
             fill: fill.into(),
             allow_gradient: false,
+            allow_radial_gradient: false,
+            allow_extended_gradients: false,
+            selected_index: None,
             show_hex: false,
             outline: false,
             label: None,
             tooltip_title: None,
             tooltip_description: None,
             open: false,
+            draggable: true,
+            close_on_outside_click: true,
             width: None,
             disabled: false,
             driven: false,
@@ -908,6 +920,7 @@ impl ObjectBarColor {
             custom_gradients: Vec::new(),
             on_toggle_open: None,
             on_close: None,
+            on_select_index: None,
             on_change: None,
             on_fill_change: None,
             on_add_color: None,
@@ -922,6 +935,36 @@ impl ObjectBarColor {
 
     pub fn allow_gradient(mut self, allow: bool) -> Self {
         self.allow_gradient = allow;
+        self
+    }
+
+    pub fn allow_radial_gradient(mut self, allow: bool) -> Self {
+        self.allow_radial_gradient = allow;
+        self
+    }
+
+    pub fn allow_extended_gradients(mut self, allow: bool) -> Self {
+        self.allow_extended_gradients = allow;
+        self
+    }
+
+    pub fn selected_index(mut self, index: Option<usize>) -> Self {
+        self.selected_index = index;
+        self
+    }
+
+    pub fn on_select_index(mut self, cb: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select_index = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn draggable(mut self, draggable: bool) -> Self {
+        self.draggable = draggable;
+        self
+    }
+
+    pub fn close_on_outside_click(mut self, close: bool) -> Self {
+        self.close_on_outside_click = close;
         self
     }
 
@@ -1064,6 +1107,11 @@ impl ObjectBarColor {
         let mut picker = ColorPicker::fill(ElementId::Name(self.id), self.fill)
             .compact()
             .allow_gradient(self.allow_gradient)
+            .allow_radial_gradient(self.allow_radial_gradient)
+            .allow_extended_gradients(self.allow_extended_gradients)
+            .selected_index(self.selected_index)
+            .draggable(self.draggable)
+            .close_on_outside_click(self.close_on_outside_click)
             .show_hex(self.show_hex)
             .outline(self.outline)
             .open(self.open)
@@ -1091,6 +1139,9 @@ impl ObjectBarColor {
         }
         if let Some(cb) = self.on_close {
             picker = picker.on_close(move |w, cx| cb(w, cx));
+        }
+        if let Some(cb) = self.on_select_index {
+            picker = picker.on_select_index(move |idx, w, cx| cb(idx, w, cx));
         }
         if let Some(cb) = self.on_change {
             picker = picker.on_change(move |c, w, cx| cb(c, w, cx));

@@ -533,7 +533,7 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
                     let Payload::Path(vp) = &back.payload else {
                         return None;
                     };
-                    let fill = vp.fill?;
+                    let fill = vp.fill.as_ref()?.representative_rgba();
                     if fill.a >= 0.5 && encloses(back.aabb, item.aabb, tol) {
                         Some(fill)
                     } else {
@@ -922,7 +922,7 @@ mod tests {
         // 2. LowContrast: dark text on dark button fill, clean white on dark blue, unbacked root skipped.
         let mut lc_doc = Document::new();
         let mut dark_btn = VectorPath::rectangle(180.0, 80.0, 8.0);
-        dark_btn.fill = Some(Rgba::new(0.08, 0.08, 0.1, 1.0));
+        dark_btn.fill = Some(crate::Paint::Solid(Rgba::new(0.08, 0.08, 0.1, 1.0)));
         lc_doc.add_path("DarkBtn", dark_btn, at(0.0, 0.0), None).unwrap();
         let mut bad_lbl = Text::new("Hard to read");
         bad_lbl.width = 140.0;
@@ -931,7 +931,7 @@ mod tests {
         lc_doc.add_text("BadLbl", bad_lbl, at(20.0, 20.0), None).unwrap();
 
         let mut ok_btn = VectorPath::rectangle(180.0, 80.0, 8.0);
-        ok_btn.fill = Some(Rgba::new(0.1, 0.25, 0.7, 1.0));
+        ok_btn.fill = Some(crate::Paint::Solid(Rgba::new(0.1, 0.25, 0.7, 1.0)));
         lc_doc.add_path("OkBtn", ok_btn, at(300.0, 0.0), None).unwrap();
         let mut ok_lbl = Text::new("Readable");
         ok_lbl.width = 140.0;

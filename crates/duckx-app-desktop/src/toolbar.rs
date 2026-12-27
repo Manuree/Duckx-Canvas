@@ -14,10 +14,14 @@ use std::sync::Arc;
 
 use duckx_render::{FontFamilyInfo, RasterTextFont};
 use gpui_duckx::{
-    Button, Color, Column, Combobox, Density, Divider, Dropdown, DropdownItem, DropdownOption,
-    Frame, FrameTier, Icon, MONO_FONT_FAMILY, NumberInput, ObjectBar, ObjectBarColor,
-    ObjectBarFollow, ObjectBarItem, ObjectBarPopover, PopoverPlacement, Row, Text as UiText,
-    TextInput, TextSize, Theme, Tooltip, UI_FONT_FAMILY, chrome_layout, to_hsla,
+    Button, Color, ColorFill, Column, Combobox, ConicGradient as UiConicGradient, Density,
+    DiamondGradient as UiDiamondGradient, Divider, Dropdown, DropdownItem, DropdownOption,
+    FillPreview, Frame, FrameTier, FreeformGradient as UiFreeformGradient,
+    FreeformPoint as UiFreeformPoint, GradientSpread as UiGradientSpread,
+    GradientStop as UiGradientStop, Icon, LinearGradient as UiLinearGradient, MONO_FONT_FAMILY,
+    NumberInput, ObjectBar, ObjectBarColor, ObjectBarFollow, ObjectBarItem, ObjectBarPopover,
+    PopoverPlacement, RadialGradient as UiRadialGradient, Row, Text as UiText, TextInput, TextSize,
+    Theme, Tooltip, UI_FONT_FAMILY, chrome_layout, to_hsla,
 };
 
 use crate::comic::ComicEditTool;
@@ -1419,18 +1423,18 @@ impl Editor {
         let mut bar = bar
             .section_with(|g| {
                 g.item(self.style_presets_item(StylePresetFamily::Shape, cx))
-                    .item(self.toolbar_color(
+                    .item(self.toolbar_paint(
                         "path-fill",
                         "Fill",
                         TextChrome::PathFill,
-                        path.fill.unwrap_or_else(|| core_rgba(theme.accent)),
+                        path.fill.as_ref().unwrap_or(&duckx_core::Paint::Solid(core_rgba(theme.accent))),
                         cx,
                     ))
-                    .item(self.toolbar_color(
+                    .item(self.toolbar_paint(
                         "path-stroke",
                         "Stroke",
                         TextChrome::PathStroke,
-                        path.stroke,
+                        &path.stroke,
                         cx,
                     ))
             })
@@ -1553,13 +1557,18 @@ impl Editor {
     ) {
         match target {
             StrokeTarget::Path => self.edit_path_style(cx, |path| {
+                let before = path.stroke.representative_rgba();
+                let mut stroke = before;
                 mutate(
-                    &mut path.stroke,
+                    &mut stroke,
                     &mut path.stroke_width,
                     &mut path.border_dashed,
                     &mut path.border_dash_length,
                     &mut path.border_dash_gap,
                 );
+                if stroke != before {
+                    path.stroke = duckx_core::Paint::Solid(stroke);
+                }
             }),
             StrokeTarget::Text => self.edit_active_text(cx, |text| {
                 mutate(
@@ -1902,7 +1911,12 @@ impl Editor {
                                     view.update(cx, |this, cx| {
                                         this.edit_path_style(cx, |path| {
                                             path.stroke_align = next;
-                                            reveal_stroke(&mut path.stroke, &mut path.stroke_width);
+                                            let mut stroke = path.stroke.representative_rgba();
+                                            let before = stroke;
+                                            reveal_stroke(&mut stroke, &mut path.stroke_width);
+                                            if !path.stroke.is_visible() && stroke != before {
+                                                path.stroke = duckx_core::Paint::Solid(stroke);
+                                            }
                                         });
                                     });
                                 })
@@ -4831,6 +4845,157 @@ impl Editor {
             .density(density)
     }
 
+    fn toolbar_paint(
+        &self,
+        id: &'static str,
+        tooltip: &'static str,
+        which: TextChrome,
+        paint: &duckx_core::Paint,
+        cx: &mut Context<Self>,
+    ) -> ObjectBarColor {
+        let view = cx.entity();
+        let target = match which {
+            TextChrome::PathFill => crate::editor::gradient_edit::GradientTarget::Fill,
+            TextChrome::PathStroke => crate::editor::gradient_edit::GradientTarget::Stroke,
+            _ => crate::editor::gradient_edit::GradientTarget::Fill,
+        };
+        let active_id = self.session.context().selection().active();
+        let selected_index = self
+            .gradient_edit
+            .selected_stop
+            .filter(|(id, t, _)| Some(*id) == active_id && *t == target)
+            .map(|(_, _, idx)| idx);
+        ObjectBarColor::fill(id, core_paint_to_ui_fill(paint))
+            .allow_gradient(true)
+            .allow_radial_gradient(true)
+            .allow_extended_gradients(true)
+            .selected_index(selected_index)
+            .on_select_index({
+                let view = view.clone();
+                move |idx, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if let Some(obj_id) = this.session.context().selection().active() {
+                            this.gradient_edit.set_target(target);
+                            this.gradient_edit.selected_stop = Some((obj_id, target, idx));
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .close_on_outside_click(!(paint.is_gradient() && self.session.selection().len() == 1))
+            .outline(which == TextChrome::PathStroke)
+            .tooltip(tooltip)
+            .open(self.picker == Some(which))
+            .custom_colors(self.themes.custom_palette_colors())
+            .custom_gradients(self.themes.custom_palette_gradients())
+            .on_add_color({
+                let view = view.clone();
+                move |color, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.themes.add_palette_color(color) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .on_remove_color({
+                let view = view.clone();
+                move |color, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.themes.remove_palette_color(color) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .on_add_gradient({
+                let view = view.clone();
+                move |grad, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.themes.add_palette_gradient(grad) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .on_remove_gradient({
+                let view = view.clone();
+                move |grad, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.themes.remove_palette_gradient(&grad) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .on_toggle_open({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.picker = if this.picker == Some(which) {
+                            this.cancel_gradient_gesture();
+                            this.gradient_edit.selected_stop = None;
+                            None
+                        } else {
+                            this.stroke_dash_open = None;
+                            this.text_bar.close_popovers();
+                            this.styles.presets_open = false;
+                            this.styles.preset_context_menu = None;
+                            this.comic.layout_popover_open = false;
+                            this.flow.close_popovers();
+                            match which {
+                                TextChrome::PathFill => this
+                                    .gradient_edit
+                                    .set_target(crate::editor::gradient_edit::GradientTarget::Fill),
+                                TextChrome::PathStroke => this.gradient_edit.set_target(
+                                    crate::editor::gradient_edit::GradientTarget::Stroke,
+                                ),
+                                _ => {}
+                            }
+                            Some(which)
+                        };
+                        cx.notify();
+                    });
+                }
+            })
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.picker == Some(which) {
+                            this.cancel_gradient_gesture();
+                            this.gradient_edit.selected_stop = None;
+                            this.gradient_edit.note_picker_closed();
+                            this.picker = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .on_fill_change(move |next, _, cx| {
+                view.update(cx, |this, cx| match which {
+                    TextChrome::PathFill => {
+                        this.gradient_edit
+                            .set_target(crate::editor::gradient_edit::GradientTarget::Fill);
+                        this.edit_path_style(cx, |path| {
+                            path.fill = Some(ui_fill_to_core_paint(&next, path.fill.as_ref()));
+                        });
+                    }
+                    TextChrome::PathStroke => {
+                        this.gradient_edit
+                            .set_target(crate::editor::gradient_edit::GradientTarget::Stroke);
+                        this.edit_path_style(cx, |path| {
+                            path.stroke = ui_fill_to_core_paint(&next, Some(&path.stroke));
+                            if path.stroke.is_visible() && path.stroke_width <= 0.001 {
+                                path.stroke_width = 2.0;
+                            }
+                        });
+                    }
+                    _ => {}
+                });
+            })
+    }
+
     fn toolbar_color(
         &self,
         id: &'static str,
@@ -4882,6 +5047,8 @@ impl Editor {
                 move |_, cx| {
                     view.update(cx, |this, cx| {
                         this.picker = if this.picker == Some(which) {
+                            this.cancel_gradient_gesture();
+                            this.gradient_edit.selected_stop = None;
                             None
                         } else {
                             this.stroke_dash_open = None;
@@ -4911,6 +5078,7 @@ impl Editor {
                             if matches!(which, TextChrome::Fill | TextChrome::Stroke) {
                                 this.note_text_bar_child_closed();
                             }
+                            this.gradient_edit.note_picker_closed();
                             this.picker = None;
                             cx.notify();
                         }
@@ -4941,11 +5109,14 @@ impl Editor {
                         }
                     }),
                     TextChrome::PathFill => {
-                        this.edit_path_style(cx, |path| path.fill = Some(core_rgba(color)))
+                        this.edit_path_style(cx, |path| {
+                            path.fill = Some(duckx_core::Paint::Solid(core_rgba(color)))
+                        })
                     }
                     TextChrome::PathStroke => this.edit_path_style(cx, |path| {
-                        path.stroke = core_rgba(color);
-                        if path.stroke.a > 0.001 && path.stroke_width <= 0.001 {
+                        let next = core_rgba(color);
+                        path.stroke = duckx_core::Paint::Solid(next);
+                        if next.a > 0.001 && path.stroke_width <= 0.001 {
                             path.stroke_width = 2.0;
                         }
                     }),
@@ -5247,21 +5418,244 @@ fn style_preset_swatch(
             }
         })
         .child(
-            div()
-                .size(px(STYLE_PRESET_SWATCH_SIZE))
-                .rounded(swatch_radius)
-                .bg(to_hsla(ui_color(look.fill)))
-                .border(px(look.border_width))
-                .border_color(to_hsla(ui_color(look.stroke)))
-                .when_some(look.text_color, |d, color| {
-                    d.flex().items_center().justify_center().child(
-                        div()
-                            .text_size(text_lg)
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_hsla(ui_color(color)))
-                            .child("Aa"),
+            if look.fill.is_gradient() {
+                div()
+                    .relative()
+                    .size(px(STYLE_PRESET_SWATCH_SIZE))
+                    .rounded(swatch_radius)
+                    .overflow_hidden()
+                    .child(
+                        FillPreview::new(core_paint_to_ui_fill(&look.fill))
+                            .radius(swatch_radius)
+                            .checkerboard(true)
+                            .bordered(false)
+                            .fill_size()
+                            .theme(theme.clone()),
                     )
-                }),
+                    .when(look.border_width > 0.0, |d| {
+                        d.border(px(look.border_width))
+                            .border_color(to_hsla(ui_color(look.stroke.representative_rgba())))
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(STYLE_PRESET_SWATCH_SIZE))
+                    .rounded(swatch_radius)
+                    .bg(to_hsla(ui_color(look.fill.representative_rgba())))
+                    .border(px(look.border_width))
+                    .border_color(to_hsla(ui_color(look.stroke.representative_rgba())))
+                    .when_some(look.text_color, |d, color| {
+                        d.flex().items_center().justify_center().child(
+                            div()
+                                .text_size(text_lg)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(to_hsla(ui_color(color)))
+                                .child("Aa"),
+                        )
+                    })
+                    .into_any_element()
+            },
         )
         .into_any_element()
+}
+
+pub(crate) fn core_paint_to_ui_fill(paint: &duckx_core::Paint) -> ColorFill {
+    match paint {
+        duckx_core::Paint::Solid(c) => ColorFill::Solid(ui_color(*c)),
+        duckx_core::Paint::Linear(g) => {
+            let stops = g
+                .stops
+                .iter()
+                .map(|s| UiGradientStop::new(s.offset, ui_color(s.color)))
+                .collect();
+            ColorFill::LinearGradient(UiLinearGradient::new(g.angle_degrees(), stops))
+        }
+        duckx_core::Paint::Radial(g) => {
+            let stops = g
+                .stops
+                .iter()
+                .map(|s| UiGradientStop::new(s.offset, ui_color(s.color)))
+                .collect();
+            let spread = match g.spread {
+                duckx_core::GradientSpread::Pad => UiGradientSpread::Pad,
+                duckx_core::GradientSpread::Reflect => UiGradientSpread::Reflect,
+                duckx_core::GradientSpread::Repeat => UiGradientSpread::Repeat,
+            };
+            ColorFill::RadialGradient(
+                UiRadialGradient::new([g.center.x, g.center.y], g.radius, stops)
+                    .with_spread(spread),
+            )
+        }
+        duckx_core::Paint::Conic(g) => {
+            let stops = g
+                .stops
+                .iter()
+                .map(|s| UiGradientStop::new(s.offset, ui_color(s.color)))
+                .collect();
+            let spread = match g.spread {
+                duckx_core::GradientSpread::Pad => UiGradientSpread::Pad,
+                duckx_core::GradientSpread::Reflect => UiGradientSpread::Reflect,
+                duckx_core::GradientSpread::Repeat => UiGradientSpread::Repeat,
+            };
+            let mut conic = UiConicGradient::new([g.center.x, g.center.y], g.angle, stops);
+            conic.spread = spread;
+            ColorFill::ConicGradient(conic)
+        }
+        duckx_core::Paint::Diamond(g) => {
+            let stops = g
+                .stops
+                .iter()
+                .map(|s| UiGradientStop::new(s.offset, ui_color(s.color)))
+                .collect();
+            let spread = match g.spread {
+                duckx_core::GradientSpread::Pad => UiGradientSpread::Pad,
+                duckx_core::GradientSpread::Reflect => UiGradientSpread::Reflect,
+                duckx_core::GradientSpread::Repeat => UiGradientSpread::Repeat,
+            };
+            let mut dia =
+                UiDiamondGradient::new([g.center.x, g.center.y], g.radius, g.angle, stops);
+            dia.spread = spread;
+            ColorFill::DiamondGradient(dia)
+        }
+        duckx_core::Paint::Freeform(g) => {
+            let points = g
+                .points
+                .iter()
+                .map(|p| {
+                    UiFreeformPoint::new([p.pos.x, p.pos.y], ui_color(p.color))
+                        .with_spread(p.spread)
+                })
+                .collect();
+            ColorFill::FreeformGradient(UiFreeformGradient::new(points))
+        }
+    }
+}
+
+pub(crate) fn ui_fill_to_core_paint(
+    fill: &ColorFill,
+    prev: Option<&duckx_core::Paint>,
+) -> duckx_core::Paint {
+    match fill {
+        ColorFill::Solid(c) => duckx_core::Paint::Solid(core_rgba(*c)),
+        ColorFill::LinearGradient(g) => {
+            let stops = g
+                .stops
+                .iter()
+                .map(|s| duckx_core::GradientStop::new(s.position, core_rgba(s.color)))
+                .collect();
+            let mut next = duckx_core::LinearGradient::from_angle(g.angle, stops);
+            if let Some(prev_lin) = prev.and_then(duckx_core::Paint::as_linear) {
+                next.spread = prev_lin.spread;
+            }
+            duckx_core::Paint::Linear(next.sanitized())
+        }
+        ColorFill::RadialGradient(g) => {
+            let stops = g
+                .stops
+                .iter()
+                .map(|s| duckx_core::GradientStop::new(s.position, core_rgba(s.color)))
+                .collect();
+            let center = duckx_core::Vec2::new(g.center[0], g.center[1]);
+            let (focal, focal_radius) = if let Some(prev_rad) = prev.and_then(duckx_core::Paint::as_radial) {
+                let dfx = prev_rad.focal.x - prev_rad.center.x;
+                let dfy = prev_rad.focal.y - prev_rad.center.y;
+                (
+                    duckx_core::Vec2::new(center.x + dfx, center.y + dfy),
+                    prev_rad.focal_radius,
+                )
+            } else {
+                (center, 0.0)
+            };
+            let spread = match g.spread {
+                UiGradientSpread::Pad => duckx_core::GradientSpread::Pad,
+                UiGradientSpread::Reflect => duckx_core::GradientSpread::Reflect,
+                UiGradientSpread::Repeat => duckx_core::GradientSpread::Repeat,
+            };
+            duckx_core::Paint::Radial(
+                duckx_core::RadialGradient {
+                    center,
+                    radius: g.radius,
+                    focal,
+                    focal_radius,
+                    stops,
+                    spread,
+                    transform: prev
+                        .and_then(duckx_core::Paint::as_radial)
+                        .and_then(|p| p.transform),
+                }
+                .sanitized(),
+            )
+        }
+        ColorFill::ConicGradient(g) => {
+            let stops = g
+                .stops
+                .iter()
+                .map(|s| duckx_core::GradientStop::new(s.position, core_rgba(s.color)))
+                .collect();
+            let spread = match g.spread {
+                UiGradientSpread::Pad => duckx_core::GradientSpread::Pad,
+                UiGradientSpread::Reflect => duckx_core::GradientSpread::Reflect,
+                UiGradientSpread::Repeat => duckx_core::GradientSpread::Repeat,
+            };
+            duckx_core::Paint::Conic(
+                duckx_core::ConicGradient {
+                    center: duckx_core::Vec2::new(g.center[0], g.center[1]),
+                    angle: g.angle,
+                    stops,
+                    spread,
+                    transform: prev
+                        .and_then(duckx_core::Paint::as_conic)
+                        .and_then(|p| p.transform),
+                }
+                .sanitized(),
+            )
+        }
+        ColorFill::DiamondGradient(g) => {
+            let stops = g
+                .stops
+                .iter()
+                .map(|s| duckx_core::GradientStop::new(s.position, core_rgba(s.color)))
+                .collect();
+            let spread = match g.spread {
+                UiGradientSpread::Pad => duckx_core::GradientSpread::Pad,
+                UiGradientSpread::Reflect => duckx_core::GradientSpread::Reflect,
+                UiGradientSpread::Repeat => duckx_core::GradientSpread::Repeat,
+            };
+            duckx_core::Paint::Diamond(
+                duckx_core::DiamondGradient {
+                    center: duckx_core::Vec2::new(g.center[0], g.center[1]),
+                    radius: g.radius,
+                    angle: g.angle,
+                    stops,
+                    spread,
+                    transform: prev
+                        .and_then(duckx_core::Paint::as_diamond)
+                        .and_then(|p| p.transform),
+                }
+                .sanitized(),
+            )
+        }
+        ColorFill::FreeformGradient(g) => {
+            let points = g
+                .points
+                .iter()
+                .map(|p| {
+                    duckx_core::FreeformPoint::new(
+                        duckx_core::Vec2::new(p.pos[0], p.pos[1]),
+                        core_rgba(p.color),
+                    )
+                    .with_spread(p.spread)
+                })
+                .collect();
+            duckx_core::Paint::Freeform(
+                duckx_core::FreeformGradient {
+                    points,
+                    transform: prev
+                        .and_then(duckx_core::Paint::as_freeform)
+                        .and_then(|p| p.transform),
+                }
+                .sanitized(),
+            )
+        }
+    }
 }

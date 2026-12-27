@@ -5159,7 +5159,7 @@ mod tests {
 
         // 2. Click the "Gradient" segment in the open popover (top right of the 308px panel).
         // `snap_to_window_with_margin(CHROME_GAP = 10px)` clamps the panel top to `10px`,
-        // placing the Solid/Gradient segmented control at `y = 24..48px`.
+        // placing the inline grip + Solid/Gradient segmented control at `y = 24..48px`.
         let panel_y = px(36.0);
         let grad_seg_pt = point(cb.right() + px(110.0), panel_y);
         cx.simulate_mouse_down(grad_seg_pt, MouseButton::Left, Modifiers::default());

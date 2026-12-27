@@ -490,9 +490,9 @@ pub(crate) enum FilePayload {
         #[serde(default)]
         corner_radius: f32,
         #[serde(default)]
-        fill: Option<FileRgba>,
-        #[serde(default = "default_rgba")]
-        stroke: FileRgba,
+        fill: Option<FilePaint>,
+        #[serde(default = "default_paint")]
+        stroke: FilePaint,
         #[serde(default)]
         stroke_width: f32,
         #[serde(default)]
@@ -1193,6 +1193,14 @@ fn default_rgba() -> FileRgba {
     }
 }
 
+fn default_paint() -> FilePaint {
+    FilePaint::Solid(default_rgba())
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    v.abs() <= 1e-6
+}
+
 fn default_miter_limit() -> f32 {
     4.0
 }
@@ -1227,6 +1235,90 @@ pub(crate) struct FileRgba {
     g: f32,
     b: f32,
     a: f32,
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn is_one_f32(v: &f32) -> bool {
+    (*v - 1.0).abs() <= 1e-6
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileGradientStop {
+    offset: f32,
+    color: FileRgba,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileFreeformPoint {
+    pos: [f32; 2],
+    color: FileRgba,
+    #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
+    spread: f32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum FileGradient {
+    Linear {
+        start: [f32; 2],
+        end: [f32; 2],
+        stops: Vec<FileGradientStop>,
+        #[serde(default, skip_serializing_if = "crate::GradientSpread::is_default")]
+        spread: crate::GradientSpread,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<[f32; 6]>,
+    },
+    Radial {
+        center: [f32; 2],
+        radius: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focal: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "is_zero_f32")]
+        focal_radius: f32,
+        stops: Vec<FileGradientStop>,
+        #[serde(default, skip_serializing_if = "crate::GradientSpread::is_default")]
+        spread: crate::GradientSpread,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<[f32; 6]>,
+    },
+    Conic {
+        center: [f32; 2],
+        #[serde(default)]
+        angle: f32,
+        stops: Vec<FileGradientStop>,
+        #[serde(default, skip_serializing_if = "crate::GradientSpread::is_default")]
+        spread: crate::GradientSpread,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<[f32; 6]>,
+    },
+    Diamond {
+        center: [f32; 2],
+        radius: f32,
+        #[serde(default)]
+        angle: f32,
+        stops: Vec<FileGradientStop>,
+        #[serde(default, skip_serializing_if = "crate::GradientSpread::is_default")]
+        spread: crate::GradientSpread,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<[f32; 6]>,
+    },
+    Freeform {
+        points: Vec<FileFreeformPoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<[f32; 6]>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum FilePaint {
+    Solid(FileRgba),
+    Gradient(FileGradient),
 }
 
 pub(crate) fn file_payload_into_payload(
@@ -1279,7 +1371,7 @@ where
             } else {
                 0.0
             };
-            path.fill = fill.map(Rgba::from);
+            path.fill = fill.map(crate::Paint::from);
             path.stroke = stroke.into();
             path.stroke_width = stroke_width;
             path.stroke_cap = stroke_cap;
@@ -2067,7 +2159,7 @@ impl From<Payload> for FilePayload {
                     .collect(),
                 fill_rule: path.geometry.fill_rule,
                 corner_radius: path.corner_radius,
-                fill: path.fill.map(FileRgba::from),
+                fill: path.fill.map(FilePaint::from),
                 stroke: path.stroke.into(),
                 stroke_width: path.stroke_width,
                 stroke_cap: path.stroke_cap,
@@ -2477,6 +2569,202 @@ impl From<FileRgba> for Rgba {
             g: color.g,
             b: color.b,
             a: color.a,
+        }
+    }
+}
+
+impl From<crate::Paint> for FilePaint {
+    fn from(paint: crate::Paint) -> Self {
+        match paint {
+            crate::Paint::Solid(c) => Self::Solid(FileRgba::from(c)),
+            crate::Paint::Linear(g) => {
+                let g = g.sanitized();
+                Self::Gradient(FileGradient::Linear {
+                    start: [g.start.x, g.start.y],
+                    end: [g.end.x, g.end.y],
+                    stops: g
+                        .stops
+                        .into_iter()
+                        .map(|s| FileGradientStop {
+                            offset: s.offset,
+                            color: FileRgba::from(s.color),
+                        })
+                        .collect(),
+                    spread: g.spread,
+                    transform: g.transform,
+                })
+            }
+            crate::Paint::Radial(g) => {
+                let g = g.sanitized();
+                let focal = ((g.focal.x - g.center.x).abs() > 1e-6
+                    || (g.focal.y - g.center.y).abs() > 1e-6)
+                    .then_some([g.focal.x, g.focal.y]);
+                Self::Gradient(FileGradient::Radial {
+                    center: [g.center.x, g.center.y],
+                    radius: g.radius,
+                    focal,
+                    focal_radius: g.focal_radius,
+                    stops: g
+                        .stops
+                        .into_iter()
+                        .map(|s| FileGradientStop {
+                            offset: s.offset,
+                            color: FileRgba::from(s.color),
+                        })
+                        .collect(),
+                    spread: g.spread,
+                    transform: g.transform,
+                })
+            }
+            crate::Paint::Conic(g) => {
+                let g = g.sanitized();
+                Self::Gradient(FileGradient::Conic {
+                    center: [g.center.x, g.center.y],
+                    angle: g.angle,
+                    stops: g
+                        .stops
+                        .into_iter()
+                        .map(|s| FileGradientStop {
+                            offset: s.offset,
+                            color: FileRgba::from(s.color),
+                        })
+                        .collect(),
+                    spread: g.spread,
+                    transform: g.transform,
+                })
+            }
+            crate::Paint::Diamond(g) => {
+                let g = g.sanitized();
+                Self::Gradient(FileGradient::Diamond {
+                    center: [g.center.x, g.center.y],
+                    radius: g.radius,
+                    angle: g.angle,
+                    stops: g
+                        .stops
+                        .into_iter()
+                        .map(|s| FileGradientStop {
+                            offset: s.offset,
+                            color: FileRgba::from(s.color),
+                        })
+                        .collect(),
+                    spread: g.spread,
+                    transform: g.transform,
+                })
+            }
+            crate::Paint::Freeform(g) => {
+                let g = g.sanitized();
+                Self::Gradient(FileGradient::Freeform {
+                    points: g
+                        .points
+                        .into_iter()
+                        .map(|p| FileFreeformPoint {
+                            pos: [p.pos.x, p.pos.y],
+                            color: FileRgba::from(p.color),
+                            spread: p.spread,
+                        })
+                        .collect(),
+                    transform: g.transform,
+                })
+            }
+        }
+    }
+}
+
+impl From<FilePaint> for crate::Paint {
+    fn from(paint: FilePaint) -> Self {
+        match paint {
+            FilePaint::Solid(c) => Self::Solid(Rgba::from(c)).sanitized(),
+            FilePaint::Gradient(FileGradient::Linear {
+                start,
+                end,
+                stops,
+                spread,
+                transform,
+            }) => Self::Linear(crate::LinearGradient {
+                start: Vec2::new(start[0], start[1]),
+                end: Vec2::new(end[0], end[1]),
+                stops: stops
+                    .into_iter()
+                    .map(|s| crate::GradientStop::new(s.offset, Rgba::from(s.color)))
+                    .collect(),
+                spread,
+                transform,
+            })
+            .sanitized(),
+            FilePaint::Gradient(FileGradient::Radial {
+                center,
+                radius,
+                focal,
+                focal_radius,
+                stops,
+                spread,
+                transform,
+            }) => {
+                let center = Vec2::new(center[0], center[1]);
+                let focal = focal.map(|f| Vec2::new(f[0], f[1])).unwrap_or(center);
+                Self::Radial(crate::RadialGradient {
+                    center,
+                    radius,
+                    focal,
+                    focal_radius,
+                    stops: stops
+                        .into_iter()
+                        .map(|s| crate::GradientStop::new(s.offset, Rgba::from(s.color)))
+                        .collect(),
+                    spread,
+                    transform,
+                })
+                .sanitized()
+            }
+            FilePaint::Gradient(FileGradient::Conic {
+                center,
+                angle,
+                stops,
+                spread,
+                transform,
+            }) => Self::Conic(crate::ConicGradient {
+                center: Vec2::new(center[0], center[1]),
+                angle,
+                stops: stops
+                    .into_iter()
+                    .map(|s| crate::GradientStop::new(s.offset, Rgba::from(s.color)))
+                    .collect(),
+                spread,
+                transform,
+            })
+            .sanitized(),
+            FilePaint::Gradient(FileGradient::Diamond {
+                center,
+                radius,
+                angle,
+                stops,
+                spread,
+                transform,
+            }) => Self::Diamond(crate::DiamondGradient {
+                center: Vec2::new(center[0], center[1]),
+                radius,
+                angle,
+                stops: stops
+                    .into_iter()
+                    .map(|s| crate::GradientStop::new(s.offset, Rgba::from(s.color)))
+                    .collect(),
+                spread,
+                transform,
+            })
+            .sanitized(),
+            FilePaint::Gradient(FileGradient::Freeform { points, transform }) => {
+                Self::Freeform(crate::FreeformGradient {
+                    points: points
+                        .into_iter()
+                        .map(|p| {
+                            crate::FreeformPoint::new(Vec2::new(p.pos[0], p.pos[1]), Rgba::from(p.color))
+                                .with_spread(p.spread)
+                        })
+                        .collect(),
+                    transform,
+                })
+                .sanitized()
+            }
         }
     }
 }
@@ -6257,5 +6545,121 @@ mod tests {
             panic!("expected inline markdown payload");
         };
         assert_eq!(inline_md.markdown.as_ref(), "# Inline Legacy");
+    }
+
+    #[test]
+    fn path_gradients_round_trip_v3_and_legacy_solid_json_still_loads() {
+        let linear = crate::LinearGradient {
+            start: Vec2::new(0.0, 0.25),
+            end: Vec2::new(1.0, 0.75),
+            stops: vec![
+                crate::GradientStop::new(0.0, Rgba::new(1.0, 0.0, 0.0, 1.0)),
+                crate::GradientStop::new(0.5, Rgba::new(0.0, 1.0, 0.0, 0.5)),
+                crate::GradientStop::new(1.0, Rgba::new(0.0, 0.0, 1.0, 1.0)),
+            ],
+            spread: crate::GradientSpread::Repeat,
+            transform: Some([1.1, 0.2, 0.0, 0.9, 0.05, -0.05]),
+        };
+        let radial = crate::RadialGradient {
+            center: Vec2::new(0.5, 0.5),
+            radius: 0.6,
+            focal: Vec2::new(0.3, 0.25),
+            focal_radius: 0.05,
+            stops: vec![
+                crate::GradientStop::new(0.0, Rgba::new(1.0, 1.0, 0.0, 1.0)),
+                crate::GradientStop::new(1.0, Rgba::new(0.0, 0.0, 0.0, 0.0)),
+            ],
+            spread: crate::GradientSpread::Reflect,
+            transform: Some([1.0, 0.0, 0.0, 0.5, 0.0, 0.25]),
+        };
+
+        let mut doc = Document::new();
+        let mut grad_path = VectorPath::rectangle(120.0, 80.0, 10.0);
+        grad_path.fill = Some(crate::Paint::Linear(linear.clone()));
+        grad_path.stroke = crate::Paint::Radial(radial.clone());
+        grad_path.stroke_width = 4.0;
+        let grad_id = doc
+            .add_path("GradBox", grad_path, Transform2D::IDENTITY, None)
+            .unwrap();
+        let grad_key = doc.object(grad_id).unwrap().key().to_string();
+
+        let bytes = save_duckx(&doc).expect("save v3 with gradients");
+        let loaded = load_duckx(&bytes).expect("reload v3 with gradients");
+        let loaded_id = loaded.object_by_key(&grad_key).expect("grad id");
+        let Some(Payload::Path(round)) = loaded.object_payload(loaded_id) else {
+            panic!("expected path payload");
+        };
+        assert_eq!(round.fill, Some(crate::Paint::Linear(linear)));
+        assert_eq!(round.stroke, crate::Paint::Radial(radial));
+        assert_eq!(round.stroke_width, 4.0);
+
+        // Conic, Diamond, and Freeform gradients also round-trip through .duckx v3.
+        let conic = crate::ConicGradient::centered(
+            45.0,
+            vec![
+                crate::GradientStop::new(0.0, Rgba::new(1.0, 0.0, 0.0, 1.0)),
+                crate::GradientStop::new(1.0, Rgba::new(0.0, 0.0, 1.0, 1.0)),
+            ],
+        );
+        let diamond = crate::DiamondGradient::centered(vec![
+            crate::GradientStop::new(0.0, Rgba::new(0.0, 1.0, 0.0, 1.0)),
+            crate::GradientStop::new(1.0, Rgba::new(0.0, 0.0, 0.0, 1.0)),
+        ]);
+        let freeform = crate::FreeformGradient::default_four_corner();
+        let mut p2 = VectorPath::rectangle(80.0, 80.0, 0.0);
+        p2.fill = Some(crate::Paint::Conic(conic.clone()));
+        p2.stroke = crate::Paint::Diamond(diamond.clone());
+        p2.stroke_width = 3.0;
+        let id2 = doc.add_path("ConicDiamond", p2, Transform2D::IDENTITY, None).unwrap();
+        let key2 = doc.object(id2).unwrap().key().to_string();
+
+        let mut p3 = VectorPath::rectangle(80.0, 80.0, 0.0);
+        p3.fill = Some(crate::Paint::Freeform(freeform.clone()));
+        let id3 = doc.add_path("FreeformBox", p3, Transform2D::IDENTITY, None).unwrap();
+        let key3 = doc.object(id3).unwrap().key().to_string();
+
+        let bytes2 = save_duckx(&doc).expect("save v3 with procedural gradients");
+        let loaded2 = load_duckx(&bytes2).expect("reload v3 with procedural gradients");
+        let Some(Payload::Path(r2)) = loaded2.object_payload(loaded2.object_by_key(&key2).unwrap())
+        else {
+            panic!("expected path payload");
+        };
+        assert_eq!(r2.fill, Some(crate::Paint::Conic(conic)));
+        assert_eq!(r2.stroke, crate::Paint::Diamond(diamond));
+        let Some(Payload::Path(r3)) = loaded2.object_payload(loaded2.object_by_key(&key3).unwrap())
+        else {
+            panic!("expected path payload");
+        };
+        assert_eq!(r3.fill, Some(crate::Paint::Freeform(freeform)));
+
+        // Legacy solid JSON format still deserializes as Paint::Solid.
+        let legacy_json = serde_json::json!({
+            "type": "path",
+            "subpaths": [{
+                "points": [
+                    { "anchor": [0.0, 0.0] },
+                    { "anchor": [40.0, 0.0] },
+                    { "anchor": [40.0, 30.0] }
+                ],
+                "closed": true
+            }],
+            "fill": { "r": 0.2, "g": 0.4, "b": 0.8, "a": 1.0 },
+            "stroke": { "r": 0.1, "g": 0.1, "b": 0.1, "a": 0.9 },
+            "stroke_width": 2.0
+        });
+        let fp: FilePayload = serde_json::from_value(legacy_json).expect("legacy path json");
+        let mut used = HashSet::new();
+        let payload = file_payload_into_payload(fp, &HashMap::new(), &mut used).expect("convert");
+        let Payload::Path(legacy_path) = payload else {
+            panic!("expected path");
+        };
+        assert_eq!(
+            legacy_path.fill,
+            Some(crate::Paint::Solid(Rgba::new(0.2, 0.4, 0.8, 1.0)))
+        );
+        assert_eq!(
+            legacy_path.stroke,
+            crate::Paint::Solid(Rgba::new(0.1, 0.1, 0.1, 0.9))
+        );
     }
 }

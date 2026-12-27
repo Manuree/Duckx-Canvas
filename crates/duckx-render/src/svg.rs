@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 
 use duckx_core::{
-    FillRule, PathData, Rgba, StrokeAlign, StrokeCap, StrokeJoin, Transform2D, Vec2, VectorPath,
+    FillRule, GradientSpread, GradientStop, LinearGradient, Paint, PathData, RadialGradient, Rgba,
+    StrokeAlign, StrokeCap, StrokeJoin, Transform2D, Vec2, VectorPath,
 };
 use duckx_geom::{Affine, BezPath, Point};
 use resvg::tiny_skia::{Pixmap, Transform};
@@ -342,59 +343,236 @@ fn collect_usvg_group(
     }
 }
 
-fn paint_to_rgba(
-    paint: &usvg::Paint,
+pub(crate) fn paint_box_size(size: Vec2) -> (f64, f64) {
+    let w = if size.x.is_finite() && size.x.abs() > 1e-4 {
+        f64::from(size.x)
+    } else {
+        1.0
+    };
+    let h = if size.y.is_finite() && size.y.abs() > 1e-4 {
+        f64::from(size.y)
+    } else {
+        1.0
+    };
+    (w, h)
+}
+
+pub(crate) fn opt_affine(t: Option<[f32; 6]>) -> Affine {
+    match t {
+        Some([sx, ky, kx, sy, tx, ty]) => Affine::new([
+            f64::from(sx),
+            f64::from(ky),
+            f64::from(kx),
+            f64::from(sy),
+            f64::from(tx),
+            f64::from(ty),
+        ]),
+        None => Affine::IDENTITY,
+    }
+}
+
+pub(crate) fn affine_to_coeffs_opt(a: Affine) -> Option<[f32; 6]> {
+    let c = a.as_coeffs();
+    if !c.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    if c.iter()
+        .zip(IDENTITY.iter())
+        .all(|(v, id)| (v - id).abs() <= 1e-5)
+    {
+        None
+    } else {
+        Some([
+            c[0] as f32,
+            c[1] as f32,
+            c[2] as f32,
+            c[3] as f32,
+            c[4] as f32,
+            c[5] as f32,
+        ])
+    }
+}
+
+pub(crate) fn affine_is_similarity(a: Affine) -> Option<f64> {
+    let [sx, ky, kx, sy, _, _] = a.as_coeffs();
+    let len_x = sx.hypot(ky);
+    let len_y = kx.hypot(sy);
+    if !len_x.is_finite() || !len_y.is_finite() || len_x < 1e-8 || len_y < 1e-8 {
+        return None;
+    }
+    let dot = sx * kx + ky * sy;
+    if (len_x - len_y).abs() <= 1e-4 * len_x.max(len_y) && dot.abs() <= 1e-4 * len_x * len_y {
+        Some(0.5 * (len_x + len_y))
+    } else {
+        None
+    }
+}
+
+fn affine_is_axis_aligned(a: Affine) -> bool {
+    let [_, ky, kx, _, _, _] = a.as_coeffs();
+    ky.abs() <= 1e-6 && kx.abs() <= 1e-6
+}
+
+fn convert_usvg_spread(spread: usvg::SpreadMethod) -> GradientSpread {
+    match spread {
+        usvg::SpreadMethod::Pad => GradientSpread::Pad,
+        usvg::SpreadMethod::Reflect => GradientSpread::Reflect,
+        usvg::SpreadMethod::Repeat => GradientSpread::Repeat,
+    }
+}
+
+fn convert_usvg_stops(
+    stops: &[usvg::Stop],
     opacity: f32,
     tint: Option<Rgba>,
-    skipped: &mut Vec<String>,
-) -> Rgba {
-    let base = match paint {
-        usvg::Paint::Color(c) => Rgba::new(
-            f32::from(c.red) / 255.0,
-            f32::from(c.green) / 255.0,
-            f32::from(c.blue) / 255.0,
-            1.0,
-        ),
-        usvg::Paint::LinearGradient(g) => {
-            push_skip_unique(skipped, "linearGradient approximated with first stop");
-            g.stops()
-                .first()
-                .map(|s| {
+) -> Vec<GradientStop> {
+    stops
+        .iter()
+        .map(|s| {
+            let base_a = (s.opacity().get() * opacity).clamp(0.0, 1.0);
+            let color = match tint {
+                Some(t) => Rgba::new(t.r, t.g, t.b, (t.a * base_a).clamp(0.0, 1.0)),
+                None => {
                     let c = s.color();
                     Rgba::new(
                         f32::from(c.red) / 255.0,
                         f32::from(c.green) / 255.0,
                         f32::from(c.blue) / 255.0,
-                        s.opacity().get(),
+                        base_a,
                     )
-                })
-                .unwrap_or(Rgba::BLACK)
+                }
+            };
+            GradientStop::new(s.offset().get(), color)
+        })
+        .collect()
+}
+
+fn usvg_paint_to_core_paint(
+    paint: &usvg::Paint,
+    opacity: f32,
+    path_local_to_norm: Affine,
+    tint: Option<Rgba>,
+    skipped: &mut Vec<String>,
+) -> Paint {
+    let op = opacity.clamp(0.0, 1.0);
+    match paint {
+        usvg::Paint::Color(c) => {
+            let base = Rgba::new(
+                f32::from(c.red) / 255.0,
+                f32::from(c.green) / 255.0,
+                f32::from(c.blue) / 255.0,
+                1.0,
+            );
+            let effective = match tint {
+                Some(t) => Rgba::new(t.r, t.g, t.b, (t.a * base.a * op).clamp(0.0, 1.0)),
+                None => Rgba::new(base.r, base.g, base.b, (base.a * op).clamp(0.0, 1.0)),
+            };
+            Paint::Solid(effective)
+        }
+        usvg::Paint::LinearGradient(g) => {
+            let stops = convert_usvg_stops(g.stops(), op, tint);
+            if stops.is_empty() {
+                return Paint::TRANSPARENT;
+            }
+            if stops.len() == 1 {
+                return Paint::Solid(stops[0].color);
+            }
+            let m = path_local_to_norm * usvg_to_affine(g.transform());
+            let c = m.as_coeffs();
+            let det = c[0] * c[3] - c[1] * c[2];
+            let dx = g.x2() - g.x1();
+            let dy = g.y2() - g.y1();
+            if !det.is_finite() || det.abs() < 1e-12 || dx.hypot(dy) < 1e-6 {
+                return Paint::Solid(stops.last().map(|s| s.color).unwrap_or(Rgba::TRANSPARENT));
+            }
+            let spread = convert_usvg_spread(g.spread_method());
+            let can_fold = affine_is_similarity(m).is_some()
+                || (affine_is_axis_aligned(m) && (dx.abs() < 1e-6 || dy.abs() < 1e-6));
+            let (start, end, transform) = if can_fold {
+                let p1 = m * Point::new(f64::from(g.x1()), f64::from(g.y1()));
+                let p2 = m * Point::new(f64::from(g.x2()), f64::from(g.y2()));
+                (
+                    Vec2::new(p1.x as f32, p1.y as f32),
+                    Vec2::new(p2.x as f32, p2.y as f32),
+                    None,
+                )
+            } else {
+                (
+                    Vec2::new(g.x1(), g.y1()),
+                    Vec2::new(g.x2(), g.y2()),
+                    affine_to_coeffs_opt(m),
+                )
+            };
+            Paint::Linear(
+                LinearGradient {
+                    start,
+                    end,
+                    stops,
+                    spread,
+                    transform,
+                }
+                .sanitized(),
+            )
         }
         usvg::Paint::RadialGradient(g) => {
-            push_skip_unique(skipped, "radialGradient approximated with first stop");
-            g.stops()
-                .first()
-                .map(|s| {
-                    let c = s.color();
-                    Rgba::new(
-                        f32::from(c.red) / 255.0,
-                        f32::from(c.green) / 255.0,
-                        f32::from(c.blue) / 255.0,
-                        s.opacity().get(),
+            let stops = convert_usvg_stops(g.stops(), op, tint);
+            if stops.is_empty() {
+                return Paint::TRANSPARENT;
+            }
+            if stops.len() == 1 {
+                return Paint::Solid(stops[0].color);
+            }
+            let m = path_local_to_norm * usvg_to_affine(g.transform());
+            let c = m.as_coeffs();
+            let det = c[0] * c[3] - c[1] * c[2];
+            let r = g.r().get();
+            if !det.is_finite() || det.abs() < 1e-12 || r <= 1e-6 {
+                return Paint::Solid(stops.last().map(|s| s.color).unwrap_or(Rgba::TRANSPARENT));
+            }
+            let spread = convert_usvg_spread(g.spread_method());
+            let (center, radius, focal, focal_radius, transform) =
+                if let Some(scale) = affine_is_similarity(m) {
+                    let cp = m * Point::new(f64::from(g.cx()), f64::from(g.cy()));
+                    let fp = m * Point::new(f64::from(g.fx()), f64::from(g.fy()));
+                    (
+                        Vec2::new(cp.x as f32, cp.y as f32),
+                        (f64::from(r) * scale) as f32,
+                        Vec2::new(fp.x as f32, fp.y as f32),
+                        (f64::from(g.fr().get()) * scale) as f32,
+                        None,
                     )
-                })
-                .unwrap_or(Rgba::BLACK)
+                } else {
+                    (
+                        Vec2::new(g.cx(), g.cy()),
+                        r,
+                        Vec2::new(g.fx(), g.fy()),
+                        g.fr().get(),
+                        affine_to_coeffs_opt(m),
+                    )
+                };
+            Paint::Radial(
+                RadialGradient {
+                    center,
+                    radius,
+                    focal,
+                    focal_radius,
+                    stops,
+                    spread,
+                    transform,
+                }
+                .sanitized(),
+            )
         }
         usvg::Paint::Pattern(_) => {
             push_skip_unique(skipped, "SVG pattern paint approximated");
-            Rgba::BLACK
+            let effective = match tint {
+                Some(t) => Rgba::new(t.r, t.g, t.b, (t.a * op).clamp(0.0, 1.0)),
+                None => Rgba::new(0.0, 0.0, 0.0, op),
+            };
+            Paint::Solid(effective)
         }
-    };
-    let effective = match tint {
-        Some(t) => Rgba::new(t.r, t.g, t.b, t.a * base.a * opacity),
-        None => Rgba::new(base.r, base.g, base.b, base.a * opacity),
-    };
-    effective
+    }
 }
 
 fn convert_usvg_path(
@@ -431,21 +609,30 @@ fn convert_usvg_path(
     }
 
     let mut vec_path = VectorPath::from_geometry(geom);
+    // Shift to origin BEFORE converting gradients so normalized [0..1] box coordinates match.
+    let shift = vec_path.shift_to_origin();
+    let (pw, ph) = paint_box_size(vec_path.size());
+    let path_local_to_norm = Affine::scale_non_uniform(1.0 / pw, 1.0 / ph)
+        * Affine::translate((-f64::from(shift.x), -f64::from(shift.y)))
+        * full_affine;
+
     vec_path.fill = Some(match path.fill() {
-        Some(fill) => paint_to_rgba(
+        Some(fill) => usvg_paint_to_core_paint(
             fill.paint(),
             (fill.opacity().get() * group_opacity).clamp(0.0, 1.0),
+            path_local_to_norm,
             tint,
             skipped,
         ),
-        None => Rgba::TRANSPARENT,
+        None => Paint::TRANSPARENT,
     });
 
     if let Some(stroke) = path.stroke() {
         let scale = affine_avg_scale(full_affine);
-        vec_path.stroke = paint_to_rgba(
+        vec_path.stroke = usvg_paint_to_core_paint(
             stroke.paint(),
             (stroke.opacity().get() * group_opacity).clamp(0.0, 1.0),
+            path_local_to_norm,
             tint,
             skipped,
         );
@@ -470,7 +657,6 @@ fn convert_usvg_path(
         }
     }
 
-    let shift = vec_path.shift_to_origin();
     let name = if path.id().is_empty() {
         format!("SVG Path {ordinal}")
     } else {
@@ -716,8 +902,8 @@ fn push_line_as_svg_paths(
         ],
         false,
     );
-    path.fill = Some(Rgba::TRANSPARENT);
-    path.stroke = line.stroke;
+    path.fill = Some(duckx_core::Paint::TRANSPARENT);
+    path.stroke = duckx_core::Paint::Solid(line.stroke);
     path.stroke_width = line.stroke_width;
     path.stroke_cap = StrokeCap::Round;
     path.stroke_join = StrokeJoin::Round;
@@ -749,8 +935,8 @@ fn push_line_as_svg_paths(
             ],
             true,
         );
-        arrow.fill = Some(line.stroke);
-        arrow.stroke = Rgba::TRANSPARENT;
+        arrow.fill = Some(duckx_core::Paint::Solid(line.stroke));
+        arrow.stroke = duckx_core::Paint::TRANSPARENT;
         arrow.stroke_width = 0.0;
         out.push((arrow, Transform2D::IDENTITY));
     };
@@ -782,8 +968,8 @@ fn push_draw_as_svg_paths(
             })
             .collect();
         let mut path = VectorPath::from_parts(pts, false);
-        path.fill = Some(Rgba::TRANSPARENT);
-        path.stroke = stroke.color;
+        path.fill = Some(duckx_core::Paint::TRANSPARENT);
+        path.stroke = duckx_core::Paint::Solid(stroke.color);
         path.stroke_width = stroke.width;
         path.stroke_cap = StrokeCap::Round;
         path.stroke_join = StrokeJoin::Round;
@@ -805,22 +991,244 @@ pub fn vector_paths_to_svg_output(items: &[(VectorPath, Transform2D)]) -> SvgExp
     vector_paths_to_svg_with_options(items, 0.0, None)
 }
 
+fn write_svg_stops(defs: &mut String, stops: &[GradientStop]) {
+    for s in stops {
+        let hex = rgba_hex(s.color);
+        let _ = write!(
+            defs,
+            r#"      <stop offset="{:.4}" stop-color="{hex}""#,
+            s.offset.clamp(0.0, 1.0)
+        );
+        if s.color.a < 0.999 {
+            let _ = write!(defs, r#" stop-opacity="{:.4}""#, s.color.a.clamp(0.0, 1.0));
+        }
+        defs.push_str("/>\n");
+    }
+}
+
+fn write_svg_spread(defs: &mut String, spread: GradientSpread) {
+    match spread {
+        GradientSpread::Pad => {}
+        GradientSpread::Reflect => defs.push_str(r#" spreadMethod="reflect""#),
+        GradientSpread::Repeat => defs.push_str(r#" spreadMethod="repeat""#),
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn emit_procedural_svg_pattern(
+    paint: &Paint,
+    norm_to_svg: Affine,
+    pattern_bounds: duckx_geom::Rect,
+    defs: &mut String,
+    next_grad_id: &mut usize,
+) -> (String, Option<f32>) {
+    if !paint.is_visible() {
+        return ("none".to_string(), None);
+    }
+    let bx = pattern_bounds.x0;
+    let by = pattern_bounds.y0;
+    let bw = pattern_bounds.width().max(1.0);
+    let bh = pattern_bounds.height().max(1.0);
+    let max_dim = bw.max(bh);
+    let scale = if max_dim > 512.0 {
+        512.0 / max_dim
+    } else if max_dim < 1.0 {
+        1.0
+    } else {
+        1.0
+    };
+    let iw = (bw * scale).round().clamp(1.0, 512.0) as u32;
+    let ih = (bh * scale).round().clamp(1.0, 512.0) as u32;
+
+    let grad_to_svg =
+        norm_to_svg * opt_affine(crate::rasterize::procedural_paint_transform(paint));
+    let svg_to_grad = grad_to_svg.inverse();
+    let mut rgba_buf = vec![0u8; (iw * ih * 4) as usize];
+    for y in 0..ih {
+        let sy = by + ((y as f64 + 0.5) / ih as f64) * bh;
+        for x in 0..iw {
+            let sx = bx + ((x as f64 + 0.5) / iw as f64) * bw;
+            let gp = svg_to_grad * Point::new(sx, sy);
+            let c = crate::rasterize::eval_procedural_paint(
+                paint,
+                Vec2::new(gp.x as f32, gp.y as f32),
+            );
+            let i = ((y * iw + x) * 4) as usize;
+            rgba_buf[i] = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba_buf[i + 1] = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba_buf[i + 2] = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba_buf[i + 3] = (c.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+
+    let mut png_bytes = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+    if image::ImageEncoder::write_image(
+        encoder,
+        &rgba_buf,
+        iw,
+        ih,
+        image::ExtendedColorType::Rgba8,
+    )
+    .is_err()
+    {
+        return (rgba_hex(paint.representative_rgba()), None);
+    }
+    let b64 = encode_base64(&png_bytes);
+    let id = format!("grad-{}", *next_grad_id);
+    *next_grad_id += 1;
+    let _ = write!(
+        defs,
+        r#"    <pattern id="{id}" patternUnits="userSpaceOnUse" x="{bx:.4}" y="{by:.4}" width="{bw:.4}" height="{bh:.4}">
+      <image width="{bw:.4}" height="{bh:.4}" preserveAspectRatio="none" href="data:image/png;base64,{b64}"/>
+    </pattern>
+"#
+    );
+    (format!("url(#{id})"), None)
+}
+
+fn resolve_svg_paint(
+    paint: &Paint,
+    norm_to_svg: Affine,
+    pattern_bounds: duckx_geom::Rect,
+    defs: &mut String,
+    next_grad_id: &mut usize,
+) -> (String, Option<f32>) {
+    match paint {
+        Paint::Solid(c) => {
+            if c.a > 0.001 {
+                (rgba_hex(*c), Some(c.a))
+            } else {
+                ("none".to_string(), None)
+            }
+        }
+        Paint::Linear(g) => {
+            let g = g.sanitized();
+            if !g.is_visible() {
+                return ("none".to_string(), None);
+            }
+            let id = format!("grad-{}", *next_grad_id);
+            *next_grad_id += 1;
+            let full = norm_to_svg * opt_affine(g.transform);
+            let dx = g.end.x - g.start.x;
+            let dy = g.end.y - g.start.y;
+            let can_fold = affine_is_similarity(full).is_some()
+                || (affine_is_axis_aligned(full) && (dx.abs() < 1e-6 || dy.abs() < 1e-6));
+            if can_fold {
+                let p1 = full * Point::new(f64::from(g.start.x), f64::from(g.start.y));
+                let p2 = full * Point::new(f64::from(g.end.x), f64::from(g.end.y));
+                let _ = write!(
+                    defs,
+                    r#"    <linearGradient id="{id}" gradientUnits="userSpaceOnUse" x1="{:.4}" y1="{:.4}" x2="{:.4}" y2="{:.4}""#,
+                    p1.x, p1.y, p2.x, p2.y
+                );
+            } else {
+                let c = full.as_coeffs();
+                let _ = write!(
+                    defs,
+                    r#"    <linearGradient id="{id}" gradientUnits="userSpaceOnUse" x1="{:.4}" y1="{:.4}" x2="{:.4}" y2="{:.4}" gradientTransform="matrix({:.6} {:.6} {:.6} {:.6} {:.6} {:.6})""#,
+                    g.start.x, g.start.y, g.end.x, g.end.y, c[0], c[1], c[2], c[3], c[4], c[5]
+                );
+            }
+            write_svg_spread(defs, g.spread);
+            defs.push_str(">\n");
+            write_svg_stops(defs, &g.stops);
+            defs.push_str("    </linearGradient>\n");
+            (format!("url(#{id})"), None)
+        }
+        Paint::Radial(g) => {
+            let g = g.sanitized();
+            if !g.is_visible() {
+                return ("none".to_string(), None);
+            }
+            let id = format!("grad-{}", *next_grad_id);
+            *next_grad_id += 1;
+            let full = norm_to_svg * opt_affine(g.transform);
+            if let Some(scale) = affine_is_similarity(full) {
+                let cp = full * Point::new(f64::from(g.center.x), f64::from(g.center.y));
+                let fp = full * Point::new(f64::from(g.focal.x), f64::from(g.focal.y));
+                let r = (f64::from(g.radius) * scale).max(1e-4);
+                let fr = (f64::from(g.focal_radius) * scale).max(0.0);
+                let _ = write!(
+                    defs,
+                    r#"    <radialGradient id="{id}" gradientUnits="userSpaceOnUse" cx="{:.4}" cy="{:.4}" r="{:.4}""#,
+                    cp.x, cp.y, r
+                );
+                if (fp.x - cp.x).abs() > 1e-4 || (fp.y - cp.y).abs() > 1e-4 {
+                    let _ = write!(defs, r#" fx="{:.4}" fy="{:.4}""#, fp.x, fp.y);
+                }
+                if fr > 1e-4 {
+                    let _ = write!(defs, r#" fr="{:.4}""#, fr);
+                }
+            } else {
+                let c = full.as_coeffs();
+                let r = g.radius.max(1e-4);
+                let _ = write!(
+                    defs,
+                    r#"    <radialGradient id="{id}" gradientUnits="userSpaceOnUse" cx="{:.4}" cy="{:.4}" r="{:.4}" gradientTransform="matrix({:.6} {:.6} {:.6} {:.6} {:.6} {:.6})""#,
+                    g.center.x, g.center.y, r, c[0], c[1], c[2], c[3], c[4], c[5]
+                );
+                if (g.focal.x - g.center.x).abs() > 1e-4
+                    || (g.focal.y - g.center.y).abs() > 1e-4
+                {
+                    let _ = write!(defs, r#" fx="{:.4}" fy="{:.4}""#, g.focal.x, g.focal.y);
+                }
+                if g.focal_radius > 1e-4 {
+                    let _ = write!(defs, r#" fr="{:.4}""#, g.focal_radius);
+                }
+            }
+            write_svg_spread(defs, g.spread);
+            defs.push_str(">\n");
+            write_svg_stops(defs, &g.stops);
+            defs.push_str("    </radialGradient>\n");
+            (format!("url(#{id})"), None)
+        }
+        Paint::Conic(_) | Paint::Diamond(_) | Paint::Freeform(_) => {
+            emit_procedural_svg_pattern(paint, norm_to_svg, pattern_bounds, defs, next_grad_id)
+        }
+    }
+}
+
 fn vector_paths_to_svg_with_options(
     items: &[(VectorPath, Transform2D)],
     padding: f32,
     background: Option<Rgba>,
 ) -> SvgExportOutput {
-    let mut world_geoms: Vec<(PathData, Option<PathData>, &VectorPath)> =
+    let mut world_geoms: Vec<(PathData, Option<PathData>, Affine, &VectorPath)> =
         Vec::with_capacity(items.len());
     let mut bounds: Option<duckx_geom::Rect> = None;
 
     for (path, transform) in items {
         let affine = transform.to_affine(path.size());
+        let (pw, ph) = paint_box_size(path.size());
+        let norm_to_world = affine * Affine::scale_non_uniform(pw, ph);
         let world = path.resolved_geometry(transform.scale).transformed(affine);
         if let Some(mut b) = world.tight_bounds().or_else(|| world.control_bounds()) {
             if path.stroke_align == StrokeAlign::Center
                 && path.stroke_width > 0.0
-                && path.stroke.a > 0.001
+                && path.stroke.is_visible()
             {
                 let inflate = f64::from(path.stroke_width * 0.5);
                 b = b.inflate(inflate, inflate);
@@ -832,7 +1240,7 @@ fn vector_paths_to_svg_with_options(
         }
         let world_stroke = if path.stroke_align != StrokeAlign::Center
             && path.stroke_width > 0.0
-            && path.stroke.a > 0.001
+            && path.stroke.is_visible()
         {
             path.resolved_stroke_geometry(transform.scale)
                 .map(|g| g.transformed(affine))
@@ -847,7 +1255,7 @@ fn vector_paths_to_svg_with_options(
                 None => b,
             });
         }
-        world_geoms.push((world, world_stroke, path));
+        world_geoms.push((world, world_stroke, norm_to_world, path));
     }
 
     let pad = f64::from(if padding.is_finite() {
@@ -864,11 +1272,9 @@ fn vector_paths_to_svg_with_options(
     let h = vb.height().max(1.0);
     let shift = Affine::translate((-ox, -oy));
 
-    let mut svg = String::new();
-    let _ = writeln!(
-        svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.4} {h:.4}" width="{w:.4}" height="{h:.4}">"#
-    );
+    let mut defs = String::new();
+    let mut next_grad_id: usize = 1;
+    let mut body = String::new();
 
     if let Some(bg) = background
         && bg.a > 0.001
@@ -876,107 +1282,152 @@ fn vector_paths_to_svg_with_options(
         let bg_hex = rgba_hex(bg);
         if bg.a < 0.999 {
             let _ = writeln!(
-                svg,
+                body,
                 r#"  <rect width="100%" height="100%" fill="{bg_hex}" fill-opacity="{:.4}"/>"#,
                 bg.a
             );
         } else {
             let _ = writeln!(
-                svg,
+                body,
                 r#"  <rect width="100%" height="100%" fill="{bg_hex}"/>"#
             );
         }
     }
 
-    for (world, world_stroke, style) in world_geoms {
+    for (world, world_stroke, norm_to_world, style) in world_geoms {
         let shifted = world.transformed(shift);
         let d = shifted.to_svg_d();
         if d.is_empty() && world_stroke.is_none() {
             continue;
         }
+        let norm_to_svg = shift * norm_to_world;
+        let fill_bounds = shifted
+            .tight_bounds()
+            .or_else(|| shifted.control_bounds())
+            .unwrap_or_else(|| duckx_geom::Rect::new(0.0, 0.0, w, h));
         let fill_rule = match shifted.fill_rule {
             FillRule::EvenOdd => "evenodd",
             FillRule::NonZero => "nonzero",
         };
-        let (fill_attr, fill_opacity) = match style.fill {
-            Some(c) if c.a > 0.001 => (rgba_hex(c), Some(c.a)),
-            Some(_) => ("none".to_string(), None),
+        let (fill_attr, fill_opacity) = match style.fill.as_ref() {
+            Some(paint) => {
+                resolve_svg_paint(paint, norm_to_svg, fill_bounds, &mut defs, &mut next_grad_id)
+            }
             None => ("#4c8dff".to_string(), None),
         };
 
         if let Some(ws) = world_stroke {
             if !d.is_empty() && fill_attr != "none" {
                 let _ = write!(
-                    svg,
+                    body,
                     r#"  <path d="{d}" fill="{fill_attr}" fill-rule="{fill_rule}""#
                 );
                 if let Some(op) = fill_opacity
                     && op < 0.999
                 {
-                    let _ = write!(svg, r#" fill-opacity="{op:.4}""#);
+                    let _ = write!(body, r#" fill-opacity="{op:.4}""#);
                 }
-                svg.push_str("/>\n");
+                body.push_str("/>\n");
             }
             let ws_shifted = ws.transformed(shift);
             let stroke_d = ws_shifted.to_svg_d();
             if !stroke_d.is_empty() {
-                let stroke_hex = rgba_hex(style.stroke);
-                let stroke_fill_rule = match ws_shifted.fill_rule {
-                    FillRule::EvenOdd => "evenodd",
-                    FillRule::NonZero => "nonzero",
-                };
-                let _ = write!(
-                    svg,
-                    r#"  <path d="{stroke_d}" fill="{stroke_hex}" fill-rule="{stroke_fill_rule}""#
+                let stroke_bounds = ws_shifted
+                    .tight_bounds()
+                    .or_else(|| ws_shifted.control_bounds())
+                    .unwrap_or(fill_bounds);
+                let (stroke_attr, stroke_opacity) = resolve_svg_paint(
+                    &style.stroke,
+                    norm_to_svg,
+                    stroke_bounds,
+                    &mut defs,
+                    &mut next_grad_id,
                 );
-                if style.stroke.a < 0.999 {
-                    let _ = write!(svg, r#" fill-opacity="{:.4}""#, style.stroke.a);
+                if stroke_attr != "none" {
+                    let stroke_fill_rule = match ws_shifted.fill_rule {
+                        FillRule::EvenOdd => "evenodd",
+                        FillRule::NonZero => "nonzero",
+                    };
+                    let _ = write!(
+                        body,
+                        r#"  <path d="{stroke_d}" fill="{stroke_attr}" fill-rule="{stroke_fill_rule}""#
+                    );
+                    if let Some(op) = stroke_opacity
+                        && op < 0.999
+                    {
+                        let _ = write!(body, r#" fill-opacity="{op:.4}""#);
+                    }
+                    body.push_str("/>\n");
                 }
-                svg.push_str("/>\n");
             }
             continue;
         }
 
         let _ = write!(
-            svg,
+            body,
             r#"  <path d="{d}" fill="{fill_attr}" fill-rule="{fill_rule}""#
         );
         if let Some(op) = fill_opacity
             && op < 0.999
         {
-            let _ = write!(svg, r#" fill-opacity="{op:.4}""#);
+            let _ = write!(body, r#" fill-opacity="{op:.4}""#);
         }
-        if style.stroke_width > 0.0 && style.stroke.a > 0.001 {
-            let stroke_hex = rgba_hex(style.stroke);
-            let cap = match style.stroke_cap {
-                StrokeCap::Butt => "butt",
-                StrokeCap::Round => "round",
-                StrokeCap::Square => "square",
-            };
-            let join = match style.stroke_join {
-                StrokeJoin::Miter => "miter",
-                StrokeJoin::Round => "round",
-                StrokeJoin::Bevel => "bevel",
-            };
-            let _ = write!(
-                svg,
-                r#" stroke="{stroke_hex}" stroke-width="{:.4}" stroke-linecap="{cap}" stroke-linejoin="{join}""#,
-                style.stroke_width
+        if style.stroke_width > 0.0 && style.stroke.is_visible() {
+            let stroke_bounds = fill_bounds.inflate(
+                f64::from(style.stroke_width * 0.5),
+                f64::from(style.stroke_width * 0.5),
             );
-            if style.stroke.a < 0.999 {
-                let _ = write!(svg, r#" stroke-opacity="{:.4}""#, style.stroke.a);
-            }
-            if style.border_dashed {
+            let (stroke_attr, stroke_opacity) = resolve_svg_paint(
+                &style.stroke,
+                norm_to_svg,
+                stroke_bounds,
+                &mut defs,
+                &mut next_grad_id,
+            );
+            if stroke_attr != "none" {
+                let cap = match style.stroke_cap {
+                    StrokeCap::Butt => "butt",
+                    StrokeCap::Round => "round",
+                    StrokeCap::Square => "square",
+                };
+                let join = match style.stroke_join {
+                    StrokeJoin::Miter => "miter",
+                    StrokeJoin::Round => "round",
+                    StrokeJoin::Bevel => "bevel",
+                };
                 let _ = write!(
-                    svg,
-                    r#" stroke-dasharray="{:.4} {:.4}""#,
-                    style.border_dash_length, style.border_dash_gap
+                    body,
+                    r#" stroke="{stroke_attr}" stroke-width="{:.4}" stroke-linecap="{cap}" stroke-linejoin="{join}""#,
+                    style.stroke_width
                 );
+                if let Some(op) = stroke_opacity
+                    && op < 0.999
+                {
+                    let _ = write!(body, r#" stroke-opacity="{op:.4}""#);
+                }
+                if style.border_dashed {
+                    let _ = write!(
+                        body,
+                        r#" stroke-dasharray="{:.4} {:.4}""#,
+                        style.border_dash_length, style.border_dash_gap
+                    );
+                }
             }
         }
-        svg.push_str("/>\n");
+        body.push_str("/>\n");
     }
 
+    let mut svg = String::new();
+    let _ = writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.4} {h:.4}" width="{w:.4}" height="{h:.4}">"#
+    );
+    if !defs.is_empty() {
+        svg.push_str("  <defs>\n");
+        svg.push_str(&defs);
+        svg.push_str("  </defs>\n");
+    }
+    svg.push_str(&body);
     svg.push_str("</svg>\n");
     SvgExportOutput {
         svg,
@@ -1265,7 +1716,7 @@ mod tests {
         assert!((donut.size().x - 160.0).abs() < 1e-3);
 
         let (_, circle, _) = &imported.items[2];
-        assert_eq!(circle.fill, Some(Rgba::TRANSPARENT));
+        assert_eq!(circle.fill, Some(duckx_core::Paint::TRANSPARENT));
         assert!((circle.stroke_width - 8.0).abs() < 1e-2);
 
         let (_, quad_arc, _) = &imported.items[3];
@@ -1301,11 +1752,135 @@ mod tests {
         assert_eq!(imported.items.len(), 1);
         assert!(imported.skipped.iter().any(|s| s.contains("clipPath")));
         assert!(
-            imported
+            !imported
                 .skipped
                 .iter()
                 .any(|s| s.contains("linearGradient"))
         );
+        assert!(matches!(imported.items[0].1.fill, Some(Paint::Linear(_))));
+    }
+
+    #[test]
+    fn svg_gradients_import_export_round_trip_and_match_resvg_pixels() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80">
+            <defs>
+                <linearGradient id="lin" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stop-color="#ff0000"/>
+                    <stop offset="50%" stop-color="#00ff00"/>
+                    <stop offset="100%" stop-color="#0000ff"/>
+                </linearGradient>
+                <radialGradient id="rad" cx="50%" cy="50%" r="50%" fx="30%" fy="30%" spreadMethod="reflect">
+                    <stop offset="0%" stop-color="#ffff00"/>
+                    <stop offset="100%" stop-color="#0044ff"/>
+                </radialGradient>
+                <linearGradient id="stk" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="120" y2="80">
+                    <stop offset="0%" stop-color="#ff00ff"/>
+                    <stop offset="100%" stop-color="#00ffff"/>
+                </linearGradient>
+            </defs>
+            <rect x="0" y="0" width="60" height="80" fill="url(#lin)" stroke="url(#stk)" stroke-width="6"/>
+            <ellipse cx="90" cy="40" rx="28" ry="36" fill="url(#rad)"/>
+        </svg>"##;
+
+        let imported = svg_to_vector(svg, 120.0, 80.0, None).unwrap();
+        assert!(imported.skipped.is_empty(), "skipped={:?}", imported.skipped);
+        assert_eq!(imported.items.len(), 2);
+        assert!(matches!(imported.items[0].1.fill, Some(Paint::Linear(_))));
+        assert!(matches!(imported.items[0].1.stroke, Paint::Linear(_)));
+        let Some(Paint::Radial(ref rad)) = imported.items[1].1.fill else {
+            panic!("expected radial gradient fill on ellipse");
+        };
+        assert_eq!(rad.spread, GradientSpread::Reflect);
+
+        // Export -> check <defs> + gradients -> re-import
+        let pairs: Vec<(VectorPath, Transform2D)> = imported
+            .items
+            .iter()
+            .map(|(_, p, t)| (p.clone(), *t))
+            .collect();
+        let exported = vector_paths_to_svg(&pairs);
+        assert!(exported.contains("<defs>"));
+        assert!(exported.contains("<linearGradient"));
+        assert!(exported.contains("<radialGradient"));
+        assert!(exported.contains("spreadMethod=\"reflect\""));
+        let reimported = svg_to_vector(exported.as_bytes(), 120.0, 80.0, None).unwrap();
+        assert_eq!(reimported.items.len(), 2);
+        assert!(matches!(reimported.items[0].1.fill, Some(Paint::Linear(_))));
+        assert!(matches!(reimported.items[1].1.fill, Some(Paint::Radial(_))));
+
+        // Pixel parity: resvg direct raster vs svg_to_vector -> rasterize_items_exact
+        let tree = parse_svg_tree(svg).unwrap();
+        let (rw, rh, resvg_bgra) = rasterize_svg_bgra(&tree, 120.0, 80.0, 0.0, None, 256).unwrap();
+        assert_eq!((rw, rh), (120, 80));
+
+        let items: Vec<crate::rasterize::RasterItem> = imported
+            .items
+            .into_iter()
+            .map(|(_, path, transform)| crate::rasterize::RasterItem {
+                transform,
+                kind: crate::rasterize::RasterItemKind::Path {
+                    path,
+                    fallback_fill: Rgba::BLACK,
+                },
+            })
+            .collect();
+        let path_img = crate::rasterize::rasterize_items_exact(
+            &items,
+            duckx_core::Aabb {
+                min: Vec2::ZERO,
+                max: Vec2::new(120.0, 80.0),
+            },
+            120,
+            80,
+            &[],
+        )
+        .unwrap();
+
+        for (x, y) in [(12, 12), (30, 40), (48, 66), (82, 30), (90, 40), (105, 55)] {
+            let i = (y * 120 + x) * 4;
+            let [rb, rg, rr, ra] = [
+                resvg_bgra[i],
+                resvg_bgra[i + 1],
+                resvg_bgra[i + 2],
+                resvg_bgra[i + 3],
+            ];
+            let p = [
+                path_img.rgba[i],
+                path_img.rgba[i + 1],
+                path_img.rgba[i + 2],
+                path_img.rgba[i + 3],
+            ];
+            let dr = (rr as i32 - p[0] as i32).abs();
+            let dg = (rg as i32 - p[1] as i32).abs();
+            let db = (rb as i32 - p[2] as i32).abs();
+            let da = (ra as i32 - p[3] as i32).abs();
+            assert!(
+                dr <= 5 && dg <= 5 && db <= 5 && da <= 5,
+                "pixel ({x},{y}) mismatch: resvg=[{rr},{rg},{rb},{ra}] path={p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_degenerate_gradients_fall_back_to_solid() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+            <defs>
+                <linearGradient id="zero" x1="0.5" y1="0.5" x2="0.5" y2="0.5">
+                    <stop offset="0" stop-color="#ff0000"/>
+                    <stop offset="1" stop-color="#0000ff"/>
+                </linearGradient>
+                <linearGradient id="one">
+                    <stop offset="0.5" stop-color="#00ff00"/>
+                </linearGradient>
+            </defs>
+            <rect x="0" y="0" width="20" height="40" fill="url(#zero)"/>
+            <rect x="20" y="0" width="20" height="40" fill="url(#one)"/>
+        </svg>"##;
+
+        let imported = svg_to_vector(svg, 40.0, 40.0, None).unwrap();
+        assert_eq!(imported.items.len(), 2);
+        assert!(matches!(imported.items[0].1.fill, Some(Paint::Solid(_))));
+        assert!(matches!(imported.items[1].1.fill, Some(Paint::Solid(_))));
     }
 
     #[test]
@@ -1329,8 +1904,8 @@ mod tests {
     #[test]
     fn vector_paths_to_svg_exports_inner_and_outer_strokes_as_outlined_paths() {
         let mut inner_rect = VectorPath::rectangle(100.0, 40.0, 0.0);
-        inner_rect.fill = Some(Rgba::new(0.0, 0.5, 1.0, 1.0));
-        inner_rect.stroke = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        inner_rect.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.0, 0.5, 1.0, 1.0)));
+        inner_rect.stroke = duckx_core::Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0));
         inner_rect.stroke_width = 6.0;
         inner_rect.stroke_align = StrokeAlign::Inner;
 
@@ -1340,8 +1915,8 @@ mod tests {
         assert!(!inner_svg.contains("stroke="));
 
         let mut outer_rect = VectorPath::rectangle(100.0, 40.0, 0.0);
-        outer_rect.fill = Some(Rgba::TRANSPARENT);
-        outer_rect.stroke = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        outer_rect.fill = Some(duckx_core::Paint::TRANSPARENT);
+        outer_rect.stroke = duckx_core::Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0));
         outer_rect.stroke_width = 8.0;
         outer_rect.stroke_align = StrokeAlign::Outer;
 
@@ -1408,7 +1983,7 @@ mod tests {
             )
             .unwrap();
         let mut child_path = VectorPath::rectangle(30.0, 30.0, 0.0);
-        child_path.fill = Some(Rgba::new(0.0, 1.0, 0.0, 1.0));
+        child_path.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.0, 1.0, 0.0, 1.0)));
         let _child = doc
             .add_path(
                 "Child",
@@ -1478,5 +2053,68 @@ mod tests {
             .unwrap();
         assert!(!can_export_objects_to_svg(&doc, &[text_id]));
         assert!(export_document_objects_to_svg(&doc, &[text_id], 0.0, None).is_err());
+    }
+
+    #[test]
+    fn procedural_gradients_export_as_svg_pattern_and_render_via_resvg() {
+        let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let green = Rgba::new(0.0, 1.0, 0.0, 1.0);
+        let blue = Rgba::new(0.0, 0.0, 1.0, 1.0);
+
+        let mut p_conic = VectorPath::rectangle(60.0, 60.0, 0.0);
+        p_conic.fill = Some(Paint::Conic(duckx_core::ConicGradient::centered(
+            0.0,
+            vec![
+                GradientStop::new(0.0, red),
+                GradientStop::new(0.5, blue),
+                GradientStop::new(1.0, red),
+            ],
+        )));
+        let mut p_diamond = VectorPath::rectangle(60.0, 60.0, 0.0);
+        p_diamond.fill = Some(Paint::Diamond(duckx_core::DiamondGradient::centered(vec![
+            GradientStop::new(0.0, green),
+            GradientStop::new(1.0, blue),
+        ])));
+        let mut p_free = VectorPath::rectangle(60.0, 60.0, 0.0);
+        p_free.fill = Some(Paint::Freeform(duckx_core::FreeformGradient::new(vec![
+            duckx_core::FreeformPoint::new(Vec2::new(0.15, 0.5), red),
+            duckx_core::FreeformPoint::new(Vec2::new(0.85, 0.5), blue),
+        ])));
+
+        let svg = vector_paths_to_svg(&[
+            (p_conic, Transform2D::IDENTITY),
+            (
+                p_diamond,
+                Transform2D {
+                    translation: Vec2::new(70.0, 0.0),
+                    ..Transform2D::IDENTITY
+                },
+            ),
+            (
+                p_free,
+                Transform2D {
+                    translation: Vec2::new(140.0, 0.0),
+                    ..Transform2D::IDENTITY
+                },
+            ),
+        ]);
+        assert!(svg.contains("<pattern "), "{svg}");
+        assert!(svg.contains("data:image/png;base64,"), "{svg}");
+
+        let tree = parse_svg_tree(svg.as_bytes()).expect("resvg parses exported pattern SVG");
+        let (rw, rh, bgra) = rasterize_svg_bgra(&tree, 200.0, 60.0, 0.0, None, 256).unwrap();
+        assert_eq!((rw, rh), (200, 60));
+        // Diamond center at x=100, y=30 should be green.
+        let d_center = (30 * 200 + 100) * 4;
+        assert!(
+            bgra[d_center + 1] > 200 && bgra[d_center + 2] < 40,
+            "diamond center via resvg: {:?}",
+            &bgra[d_center..d_center + 4]
+        );
+        // Freeform left/right should be red / blue.
+        let f_left = (30 * 200 + 149) * 4;
+        let f_right = (30 * 200 + 191) * 4;
+        assert!(bgra[f_left + 2] > 200, "freeform left via resvg");
+        assert!(bgra[f_right] > 200, "freeform right via resvg");
     }
 }

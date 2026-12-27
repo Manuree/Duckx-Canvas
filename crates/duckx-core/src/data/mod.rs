@@ -20,6 +20,7 @@ mod nodes;
 mod noise;
 mod object;
 pub(crate) use object::new_object_key;
+mod paint;
 mod payload;
 mod photo_nodes;
 mod plugin_object;
@@ -109,6 +110,10 @@ pub use noise::{
     WorleyFeature,
 };
 pub use object::Object;
+pub use paint::{
+    ConicGradient, DiamondGradient, FreeformGradient, FreeformPoint, GradientSpread, GradientStop,
+    LinearGradient, MAX_FREEFORM_POINTS, MIN_FREEFORM_POINTS, Paint, RadialGradient,
+};
 pub use payload::{
     AnimatedImage, DimensionAxes, Draw, DrawStroke, Image, Line, PathPoint, Payload, PipState,
     Placeholder, ResizeMode, Rgba, Svg, Text, TextAlign, TextRunStyle, TextSpan, VectorPath,

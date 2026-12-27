@@ -226,6 +226,38 @@ impl Editor {
                             is_gradient: true,
                             gradient: linear_to_blank_gradient(&grad),
                         },
+                        ColorFill::RadialGradient(rad) => NodeParams::Color {
+                            r,
+                            g,
+                            b,
+                            a,
+                            is_gradient: true,
+                            gradient: linear_to_blank_gradient(&rad.to_linear(90.0)),
+                        },
+                        ColorFill::ConicGradient(c) => NodeParams::Color {
+                            r,
+                            g,
+                            b,
+                            a,
+                            is_gradient: true,
+                            gradient: linear_to_blank_gradient(&c.to_linear(90.0)),
+                        },
+                        ColorFill::DiamondGradient(d) => NodeParams::Color {
+                            r,
+                            g,
+                            b,
+                            a,
+                            is_gradient: true,
+                            gradient: linear_to_blank_gradient(&d.to_linear(90.0)),
+                        },
+                        ColorFill::FreeformGradient(f) => NodeParams::Color {
+                            r,
+                            g,
+                            b,
+                            a,
+                            is_gradient: true,
+                            gradient: linear_to_blank_gradient(&f.to_linear(90.0)),
+                        },
                     };
                     v.update(cx, |this, cx| {
                         this.set_node_params(obj_id, params, true, cx);

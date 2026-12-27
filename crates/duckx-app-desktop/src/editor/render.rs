@@ -145,6 +145,8 @@ impl Render for Editor {
             self.custom_svg
                 .canvas_cache
                 .retain_live(window, &live_svg_assets);
+            self.gradient_path_cache
+                .retain_live(window, self.session.document());
             self.render_sync.last_epoch = (!modal_structure_dirty).then_some(doc_epoch);
         }
         let decoding = self.images.sync(
@@ -235,6 +237,8 @@ impl Render for Editor {
                 image_loading_map.insert(asset, progress);
             }
         }
+        self.custom_svg.canvas_cache.begin_frame(zoom_settling);
+        self.gradient_path_cache.begin_frame(zoom_settling);
         let doc_view = DocumentViewState {
             editing_body: self.inline_edit.target.and_then(EditTarget::body_object_id),
             editing_filename: self
@@ -299,8 +303,9 @@ impl Render for Editor {
             defer_text_engine_init: !duckx_render::is_text_engine_ready(),
             hidden_objects: (!self.live_bridge.pending_reveal.is_empty())
                 .then_some(&self.live_bridge.pending_reveal),
+            gradient_path_cache: Some(&mut self.gradient_path_cache),
+            scale_factor: window.scale_factor(),
         };
-        self.custom_svg.canvas_cache.begin_frame(zoom_settling);
         let images = &mut self.images;
         let custom_svg_cache = &mut self.custom_svg.canvas_cache;
         let session = &self.session;
@@ -328,11 +333,14 @@ impl Render for Editor {
             Some((&mut self.text_outline_cache, bundled_fonts)),
         );
         self.custom_svg.canvas_cache.flush_drops(window);
+        self.gradient_path_cache.flush_drops(window);
         let has_deferred_svg = !zoom_settling && self.custom_svg.canvas_cache.has_deferred();
+        let has_deferred_grad = !zoom_settling && self.gradient_path_cache.has_deferred();
         if matches!(
             self.session.context().mode(),
             EditorMode::EditPath | EditorMode::EditAscii | EditorMode::EditComicGrid
-        ) {
+        ) || self.active_gradient_target().is_some()
+        {
             selections.clear();
         }
         self.push_flow_chrome(&mut shapes);
@@ -348,6 +356,7 @@ impl Render for Editor {
         if decoding
             || decoding_anim
             || has_deferred_svg
+            || has_deferred_grad
             || self.tasks.has_running()
             || self.tasks.has_expiring()
         {
@@ -1018,6 +1027,9 @@ impl Render for Editor {
         }
         if let Some(guides) = self.snap_guide_layer(&theme) {
             stage_layers.push(guides);
+        }
+        if let Some(grad_handles) = self.gradient_handles_stage_layer(&theme) {
+            stage_layers.push(grad_handles);
         }
         if let Some(extra) = extra_stage_overlay {
             stage_layers.push(extra);

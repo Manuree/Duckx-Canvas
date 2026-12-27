@@ -1170,6 +1170,26 @@ impl Editor {
                                             (r, g, b),
                                             linear_to_blank_gradient(&next),
                                         ),
+                                        ColorFill::RadialGradient(next) => (
+                                            BlankBackground::Gradient,
+                                            (r, g, b),
+                                            linear_to_blank_gradient(&next.to_linear(90.0)),
+                                        ),
+                                        ColorFill::ConicGradient(next) => (
+                                            BlankBackground::Gradient,
+                                            (r, g, b),
+                                            linear_to_blank_gradient(&next.to_linear(90.0)),
+                                        ),
+                                        ColorFill::DiamondGradient(next) => (
+                                            BlankBackground::Gradient,
+                                            (r, g, b),
+                                            linear_to_blank_gradient(&next.to_linear(90.0)),
+                                        ),
+                                        ColorFill::FreeformGradient(next) => (
+                                            BlankBackground::Gradient,
+                                            (r, g, b),
+                                            linear_to_blank_gradient(&next.to_linear(90.0)),
+                                        ),
                                     };
                                     view.update(cx, |this, cx| {
                                         this.set_node_params(

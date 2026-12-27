@@ -86,6 +86,17 @@ pub fn canonical_kind_name(kind: &str) -> &str {
     }
 }
 
+fn is_solid_rgba_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    !map.is_empty() && map.keys().all(|k| matches!(k.as_str(), "r" | "g" | "b" | "a"))
+}
+
+fn is_gradient_paint_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    matches!(
+        map.get("kind").and_then(|v| v.as_str()),
+        Some("linear" | "radial" | "conic" | "diamond" | "freeform")
+    )
+}
+
 /// Recursively merges `patch` into `base` (RFC 7396-like for objects, preserving `null`
 /// on keys so optional serde fields clear to `None`).
 pub fn json_merge_patch(base: &mut serde_json::Value, patch: serde_json::Value) {
@@ -93,6 +104,19 @@ pub fn json_merge_patch(base: &mut serde_json::Value, patch: serde_json::Value) 
         (serde_json::Value::Object(base_map), serde_json::Value::Object(patch_map)) => {
             if let (Some(bt), Some(pt)) = (base_map.get("type"), patch_map.get("type"))
                 && bt != pt
+            {
+                *base_map = patch_map;
+                return;
+            }
+            if is_gradient_paint_object(base_map)
+                && is_gradient_paint_object(&patch_map)
+                && base_map.get("kind") != patch_map.get("kind")
+            {
+                *base_map = patch_map;
+                return;
+            }
+            if (is_solid_rgba_object(base_map) && is_gradient_paint_object(&patch_map))
+                || (is_gradient_paint_object(base_map) && is_solid_rgba_object(&patch_map))
             {
                 *base_map = patch_map;
                 return;
@@ -1590,6 +1614,93 @@ mod tests {
             snap["document"]["items"][0]["key"].as_str(),
             Some(key.as_str())
         );
+    }
+
+    #[test]
+    fn path_paint_transitions_via_schema_merge_patch() {
+        let doc = Document::new();
+        let payload = payload_from_kind_and_json(
+            "path",
+            serde_json::json!({
+                "fill": {
+                    "kind": "linear",
+                    "start": [0.0, 0.5],
+                    "end": [1.0, 0.5],
+                    "stops": [
+                        { "offset": 0.0, "color": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 } },
+                        { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 } }
+                    ]
+                },
+                "stroke": {
+                    "kind": "radial",
+                    "center": [0.5, 0.5],
+                    "radius": 0.5,
+                    "stops": [
+                        { "offset": 0.0, "color": { "r": 0.0, "g": 1.0, "b": 0.0, "a": 1.0 } },
+                        { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 } }
+                    ]
+                }
+            }),
+            &doc,
+        )
+        .expect("create gradient path");
+
+        // Partial update within linear variant keeps existing stops/coords.
+        let p_reflect = patch_existing_payload(
+            &payload,
+            serde_json::json!({ "fill": { "spread": "reflect" } }),
+            &doc,
+        )
+        .expect("partial linear spread patch");
+        let Payload::Path(ref path) = p_reflect else {
+            panic!("expected path");
+        };
+        let Some(crate::Paint::Linear(ref lg)) = path.fill else {
+            panic!("expected linear gradient");
+        };
+        assert_eq!(lg.spread, crate::GradientSpread::Reflect);
+
+        // Transition linear -> radial without leaking linear-only fields.
+        let p_radial = patch_existing_payload(
+            &p_reflect,
+            serde_json::json!({
+                "fill": {
+                    "kind": "radial",
+                    "center": [0.5, 0.5],
+                    "radius": 0.6,
+                    "stops": [
+                        { "offset": 0.0, "color": { "r": 1.0, "g": 1.0, "b": 0.0, "a": 1.0 } },
+                        { "offset": 1.0, "color": { "r": 1.0, "g": 0.0, "b": 1.0, "a": 1.0 } }
+                    ]
+                }
+            }),
+            &doc,
+        )
+        .expect("linear -> radial");
+        assert!(matches!(
+            p_radial,
+            Payload::Path(ref p) if matches!(p.fill, Some(crate::Paint::Radial(_)))
+        ));
+
+        // Transition radial -> solid -> null.
+        let p_solid = patch_existing_payload(
+            &p_radial,
+            serde_json::json!({ "fill": { "r": 0.2, "g": 0.3, "b": 0.4, "a": 1.0 } }),
+            &doc,
+        )
+        .expect("radial -> solid");
+        assert!(matches!(
+            p_solid,
+            Payload::Path(ref p) if matches!(p.fill, Some(crate::Paint::Solid(_)))
+        ));
+
+        let p_none = patch_existing_payload(
+            &p_solid,
+            serde_json::json!({ "fill": null }),
+            &doc,
+        )
+        .expect("solid -> null");
+        assert!(matches!(p_none, Payload::Path(ref p) if p.fill.is_none()));
     }
 }
 

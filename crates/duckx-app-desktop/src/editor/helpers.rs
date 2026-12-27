@@ -1011,8 +1011,12 @@ pub(super) fn styled_path_shape(
 ) -> CanvasShape {
     let zoom = viewport.zoom();
     let mut shape = placed_outline_shape(id, transform, path, pivot, viewport);
-    shape.fill = path.fill.map(ui_color).unwrap_or(fallback_fill);
-    shape.stroke = ui_color(path.stroke);
+    shape.fill = path
+        .fill
+        .as_ref()
+        .map(|p| ui_color(p.representative_rgba()))
+        .unwrap_or(fallback_fill);
+    shape.stroke = ui_color(path.stroke.representative_rgba());
     shape.stroke_width = px((path.stroke_width * zoom).max(0.0));
     shape.stroke_dashed = path.border_dashed;
     shape.dash_length = px((path.border_dash_length * zoom).max(0.0));

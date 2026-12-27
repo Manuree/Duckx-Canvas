@@ -4275,6 +4275,51 @@ mod tests {
         assert!((outlined.size().x - 116.0).abs() < 0.25);
         assert!((outlined.size().y - 56.0).abs() < 0.25);
 
+        // Filled + stroked path keeps its fill and emits "<Name> Stroke" immediately above it.
+        let filled_cmds = dir.join("filled_outline.json");
+        std::fs::write(
+            &filled_cmds,
+            r#"[
+                {
+                    "cmd": "add_rect",
+                    "name": "FilledCard",
+                    "x": 0.0,
+                    "y": 100.0,
+                    "width": 100.0,
+                    "height": 40.0,
+                    "fill": { "r": 0.1, "g": 0.6, "b": 0.9, "a": 1.0 },
+                    "stroke": { "r": 1.0, "g": 0.4, "b": 0.2, "a": 1.0 },
+                    "stroke_width": 8.0,
+                    "as": "card"
+                },
+                { "cmd": "outline_stroke", "keys": ["$card"] }
+            ]"#,
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            filled_cmds.display().to_string(),
+            "--out".into(),
+            doc_path.display().to_string(),
+        ])
+        .unwrap();
+        let loaded2 = load_package_from_path(&doc_path).unwrap().document;
+        let card_id = loaded2.objects_by_name("FilledCard")[0];
+        let stroke_id = loaded2.objects_by_name("FilledCard Stroke")[0];
+        let duckx_core::Payload::Path(card_path) = loaded2.object_payload(card_id).unwrap() else {
+            panic!("expected fill path");
+        };
+        let duckx_core::Payload::Path(stroke_path) = loaded2.object_payload(stroke_id).unwrap()
+        else {
+            panic!("expected stroke path");
+        };
+        assert!(card_path.has_visible_fill());
+        assert_eq!(card_path.stroke_width, 0.0);
+        assert!(stroke_path.has_visible_fill());
+        assert!(stroke_path.size().x > 100.0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6204,6 +6249,357 @@ def main(addon: duckx.Addon):
         assert!(map_txt.contains("grid 48x16"), "{map_txt}");
         assert!(map_txt.contains("legend:"), "{map_txt}");
         assert!(map_txt.contains("overlaps:"), "{map_txt}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_exec_and_patch_gradient_paths_round_trip() {
+        let dir = std::env::temp_dir().join(format!("duckx-cli-gradients-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("grad.duckx");
+        let cmds_path = dir.join("cmds.json");
+
+        std::fs::write(
+            &cmds_path,
+            serde_json::to_vec(&serde_json::json!([
+                {
+                    "cmd": "add_rect",
+                    "name": "LinearRect",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "width": 120.0,
+                    "height": 80.0,
+                    "fill": {
+                        "kind": "linear",
+                        "start": [0.0, 0.5],
+                        "end": [1.0, 0.5],
+                        "spread": "reflect",
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 } }
+                        ]
+                    }
+                },
+                {
+                    "cmd": "add_ellipse",
+                    "name": "RadialEllipse",
+                    "x": 160.0,
+                    "y": 0.0,
+                    "width": 100.0,
+                    "height": 100.0,
+                    "fill": {
+                        "kind": "radial",
+                        "center": [0.5, 0.5],
+                        "radius": 0.5,
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 1.0, "g": 1.0, "b": 0.0, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 0.0, "g": 0.5, "b": 1.0, "a": 1.0 } }
+                        ]
+                    },
+                    "stroke": {
+                        "kind": "linear",
+                        "start": [0.0, 0.0],
+                        "end": [1.0, 1.0],
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 0.0, "g": 1.0, "b": 0.0, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 1.0, "g": 0.0, "b": 1.0, "a": 1.0 } }
+                        ]
+                    },
+                    "stroke_width": 4.0
+                },
+                {
+                    "cmd": "add_polygon",
+                    "name": "Poly",
+                    "sides": 5,
+                    "x": 300.0,
+                    "y": 0.0,
+                    "width": 80.0,
+                    "height": 80.0,
+                    "fill": { "r": 0.2, "g": 0.3, "b": 0.4, "a": 1.0 },
+                    "as": "poly"
+                },
+                {
+                    "cmd": "patch_object",
+                    "key": "$poly",
+                    "patch": {
+                        "fill": {
+                            "kind": "linear",
+                            "start": [0.0, 0.0],
+                            "end": [1.0, 0.0],
+                            "stops": [
+                                { "offset": 0.0, "color": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 } },
+                                { "offset": 1.0, "color": { "r": 0.0, "g": 1.0, "b": 0.0, "a": 1.0 } }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "cmd": "patch_object",
+                    "key": "$poly",
+                    "patch": {
+                        "fill": {
+                            "kind": "radial",
+                            "center": [0.5, 0.5],
+                            "radius": 0.5,
+                            "stops": [
+                                { "offset": 0.0, "color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 } },
+                                { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 } }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "cmd": "patch_object",
+                    "key": "$poly",
+                    "patch": {
+                        "fill": { "r": 0.5, "g": 0.5, "b": 0.5, "a": 1.0 }
+                    }
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--create".into(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--atomic".into(),
+        ])
+        .unwrap();
+
+        let inspect_json = run_args(&[
+            "inspect".into(),
+            doc_path.display().to_string(),
+            "--full".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&inspect_json).unwrap();
+        let items = val["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+
+        let rect = items.iter().find(|i| i["name"] == "LinearRect").unwrap();
+        assert_eq!(rect["data"]["fill"]["kind"], "linear");
+        assert_eq!(rect["data"]["fill"]["spread"], "reflect");
+        assert_eq!(rect["data"]["fill"]["stops"].as_array().unwrap().len(), 2);
+
+        let ellipse = items.iter().find(|i| i["name"] == "RadialEllipse").unwrap();
+        assert_eq!(ellipse["data"]["fill"]["kind"], "radial");
+        assert_eq!(ellipse["data"]["stroke"]["kind"], "linear");
+
+        let poly = items.iter().find(|i| i["name"] == "Poly").unwrap();
+        assert_eq!(poly["data"]["fill"]["r"], 0.5);
+
+        let schema_json = run_args(&[
+            "schema".into(),
+            "--kind".into(),
+            "path".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let schema_val: serde_json::Value = serde_json::from_str(&schema_json).unwrap();
+        assert!(schema_val["paint_formats"]["solid"].is_object());
+        assert_eq!(schema_val["paint_formats"]["linear"]["kind"], "linear");
+        assert_eq!(schema_val["paint_formats"]["radial"]["kind"], "radial");
+        assert_eq!(schema_val["paint_formats"]["conic"]["kind"], "conic");
+        assert_eq!(schema_val["paint_formats"]["diamond"]["kind"], "diamond");
+        assert_eq!(schema_val["paint_formats"]["freeform"]["kind"], "freeform");
+
+        // Conic, Diamond, and Freeform exec + inspect round-trip.
+        let proc_cmds = dir.join("proc_cmds.json");
+        std::fs::write(
+            &proc_cmds,
+            serde_json::to_vec(&serde_json::json!([
+                {
+                    "cmd": "add_rect",
+                    "name": "ConicBox",
+                    "x": 0.0,
+                    "y": 120.0,
+                    "width": 80.0,
+                    "height": 80.0,
+                    "fill": {
+                        "kind": "conic",
+                        "center": [0.5, 0.5],
+                        "angle": 30.0,
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 } }
+                        ]
+                    }
+                },
+                {
+                    "cmd": "add_rect",
+                    "name": "DiamondBox",
+                    "x": 100.0,
+                    "y": 120.0,
+                    "width": 80.0,
+                    "height": 80.0,
+                    "fill": {
+                        "kind": "diamond",
+                        "center": [0.5, 0.5],
+                        "radius": 0.5,
+                        "angle": 15.0,
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 } }
+                        ]
+                    }
+                },
+                {
+                    "cmd": "add_rect",
+                    "name": "FreeformBox",
+                    "x": 200.0,
+                    "y": 120.0,
+                    "width": 80.0,
+                    "height": 80.0,
+                    "fill": {
+                        "kind": "freeform",
+                        "points": [
+                            { "pos": [0.2, 0.2], "color": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 }, "spread": 1.2 },
+                            { "pos": [0.8, 0.8], "color": { "r": 0.0, "g": 1.0, "b": 0.0, "a": 1.0 } }
+                        ]
+                    }
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--commands".into(),
+            proc_cmds.display().to_string(),
+            "--atomic".into(),
+        ])
+        .unwrap();
+        let inspect2 = run_args(&[
+            "inspect".into(),
+            doc_path.display().to_string(),
+            "--full".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let val2: serde_json::Value = serde_json::from_str(&inspect2).unwrap();
+        let items2 = val2["items"].as_array().unwrap();
+        assert_eq!(
+            items2.iter().find(|i| i["name"] == "ConicBox").unwrap()["data"]["fill"]["kind"],
+            "conic"
+        );
+        assert_eq!(
+            items2.iter().find(|i| i["name"] == "DiamondBox").unwrap()["data"]["fill"]["kind"],
+            "diamond"
+        );
+        assert_eq!(
+            items2.iter().find(|i| i["name"] == "FreeformBox").unwrap()["data"]["fill"]["kind"],
+            "freeform"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cli_export_gradient_paths_to_svg_and_png() {
+        let dir =
+            std::env::temp_dir().join(format!("duckx-cli-grad-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("grad_export.duckx");
+        let cmds_path = dir.join("cmds.json");
+        let svg_path = dir.join("out.svg");
+        let png_path = dir.join("out.png");
+
+        std::fs::write(
+            &cmds_path,
+            serde_json::to_vec(&serde_json::json!([
+                {
+                    "cmd": "add_rect",
+                    "name": "LinearRect",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "width": 100.0,
+                    "height": 60.0,
+                    "fill": {
+                        "kind": "linear",
+                        "start": [0.0, 0.5],
+                        "end": [1.0, 0.5],
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 } }
+                        ]
+                    }
+                },
+                {
+                    "cmd": "add_ellipse",
+                    "name": "RadialEllipse",
+                    "x": 120.0,
+                    "y": 0.0,
+                    "width": 60.0,
+                    "height": 60.0,
+                    "fill": {
+                        "kind": "radial",
+                        "center": [0.5, 0.5],
+                        "radius": 0.5,
+                        "stops": [
+                            { "offset": 0.0, "color": { "r": 0.0, "g": 1.0, "b": 0.0, "a": 1.0 } },
+                            { "offset": 1.0, "color": { "r": 1.0, "g": 1.0, "b": 0.0, "a": 1.0 } }
+                        ]
+                    }
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        run_args(&[
+            "exec".into(),
+            doc_path.display().to_string(),
+            "--create".into(),
+            "--commands".into(),
+            cmds_path.display().to_string(),
+            "--atomic".into(),
+        ])
+        .unwrap();
+
+        run_args(&[
+            "export".into(),
+            doc_path.display().to_string(),
+            "--out".into(),
+            svg_path.display().to_string(),
+            "--out".into(),
+            png_path.display().to_string(),
+            "--scale".into(),
+            "1".into(),
+            "--padding".into(),
+            "0".into(),
+        ])
+        .unwrap();
+
+        let svg_text = std::fs::read_to_string(&svg_path).unwrap();
+        assert!(svg_text.contains("<defs>"), "{svg_text}");
+        assert!(svg_text.contains("<linearGradient"), "{svg_text}");
+        assert!(svg_text.contains("<radialGradient"), "{svg_text}");
+
+        let png_bytes = std::fs::read(&png_path).unwrap();
+        let img = duckx_render::decode_image_bytes(&png_bytes).expect("decode exported png");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * img.width + x) * 4) as usize;
+            [
+                img.rgba[idx],
+                img.rgba[idx + 1],
+                img.rgba[idx + 2],
+                img.rgba[idx + 3],
+            ]
+        };
+        let left = px(4, 30);
+        let right = px(95, 30);
+        assert!(left[0] > 200 && left[2] < 40, "expected red left, got {left:?}");
+        assert!(right[2] > 200 && right[0] < 40, "expected blue right, got {right:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

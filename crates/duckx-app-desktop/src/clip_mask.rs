@@ -571,7 +571,7 @@ mod tests {
         };
 
         let mut rect = VectorPath::rectangle(100.0, 100.0, 0.0);
-        rect.fill = Some(Rgba::new(1.0, 0.0, 0.0, 1.0));
+        rect.fill = Some(duckx_core::Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0)));
         let mask_path = VectorPath::rectangle(40.0, 40.0, 0.0).geometry;
 
         let mut pool = ClipBakePool::new();

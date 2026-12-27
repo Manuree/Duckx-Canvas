@@ -18,6 +18,7 @@ mod emoji_ui;
 mod flip;
 mod flow;
 mod focus;
+pub(crate) mod gradient_edit;
 mod frame;
 mod frame_sync;
 pub(crate) mod group_layers;
@@ -1210,6 +1211,7 @@ pub struct Editor {
     pub(crate) copy_files: CopyFilesRuntime,
     pub(crate) nodes: nodes::NodeRuntimeState,
     pub(crate) flow: flow::FlowEditState,
+    pub(crate) gradient_edit: gradient_edit::GradientEditState,
     pub(crate) place_search: place_search::PlaceSearchUi,
     /// Drag-in confirmation. Overlap alone never parents an object.
     /// Bumped when a frame-join question is superseded, so a late OS answer is ignored.
@@ -1219,6 +1221,7 @@ pub struct Editor {
     quick_look: Option<ObjectId>,
     asset_focus: Option<focus::AssetPanelFocus>,
     path_cache: PathGeometryCache,
+    gradient_path_cache: crate::gradient_path_cache::GradientPathCanvasCache,
     text_outline_cache: TextOutlineCache,
     /// A Windows cursor poll is already running for the current left-button drag.
     drag_poll: bool,
@@ -1304,12 +1307,14 @@ impl Editor {
             copy_files: CopyFilesRuntime::new(),
             nodes,
             flow: flow::FlowEditState::new(cx.focus_handle(), cx.focus_handle()),
+            gradient_edit: gradient_edit::GradientEditState::default(),
             place_search: place_search::PlaceSearchUi::default(),
             frame_join_epoch: 0,
             viewport_focus_restore: false,
             quick_look: None,
             asset_focus: None,
             path_cache: PathGeometryCache::new(),
+            gradient_path_cache: crate::gradient_path_cache::GradientPathCanvasCache::new(),
             text_outline_cache: TextOutlineCache::new(),
             drag_poll: false,
             last_drag_sample: None,
@@ -1557,6 +1562,7 @@ impl Editor {
         self.comic.close_popovers();
         self.nodes.close_popovers();
         self.flow.close_popovers();
+        self.gradient_edit.close_popovers();
         self.place_search.close();
         self.custom_svg.close_popovers();
         self.custom_png.close_popovers();
@@ -1578,6 +1584,7 @@ impl Editor {
         self.polygon_pending = None;
         self.path_edit.reset();
         self.flow.reset();
+        self.gradient_edit.reset();
         self.text_bar.reset();
         self.chrome.new_doc_modal_open = false;
         self.chrome.open_doc_modal_open = false;
@@ -1616,6 +1623,7 @@ impl Editor {
         self.package_recovery.reset();
         self.task_ui.reset_document_state();
         self.path_cache.clear();
+        self.gradient_path_cache.clear();
         self.text_outline_cache.clear();
         self.drop_text_edit();
         self.frame_sync.reset();
@@ -1656,6 +1664,10 @@ impl Editor {
         self.scheduled.close_popovers();
         self.bento.close();
         self.cancel_rectangle_from_bounds();
+        if self.cancel_gradient_gesture() {
+            cx.notify();
+            return;
+        }
         if self.cancel_flow_gesture() {
             cx.notify();
             return;
@@ -1699,7 +1711,9 @@ impl Editor {
         if self.inline_edit.target.is_some() {
             self.finish_text_edit(window, cx);
         }
-        if self.flow.busy() || has_pending_gesture(&self.polygon_pending, &self.drag, &self.session)
+        if self.gradient_edit.is_dragging()
+            || self.flow.busy()
+            || has_pending_gesture(&self.polygon_pending, &self.drag, &self.session)
         {
             return;
         }
@@ -1737,6 +1751,7 @@ impl Editor {
         if self.inline_edit.target.is_some() {
             self.finish_text_edit(window, cx);
         }
+        self.cancel_gradient_gesture();
         self.cancel_flow_gesture();
         if self.session.active_modal().is_some() {
             let _ = self.session.modal_cancel();
@@ -2288,8 +2303,8 @@ mod tests {
     #[test]
     fn pending_polygon_preview_applies_recent_style_and_radius() {
         let mut recent = RecentStyles::default();
-        recent.shapes.fill = Rgba::new(0.8, 0.2, 0.6, 0.5);
-        recent.shapes.stroke = Rgba::new(0.1, 0.2, 0.3, 1.0);
+        recent.shapes.fill = duckx_core::Paint::Solid(Rgba::new(0.8, 0.2, 0.6, 0.5));
+        recent.shapes.stroke = duckx_core::Paint::Solid(Rgba::new(0.1, 0.2, 0.3, 1.0));
         recent.shapes.border_width = 3.5;
         recent.shapes.border_dashed = true;
         recent.shapes.border_dash_length = 9.0;
@@ -2313,8 +2328,8 @@ mod tests {
             Color::TRANSPARENT,
         );
 
-        assert_eq!(shape.fill, ui_color(recent.shapes.fill));
-        assert_eq!(shape.stroke, ui_color(recent.shapes.stroke));
+        assert_eq!(shape.fill, ui_color(recent.shapes.fill.representative_rgba()));
+        assert_eq!(shape.stroke, ui_color(recent.shapes.stroke.representative_rgba()));
         assert_eq!(shape.stroke_width, px(7.0));
         assert!(shape.stroke_dashed);
         assert_eq!(shape.dash_length, px(18.0));

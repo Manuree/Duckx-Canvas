@@ -226,8 +226,8 @@ impl OneShot for MakeCompoundPath {
         };
 
         let mut result = VectorPath::from_geometry(compound_geom);
-        result.fill = front_path.fill;
-        result.stroke = front_path.stroke;
+        result.fill = front_path.fill.clone();
+        result.stroke = front_path.stroke.clone();
         result.stroke_width = front_path.stroke_width;
         result.stroke_cap = front_path.stroke_cap;
         result.stroke_join = front_path.stroke_join;
@@ -352,10 +352,12 @@ impl OneShot for PathfinderApply {
     }
 }
 
-/// Replaces each path's stroke with the filled outline of that stroke. One undo step.
+/// Converts each path's stroke into a filled outline path. One undo step.
 ///
-/// Fill becomes the old stroke color. Stroke width is cleared. A path with no
-/// stroke width is left unchanged. At least one selected path must have a stroke.
+/// If a path has a visible fill, the original object keeps its fill (with stroke cleared)
+/// and the outlined stroke is inserted immediately above it as `"<Name> Stroke"`.
+/// If a path is stroke-only, it is converted in place. Paths with no stroke width are
+/// left unchanged. At least one selected path must have a stroke.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutlineStroke {
     pub ids: Vec<ObjectId>,
@@ -396,6 +398,17 @@ impl OneShot for OutlineStroke {
             return OpResult::Rejected(OpReject::PollFailed);
         }
 
+        struct PlannedOutline {
+            id: ObjectId,
+            name: String,
+            parent: Option<ObjectId>,
+            before_path: VectorPath,
+            before_transform: Transform2D,
+            stroke_path: VectorPath,
+            stroke_transform: Transform2D,
+            preserve_fill: bool,
+        }
+
         let mut planned = Vec::new();
         for id in ordered {
             let Some(object) = session.document.object(id) else {
@@ -412,47 +425,129 @@ impl OneShot for OutlineStroke {
                 return OpResult::Rejected(OpReject::PollFailed);
             };
             let mut next = VectorPath::from_geometry(outlined);
-            next.fill = Some(path.stroke);
-            next.stroke = crate::Rgba::TRANSPARENT;
+            next.fill = Some(path.stroke.clone());
+            next.stroke = crate::Paint::TRANSPARENT;
             next.stroke_width = 0.0;
             next.url = path.url.clone();
-            let (after_path, after_transform) = place_path(next, path.size(), before_transform);
-            planned.push((
+            let (stroke_path, stroke_transform) = place_path(next, path.size(), before_transform);
+            planned.push(PlannedOutline {
                 id,
-                path.clone(),
+                name: object.name().to_string(),
+                parent: object.parent(),
+                preserve_fill: path.fill.as_ref().is_some_and(crate::Paint::is_visible),
+                before_path: path.clone(),
                 before_transform,
-                after_path,
-                after_transform,
-            ));
+                stroke_path,
+                stroke_transform,
+            });
         }
         if planned.is_empty() {
             return OpResult::Rejected(OpReject::PollFailed);
         }
 
         let mut deltas = Vec::new();
-        for (id, before_path, before_transform, after_path, after_transform) in planned {
-            let after = Payload::Path(after_path);
-            let before = Payload::Path(before_path);
-            if after == before && after_transform == before_transform {
-                continue;
-            }
-            if !session.document.replace_payload(id, after.clone()) {
-                return OpResult::Rejected(OpReject::PollFailed);
-            }
-            if after_transform != before_transform {
-                session.document.set_transform(id, after_transform);
-            }
-            deltas.push(ObjectDelta::Payload { id, before, after });
-            if after_transform != before_transform {
-                deltas.push(ObjectDelta::Transform {
-                    id,
-                    before: before_transform,
-                    after: after_transform,
+        let mut resulting_ids = Vec::with_capacity(planned.len() * 2);
+        let mut created_any = false;
+
+        for item in planned {
+            if item.preserve_fill {
+                let mut fill_only = item.before_path.clone();
+                fill_only.stroke = crate::Paint::TRANSPARENT;
+                fill_only.stroke_width = 0.0;
+                let before = Payload::Path(item.before_path);
+                let after = Payload::Path(fill_only);
+                if !session.document.replace_payload(item.id, after.clone()) {
+                    return OpResult::Rejected(OpReject::PollFailed);
+                }
+                deltas.push(ObjectDelta::Payload {
+                    id: item.id,
+                    before,
+                    after,
                 });
+
+                let Some(base_z) = session.document.object(item.id).map(|o| o.z_index()) else {
+                    return OpResult::Rejected(OpReject::PollFailed);
+                };
+                let target_z = base_z.saturating_add(1);
+                let stroke_name = format!("{} Stroke", item.name);
+                let valid_parent = item.parent.filter(|p| session.document.object(*p).is_some());
+                let Ok(stroke_id) = session.document.add_path(
+                    stroke_name,
+                    item.stroke_path,
+                    item.stroke_transform,
+                    valid_parent,
+                ) else {
+                    return OpResult::Rejected(OpReject::PollFailed);
+                };
+
+                // Shift live objects at or above `target_z` up by +1 so the outlined stroke sits
+                // immediately above its source fill object.
+                let to_shift: Vec<(ObjectId, i32)> = session
+                    .document
+                    .stack_order()
+                    .into_iter()
+                    .filter(|&oid| oid != stroke_id)
+                    .filter_map(|oid| {
+                        let z = session.document.object(oid)?.z_index();
+                        (z >= target_z).then_some((oid, z))
+                    })
+                    .collect();
+                for (oid, before_z) in to_shift {
+                    let after_z = before_z.saturating_add(1);
+                    session.document.set_z_index(oid, after_z);
+                    deltas.push(ObjectDelta::ZIndex {
+                        id: oid,
+                        before: before_z,
+                        after: after_z,
+                    });
+                }
+                session.document.set_z_index(stroke_id, target_z);
+                if let Some(state) = session.document.snapshot(stroke_id) {
+                    session.document.retain_payload(&state.payload);
+                    deltas.push(ObjectDelta::Add {
+                        id: stroke_id,
+                        state,
+                    });
+                }
+
+                resulting_ids.push(item.id);
+                resulting_ids.push(stroke_id);
+                created_any = true;
+            } else {
+                let after = Payload::Path(item.stroke_path);
+                let before = Payload::Path(item.before_path);
+                if after == before && item.stroke_transform == item.before_transform {
+                    resulting_ids.push(item.id);
+                    continue;
+                }
+                if !session.document.replace_payload(item.id, after.clone()) {
+                    return OpResult::Rejected(OpReject::PollFailed);
+                }
+                if item.stroke_transform != item.before_transform {
+                    session
+                        .document
+                        .set_transform(item.id, item.stroke_transform);
+                }
+                deltas.push(ObjectDelta::Payload {
+                    id: item.id,
+                    before,
+                    after,
+                });
+                if item.stroke_transform != item.before_transform {
+                    deltas.push(ObjectDelta::Transform {
+                        id: item.id,
+                        before: item.before_transform,
+                        after: item.stroke_transform,
+                    });
+                }
+                resulting_ids.push(item.id);
             }
         }
         if deltas.is_empty() {
             return OpResult::Done(());
+        }
+        if created_any {
+            session.select_set(resulting_ids);
         }
         session.commit(CommittedEdit::Path, deltas);
         session.clear_burst();
@@ -651,10 +746,10 @@ fn merge_same_fill(
     faces: Vec<PathData>,
     paints: &[InputPaint],
 ) -> Option<Vec<(PathData, usize)>> {
-    let mut groups: Vec<(Option<crate::Rgba>, Vec<PathData>, usize)> = Vec::new();
+    let mut groups: Vec<(Option<crate::Paint>, Vec<PathData>, usize)> = Vec::new();
     for face in faces {
         let source = face_source(world, &face, false);
-        let fill = paints[source].path.fill;
+        let fill = paints[source].path.fill.clone();
         if let Some(group) = groups.iter_mut().find(|group| group.0 == fill) {
             group.1.push(face);
             if source > group.2 {
@@ -683,8 +778,8 @@ fn merge_same_fill(
 }
 
 fn copy_paint(dest: &mut VectorPath, src: &VectorPath) {
-    dest.fill = src.fill;
-    dest.stroke = src.stroke;
+    dest.fill = src.fill.clone();
+    dest.stroke = src.stroke.clone();
     dest.stroke_width = src.stroke_width;
     dest.stroke_cap = src.stroke_cap;
     dest.stroke_join = src.stroke_join;
@@ -738,8 +833,8 @@ impl OneShot for ReleaseCompoundPath {
             .enumerate()
             .map(|(idx, geom)| {
                 let mut part = VectorPath::from_geometry(geom);
-                part.fill = path.fill;
-                part.stroke = path.stroke;
+                part.fill = path.fill.clone();
+                part.stroke = path.stroke.clone();
                 part.stroke_width = path.stroke_width;
                 part.stroke_cap = path.stroke_cap;
                 part.stroke_join = path.stroke_join;
@@ -2005,7 +2100,7 @@ mod tests {
         stroke_width: f32,
     ) -> ObjectId {
         let mut path = VectorPath::rectangle(width, height, 0.0);
-        path.fill = Some(fill);
+        path.fill = Some(crate::Paint::Solid(fill));
         path.stroke_width = stroke_width;
         let OpResult::Done(id) = session.exec(AddObject {
             name: name.into(),
@@ -2023,7 +2118,7 @@ mod tests {
 
     fn path_fill(session: &Session, id: ObjectId) -> Option<crate::Rgba> {
         match session.document().object_payload(id) {
-            Some(Payload::Path(path)) => path.fill,
+            Some(Payload::Path(path)) => path.fill.as_ref().map(crate::Paint::representative_rgba),
             other => panic!("expected a path, got {other:?}"),
         }
     }
@@ -2498,10 +2593,19 @@ mod tests {
             blue,
             8.0,
         );
+        let top_id = add_filled_rect(
+            &mut session,
+            "Top",
+            20.0,
+            20.0,
+            Vec2::new(0.0, 0.0),
+            blue,
+            0.0,
+        );
         let Payload::Path(mut path) = session.document().object_payload(id).unwrap().clone() else {
             panic!("expected a path");
         };
-        path.stroke = red;
+        path.stroke = crate::Paint::Solid(red);
         let OpResult::Done(()) = session.exec(SetPath {
             id,
             path,
@@ -2516,19 +2620,80 @@ mod tests {
         assert_eq!(session.history().len(), history_before + 1);
         assert_eq!(session.history().last_edit(), Some(CommittedEdit::Path));
         assert!(session.document().object(id).is_some());
-        let Payload::Path(result) = session.document().object_payload(id).unwrap() else {
+
+        // Original object keeps its blue fill with stroke cleared.
+        let Payload::Path(fill_kept) = session.document().object_payload(id).unwrap() else {
             panic!("expected a path");
         };
-        assert_eq!(result.fill, Some(red));
-        assert_eq!(result.stroke, crate::Rgba::TRANSPARENT);
-        assert!(result.stroke_width.abs() < 1e-4);
-        assert!(result.size().x > 100.0);
+        assert_eq!(fill_kept.fill, Some(crate::Paint::Solid(blue)));
+        assert_eq!(fill_kept.stroke, crate::Paint::TRANSPARENT);
+        assert!(fill_kept.stroke_width.abs() < 1e-4);
+
+        // New outlined stroke object sits between Box and Top in z-order.
+        let stroke_id = session.document().objects_by_name("Box Stroke")[0];
+        let Payload::Path(stroke_out) = session.document().object_payload(stroke_id).unwrap() else {
+            panic!("expected a path");
+        };
+        assert_eq!(stroke_out.fill, Some(crate::Paint::Solid(red)));
+        assert_eq!(stroke_out.stroke, crate::Paint::TRANSPARENT);
+        assert!(stroke_out.stroke_width.abs() < 1e-4);
+        assert!(stroke_out.size().x > 100.0);
+        let z_box = session.document().object(id).unwrap().z_index();
+        let z_stroke = session.document().object(stroke_id).unwrap().z_index();
+        let z_top = session.document().object(top_id).unwrap().z_index();
+        assert!(z_box < z_stroke && z_stroke < z_top, "{z_box} < {z_stroke} < {z_top}");
+        assert!(session.selection().contains(id));
+        assert!(session.selection().contains(stroke_id));
+
         assert!(session.undo());
+        assert!(session.document().objects_by_name("Box Stroke").is_empty());
         let Payload::Path(restored) = session.document().object_payload(id).unwrap() else {
             panic!("expected a path");
         };
-        assert_eq!(restored.fill, Some(blue));
+        assert_eq!(restored.fill, Some(crate::Paint::Solid(blue)));
         assert!((restored.stroke_width - 8.0).abs() < 1e-4);
+
+        assert!(session.redo());
+        assert_eq!(session.document().objects_by_name("Box Stroke").len(), 1);
+
+        // Stroke-only path converts in place without creating an extra object.
+        let stroke_only_id = add_filled_rect(
+            &mut session,
+            "Ring",
+            50.0,
+            50.0,
+            Vec2::new(100.0, 0.0),
+            blue,
+            6.0,
+        );
+        let Payload::Path(mut so) = session
+            .document()
+            .object_payload(stroke_only_id)
+            .unwrap()
+            .clone()
+        else {
+            panic!("expected a path");
+        };
+        so.fill = None;
+        so.stroke = crate::Paint::Solid(red);
+        assert!(session
+            .exec(SetPath {
+                id: stroke_only_id,
+                path: so,
+                coalesce: false,
+            })
+            .is_done());
+        assert!(session
+            .exec(OutlineStroke {
+                ids: vec![stroke_only_id],
+            })
+            .is_done());
+        assert!(session.document().objects_by_name("Ring Stroke").is_empty());
+        let Payload::Path(so_out) = session.document().object_payload(stroke_only_id).unwrap() else {
+            panic!("expected a path");
+        };
+        assert_eq!(so_out.fill, Some(crate::Paint::Solid(red)));
+        assert!(so_out.size().x > 50.0);
 
         let bare = add_filled_rect(&mut session, "Bare", 40.0, 40.0, Vec2::ZERO, blue, 0.0);
         let history_before = session.history().len();
@@ -2545,7 +2710,7 @@ mod tests {
         let red = crate::Rgba::new(1.0, 0.0, 0.0, 1.0);
         let blue = crate::Rgba::new(0.0, 0.0, 1.0, 1.0);
 
-        // Inner stroke stays within 100x40 bounds.
+        // Inner stroke stays within 100x40 bounds while preserving blue fill.
         let inner_id = add_filled_rect(
             &mut session,
             "InnerBox",
@@ -2560,7 +2725,7 @@ mod tests {
         else {
             panic!("expected a path");
         };
-        inner_path.stroke = red;
+        inner_path.stroke = crate::Paint::Solid(red);
         inner_path.stroke_align = crate::StrokeAlign::Inner;
         assert!(matches!(
             session.exec(SetPath {
@@ -2576,7 +2741,13 @@ mod tests {
             }),
             OpResult::Done(())
         ));
-        let Payload::Path(inner_out) = session.document().object_payload(inner_id).unwrap() else {
+        let Payload::Path(inner_fill) = session.document().object_payload(inner_id).unwrap() else {
+            panic!("expected a path");
+        };
+        assert_eq!(inner_fill.fill, Some(crate::Paint::Solid(blue)));
+        let inner_stroke_id = session.document().objects_by_name("InnerBox Stroke")[0];
+        let Payload::Path(inner_out) = session.document().object_payload(inner_stroke_id).unwrap()
+        else {
             panic!("expected a path");
         };
         assert!((inner_out.size().x - 100.0).abs() < 0.25);
@@ -2588,7 +2759,7 @@ mod tests {
         };
         assert_eq!(restored_inner.stroke_align, crate::StrokeAlign::Inner);
 
-        // Outer stroke expands 100x40 by 8px on every side -> 116x56.
+        // Outer stroke expands 100x40 by 8px on every side -> 116x56 while preserving blue fill.
         let outer_id = add_filled_rect(
             &mut session,
             "OuterBox",
@@ -2603,7 +2774,7 @@ mod tests {
         else {
             panic!("expected a path");
         };
-        outer_path.stroke = red;
+        outer_path.stroke = crate::Paint::Solid(red);
         outer_path.stroke_align = crate::StrokeAlign::Outer;
         assert!(matches!(
             session.exec(SetPath {
@@ -2619,7 +2790,13 @@ mod tests {
             }),
             OpResult::Done(())
         ));
-        let Payload::Path(outer_out) = session.document().object_payload(outer_id).unwrap() else {
+        let Payload::Path(outer_fill) = session.document().object_payload(outer_id).unwrap() else {
+            panic!("expected a path");
+        };
+        assert_eq!(outer_fill.fill, Some(crate::Paint::Solid(blue)));
+        let outer_stroke_id = session.document().objects_by_name("OuterBox Stroke")[0];
+        let Payload::Path(outer_out) = session.document().object_payload(outer_stroke_id).unwrap()
+        else {
             panic!("expected a path");
         };
         assert!((outer_out.size().x - 116.0).abs() < 0.25);
@@ -2859,5 +3036,99 @@ mod tests {
             .transform()
             .map_point(path_undo.primary_points()[0].anchor, path_undo.size());
         assert!((p0.x - orig_p0.x).abs() < 1e-3);
+    }
+
+    #[test]
+    fn outline_compound_and_pathfinder_preserve_gradient_paints() {
+        let linear = crate::Paint::Linear(crate::LinearGradient::from_angle(
+            90.0,
+            vec![
+                crate::GradientStop::new(0.0, crate::Rgba::new(1.0, 0.0, 0.0, 1.0)),
+                crate::GradientStop::new(1.0, crate::Rgba::new(0.0, 0.0, 1.0, 1.0)),
+            ],
+        ));
+        let radial = crate::Paint::Radial(crate::RadialGradient::centered(vec![
+            crate::GradientStop::new(0.0, crate::Rgba::new(1.0, 1.0, 0.0, 1.0)),
+            crate::GradientStop::new(1.0, crate::Rgba::new(0.0, 0.0, 0.0, 1.0)),
+        ]));
+
+        // OutlineStroke copies gradient stroke to next.fill
+        let mut session = Session::new(Vec2::new(400.0, 400.0));
+        let mut p = VectorPath::rectangle(80.0, 40.0, 0.0);
+        p.fill = Some(linear.clone());
+        p.stroke = radial.clone();
+        p.stroke_width = 6.0;
+        let OpResult::Done(id) = session.exec(crate::ops::AddObject {
+            name: "GradStroke".into(),
+            object: crate::ops::NewObject::Path(p),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add path");
+        };
+        assert!(matches!(
+            session.exec(OutlineStroke { ids: vec![id] }),
+            OpResult::Done(())
+        ));
+        let Payload::Path(fill_kept) = session.document().object_payload(id).unwrap() else {
+            panic!("expected path");
+        };
+        assert_eq!(fill_kept.fill, Some(linear.clone()));
+        assert_eq!(fill_kept.stroke, crate::Paint::TRANSPARENT);
+        let stroke_id = session.document().objects_by_name("GradStroke Stroke")[0];
+        let Payload::Path(outlined) = session.document().object_payload(stroke_id).unwrap() else {
+            panic!("expected path");
+        };
+        assert_eq!(outlined.fill, Some(radial.clone()));
+        assert_eq!(outlined.stroke, crate::Paint::TRANSPARENT);
+
+        // MakeCompoundPath preserves front-most gradient fill & stroke
+        let mut back = VectorPath::rectangle(60.0, 60.0, 0.0);
+        back.fill = Some(radial);
+        let mut front = VectorPath::rectangle(60.0, 60.0, 0.0);
+        front.fill = Some(linear.clone());
+        front.stroke = crate::Paint::BLACK;
+        front.stroke_width = 2.0;
+        let OpResult::Done(id_back) = session.exec(crate::ops::AddObject {
+            name: "Back".into(),
+            object: crate::ops::NewObject::Path(back),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add back");
+        };
+        let OpResult::Done(id_front) = session.exec(crate::ops::AddObject {
+            name: "Front".into(),
+            object: crate::ops::NewObject::Path(front),
+            transform: Transform2D {
+                translation: Vec2::new(20.0, 20.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add front");
+        };
+        let OpResult::Done(compound_id) = session.exec(MakeCompoundPath {
+            ids: vec![id_back, id_front],
+            fill_rule: FillRule::EvenOdd,
+        }) else {
+            panic!("compound");
+        };
+        let Payload::Path(compound) = session.document().object_payload(compound_id).unwrap() else {
+            panic!("expected compound path");
+        };
+        assert_eq!(compound.fill, Some(linear.clone()));
+
+        // ReleaseCompoundPath keeps gradient fill on released parts
+        let OpResult::Done(released_ids) = session.exec(ReleaseCompoundPath { id: compound_id }) else {
+            panic!("release compound");
+        };
+        assert_eq!(released_ids.len(), 2);
+        for rid in released_ids {
+            let Payload::Path(part) = session.document().object_payload(rid).unwrap() else {
+                panic!("expected part");
+            };
+            assert_eq!(part.fill, Some(linear.clone()));
+        }
     }
 }

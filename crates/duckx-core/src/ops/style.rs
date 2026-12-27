@@ -175,7 +175,7 @@ mod tests {
         else {
             panic!("rect payload");
         };
-        next_path.fill = Some(red);
+        next_path.fill = Some(crate::Paint::Solid(red));
         let Payload::Text(mut next_text) = session.document().object_payload(text_id).unwrap()
         else {
             panic!("text payload");
@@ -211,7 +211,7 @@ mod tests {
         let Payload::Text(redone_text) = session.document().object_payload(text_id).unwrap() else {
             panic!("text payload");
         };
-        assert_eq!(redone_path.fill, Some(red));
+        assert_eq!(redone_path.fill, Some(crate::Paint::Solid(red)));
         assert_eq!(redone_text.fill, red);
     }
 

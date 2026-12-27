@@ -269,8 +269,8 @@ fn outline_path(
 
 fn apply_paint(doc: &Document, node_id: ObjectId, params: &NodeParams, path: &mut VectorPath) {
     let paint = fill_stroke_paint(doc, node_id, params);
-    path.fill = paint.applied_fill();
-    path.stroke = paint.stroke;
+    path.fill = paint.applied_fill().map(duckx_core::Paint::Solid);
+    path.stroke = duckx_core::Paint::Solid(paint.stroke);
     path.stroke_width = paint.stroke_width;
 }
 
@@ -329,8 +329,8 @@ mod tests {
         let painted = styled_path_from_fill_stroke(&doc, node_id, "Google Sans", &[]).unwrap();
         assert!(painted.is_valid());
         assert_eq!(painted.contour_count(), 1);
-        assert_eq!(painted.fill, Some(Rgba::BLACK));
-        assert_eq!(painted.stroke, Rgba::BLACK);
+        assert_eq!(painted.fill, Some(duckx_core::Paint::BLACK));
+        assert_eq!(painted.stroke, duckx_core::Paint::BLACK);
         assert!((painted.stroke_width - 2.0).abs() < 1e-4);
         assert!(painted.tight_bounds().min.x.abs() < 1e-3);
         assert!(painted.tight_bounds().min.y.abs() < 1e-3);
@@ -362,13 +362,13 @@ mod tests {
         doc.connect(source, SocketKey::PATH, node_id, SocketKey::PATH)
             .unwrap();
         let painted = styled_path_from_fill_stroke(&doc, node_id, "Google Sans", &[]).unwrap();
-        assert_eq!(painted.fill, Some(Rgba::TRANSPARENT));
+        assert_eq!(painted.fill, Some(duckx_core::Paint::TRANSPARENT));
     }
 
     #[test]
     fn raster_bounds_include_half_the_stroke() {
         let mut path = VectorPath::rectangle(40.0, 20.0, 0.0);
-        path.stroke = Rgba::BLACK;
+        path.stroke = duckx_core::Paint::BLACK;
         path.stroke_width = 5.2;
         let bounds = fill_stroke_raster_bounds(&path);
         let pad = 5.2 * 0.5 + 1.0;

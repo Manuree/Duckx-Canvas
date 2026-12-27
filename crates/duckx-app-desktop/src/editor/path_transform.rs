@@ -841,8 +841,8 @@ pub(super) fn build_path_points_clipboard_bundle(
         return None;
     }
     let mut extracted = VectorPath::from_geometry(PathData::new(subpaths, source_path.fill_rule()));
-    extracted.fill = source_path.fill;
-    extracted.stroke = source_path.stroke;
+    extracted.fill = source_path.fill.clone();
+    extracted.stroke = source_path.stroke.clone();
     extracted.stroke_width = source_path.stroke_width;
     extracted.stroke_cap = source_path.stroke_cap;
     extracted.stroke_join = source_path.stroke_join;

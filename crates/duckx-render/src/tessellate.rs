@@ -192,7 +192,7 @@ impl PathGeometryCache {
         if path.stroke_align == StrokeAlign::Center
             || !path.stroke_width.is_finite()
             || path.stroke_width <= 0.0
-            || path.stroke.a <= 0.001
+            || !path.stroke.is_visible()
             || !path.has_closed_contours()
         {
             return None;

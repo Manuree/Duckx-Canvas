@@ -9,14 +9,17 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     Anchor, App, AsyncWindowContext, Background, BorderStyle, Bounds, ClipboardItem, Context,
-    Corners, CursorStyle, DragMoveEvent, Edges, ElementId, FocusHandle, IntoElement, MouseButton,
-    ParentElement, Pixels, Render, RenderImage, RenderOnce, SharedString, Styled, WeakEntity,
-    Window, anchored, canvas, checkerboard, deferred, div, linear_color_stop, linear_gradient,
-    point, px, quad, relative, transparent_black,
+    Corners, CursorStyle, DispatchPhase, DragMoveEvent, Edges, ElementId, Entity, FocusHandle,
+    IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    RenderImage, RenderOnce, SharedString, Styled, WeakEntity, Window, anchored, canvas,
+    checkerboard, deferred, div, linear_color_stop, linear_gradient, point, px, quad, relative,
+    transparent_black,
 };
 use gpui_duckx_theme::{
-    ACCENT_PALETTE, Color, ColorFill, Density, Elevation, FrameTier, LinearGradient,
-    MAX_GRADIENT_STOPS, MIN_GRADIENT_STOPS, MotionDuration, TextSize, Theme, is_builtin_gradient,
+    ACCENT_PALETTE, Color, ColorFill, ConicGradient, Density, DiamondGradient, Elevation,
+    FrameTier, FreeformGradient, GradientSpread, LinearGradient,
+    MAX_FREEFORM_POINTS, MAX_GRADIENT_STOPS, MIN_FREEFORM_POINTS, MIN_GRADIENT_STOPS,
+    MotionDuration, RadialGradient, TextSize, Theme, is_builtin_gradient,
     is_builtin_palette_color, layout, normalize_palette_color, preset_gradients,
     same_palette_color, sanitize_custom_colors, sanitize_custom_gradients,
 };
@@ -52,6 +55,7 @@ pub type ColorCallback = Rc<dyn Fn(Color, &mut Window, &mut App)>;
 pub type FillCallback = Rc<dyn Fn(ColorFill, &mut Window, &mut App)>;
 pub type GradientCallback = Rc<dyn Fn(LinearGradient, &mut Window, &mut App)>;
 pub type ActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+type IndexCallback = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 pub type CopyCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 type RatioCallback = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
@@ -296,6 +300,333 @@ pub fn paint_linear_gradient(
     let _ = window.paint_image(bounds, bounds, Corners::all(corner_radius), image, 0, false);
 }
 
+/// Paints a [`RadialGradient`] inside `bounds` with rounded corners.
+pub fn paint_radial_gradient(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    corner_radius: Pixels,
+    gradient: &RadialGradient,
+) {
+    if bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0) || gradient.stops.is_empty() {
+        return;
+    }
+    if gradient.stops.len() == 1 {
+        window.paint_quad(quad(
+            bounds,
+            corner_radius,
+            to_hsla(gradient.stops[0].color),
+            Edges::default(),
+            transparent_black(),
+            BorderStyle::default(),
+        ));
+        return;
+    }
+
+    let scale = window.scale_factor();
+    let mut width = (bounds.size.width.as_f32() * scale).round().max(1.0);
+    let mut height = (bounds.size.height.as_f32() * scale).round().max(1.0);
+    const MAX_EDGE: f32 = 1024.0;
+    let edge = width.max(height);
+    if edge > MAX_EDGE {
+        let shrink = MAX_EDGE / edge;
+        width = (width * shrink).round().max(1.0);
+        height = (height * shrink).round().max(1.0);
+    }
+    let iw = width as u32;
+    let ih = height as u32;
+    let image = cached_radial_gradient_image(window, gradient, iw, ih);
+    let _ = window.paint_image(bounds, bounds, Corners::all(corner_radius), image, 0, false);
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RadialGradientImageKey {
+    width: u32,
+    height: u32,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    spread: GradientSpread,
+    stops: Vec<(i32, u8, u8, u8, u8)>,
+}
+
+struct CachedRadialGradientImage {
+    key: RadialGradientImageKey,
+    image: Arc<RenderImage>,
+}
+
+fn radial_gradient_image_cache() -> &'static Mutex<Vec<CachedRadialGradientImage>> {
+    static CACHE: std::sync::OnceLock<Mutex<Vec<CachedRadialGradientImage>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn radial_gradient_image_key(
+    gradient: &RadialGradient,
+    width: u32,
+    height: u32,
+) -> RadialGradientImageKey {
+    let stops = gradient
+        .stops
+        .iter()
+        .map(|stop| {
+            let [r, g, b] = stop.color.to_rgb8();
+            (
+                (stop.position * 1000.0).round() as i32,
+                r,
+                g,
+                b,
+                (stop.color.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+            )
+        })
+        .collect();
+    RadialGradientImageKey {
+        width,
+        height,
+        cx: (gradient.center[0] * 1000.0).round() as i32,
+        cy: (gradient.center[1] * 1000.0).round() as i32,
+        radius: (gradient.radius * 1000.0).round() as i32,
+        spread: gradient.spread,
+        stops,
+    }
+}
+
+fn rasterize_radial_gradient(gradient: &RadialGradient, width: u32, height: u32) -> Arc<RenderImage> {
+    let mut bytes = vec![0u8; (width as usize) * (height as usize) * 4];
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let cx = gradient.center[0];
+    let cy = gradient.center[1];
+    let inv_r = 1.0 / gradient.radius.max(1e-4);
+    for y in 0..height {
+        let v = (y as f32 + 0.5) / h;
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / w;
+            let t = (u - cx).hypot(v - cy) * inv_r;
+            let color = gradient.sample(t);
+            let [r, g, b] = color.to_rgb8();
+            let a = (color.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let i = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            bytes[i] = b;
+            bytes[i + 1] = g;
+            bytes[i + 2] = r;
+            bytes[i + 3] = a;
+        }
+    }
+    let buffer = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, bytes)
+        .expect("radial gradient buffer length matches width * height");
+    Arc::new(RenderImage::new(SmallVec::<[ImageFrame; 1]>::from_elem(
+        ImageFrame::new(buffer),
+        1,
+    )))
+}
+
+fn cached_radial_gradient_image(
+    window: &mut Window,
+    gradient: &RadialGradient,
+    width: u32,
+    height: u32,
+) -> Arc<RenderImage> {
+    let key = radial_gradient_image_key(gradient, width, height);
+    let mut cache = radial_gradient_image_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(index) = cache.iter().position(|entry| entry.key == key) {
+        let image = cache[index].image.clone();
+        let entry = cache.remove(index);
+        cache.push(entry);
+        return image;
+    }
+    let image = rasterize_radial_gradient(gradient, width, height);
+    const CACHE_LIMIT: usize = 8;
+    if cache.len() >= CACHE_LIMIT
+        && let Some(oldest) = cache.first()
+    {
+        let _ = window.drop_image(oldest.image.clone());
+        cache.remove(0);
+    }
+    cache.push(CachedRadialGradientImage {
+        key,
+        image: image.clone(),
+    });
+    image
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProceduralGradientImageKey {
+    kind: u8,
+    width: u32,
+    height: u32,
+    params: Vec<i32>,
+}
+
+struct CachedProceduralGradientImage {
+    key: ProceduralGradientImageKey,
+    image: Arc<RenderImage>,
+}
+
+fn procedural_gradient_image_cache() -> &'static Mutex<Vec<CachedProceduralGradientImage>> {
+    static CACHE: std::sync::OnceLock<Mutex<Vec<CachedProceduralGradientImage>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn q_color_rgba8(c: Color) -> [i32; 4] {
+    let [r, g, b] = c.to_rgb8();
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as i32;
+    [i32::from(r), i32::from(g), i32::from(b), a]
+}
+
+fn spread_code(spread: GradientSpread) -> i32 {
+    match spread {
+        GradientSpread::Pad => 0,
+        GradientSpread::Reflect => 1,
+        GradientSpread::Repeat => 2,
+    }
+}
+
+fn paint_procedural_preview(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    corner_radius: Pixels,
+    key_kind: u8,
+    params: Vec<i32>,
+    eval: impl Fn(f32, f32) -> Color,
+) {
+    if bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0) {
+        return;
+    }
+    let scale = window.scale_factor();
+    let mut width = (bounds.size.width.as_f32() * scale).round().max(1.0);
+    let mut height = (bounds.size.height.as_f32() * scale).round().max(1.0);
+    const MAX_EDGE: f32 = 512.0;
+    let edge = width.max(height);
+    if edge > MAX_EDGE {
+        let shrink = MAX_EDGE / edge;
+        width = (width * shrink).round().max(1.0);
+        height = (height * shrink).round().max(1.0);
+    }
+    let iw = width as u32;
+    let ih = height as u32;
+    let key = ProceduralGradientImageKey {
+        kind: key_kind,
+        width: iw,
+        height: ih,
+        params,
+    };
+    let image = {
+        let mut cache = procedural_gradient_image_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = cache.iter().position(|entry| entry.key == key) {
+            let img = cache[index].image.clone();
+            let entry = cache.remove(index);
+            cache.push(entry);
+            img
+        } else {
+            let mut bytes = vec![0u8; (iw as usize) * (ih as usize) * 4];
+            let wf = iw.max(1) as f32;
+            let hf = ih.max(1) as f32;
+            for y in 0..ih {
+                let v = (y as f32 + 0.5) / hf;
+                for x in 0..iw {
+                    let u = (x as f32 + 0.5) / wf;
+                    let c = eval(u, v);
+                    let [r, g, b] = c.to_rgb8();
+                    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let i = ((y as usize) * (iw as usize) + (x as usize)) * 4;
+                    bytes[i] = b;
+                    bytes[i + 1] = g;
+                    bytes[i + 2] = r;
+                    bytes[i + 3] = a;
+                }
+            }
+            let buffer = ImageBuffer::<Rgba<u8>, _>::from_raw(iw, ih, bytes)
+                .expect("procedural gradient buffer matches width * height");
+            let img = Arc::new(RenderImage::new(SmallVec::<[ImageFrame; 1]>::from_elem(
+                ImageFrame::new(buffer),
+                1,
+            )));
+            const CACHE_LIMIT: usize = 16;
+            if cache.len() >= CACHE_LIMIT
+                && let Some(oldest) = cache.first()
+            {
+                let _ = window.drop_image(oldest.image.clone());
+                cache.remove(0);
+            }
+            cache.push(CachedProceduralGradientImage {
+                key,
+                image: img.clone(),
+            });
+            img
+        }
+    };
+    let _ = window.paint_image(bounds, bounds, Corners::all(corner_radius), image, 0, false);
+}
+
+/// Paints a [`ConicGradient`] inside `bounds` with rounded corners.
+pub fn paint_conic_gradient(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    corner_radius: Pixels,
+    gradient: &ConicGradient,
+) {
+    let mut params = vec![
+        (gradient.center[0] * 1000.0).round() as i32,
+        (gradient.center[1] * 1000.0).round() as i32,
+        (gradient.angle * 10.0).round() as i32,
+        spread_code(gradient.spread),
+    ];
+    for s in &gradient.stops {
+        params.push((s.position * 1000.0).round() as i32);
+        params.extend(q_color_rgba8(s.color));
+    }
+    paint_procedural_preview(window, bounds, corner_radius, 1, params, |u, v| {
+        gradient.eval_at(u, v)
+    });
+}
+
+/// Paints a [`DiamondGradient`] inside `bounds` with rounded corners.
+pub fn paint_diamond_gradient(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    corner_radius: Pixels,
+    gradient: &DiamondGradient,
+) {
+    let mut params = vec![
+        (gradient.center[0] * 1000.0).round() as i32,
+        (gradient.center[1] * 1000.0).round() as i32,
+        (gradient.radius * 1000.0).round() as i32,
+        (gradient.angle * 10.0).round() as i32,
+        spread_code(gradient.spread),
+    ];
+    for s in &gradient.stops {
+        params.push((s.position * 1000.0).round() as i32);
+        params.extend(q_color_rgba8(s.color));
+    }
+    paint_procedural_preview(window, bounds, corner_radius, 2, params, |u, v| {
+        gradient.eval_at(u, v)
+    });
+}
+
+/// Paints a [`FreeformGradient`] inside `bounds` with rounded corners.
+pub fn paint_freeform_gradient(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    corner_radius: Pixels,
+    gradient: &FreeformGradient,
+) {
+    let mut params = Vec::with_capacity(gradient.points.len() * 7);
+    for p in &gradient.points {
+        params.push((p.pos[0] * 1000.0).round() as i32);
+        params.push((p.pos[1] * 1000.0).round() as i32);
+        params.push((p.spread * 100.0).round() as i32);
+        params.extend(q_color_rgba8(p.color));
+    }
+    paint_procedural_preview(window, bounds, corner_radius, 3, params, |u, v| {
+        gradient.eval_at(u, v)
+    });
+}
+
 /// Paints a [`ColorFill`] (solid color or multi-stop gradient) inside `bounds`.
 pub fn paint_color_fill(
     window: &mut Window,
@@ -318,6 +649,18 @@ pub fn paint_color_fill(
         }
         ColorFill::LinearGradient(gradient) => {
             paint_linear_gradient(window, bounds, corner_radius, gradient);
+        }
+        ColorFill::RadialGradient(gradient) => {
+            paint_radial_gradient(window, bounds, corner_radius, gradient);
+        }
+        ColorFill::ConicGradient(gradient) => {
+            paint_conic_gradient(window, bounds, corner_radius, gradient);
+        }
+        ColorFill::DiamondGradient(gradient) => {
+            paint_diamond_gradient(window, bounds, corner_radius, gradient);
+        }
+        ColorFill::FreeformGradient(gradient) => {
+            paint_freeform_gradient(window, bounds, corner_radius, gradient);
         }
     }
 }
@@ -511,6 +854,66 @@ impl RenderOnce for FillPreview {
                         |_, _, _| {},
                         move |bounds, _, window, _| {
                             paint_linear_gradient(window, bounds, r, &g);
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element(),
+            ColorFill::RadialGradient(g) => div()
+                .absolute()
+                .inset_0()
+                .rounded(r)
+                .overflow_hidden()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            paint_radial_gradient(window, bounds, r, &g);
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element(),
+            ColorFill::ConicGradient(g) => div()
+                .absolute()
+                .inset_0()
+                .rounded(r)
+                .overflow_hidden()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            paint_conic_gradient(window, bounds, r, &g);
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element(),
+            ColorFill::DiamondGradient(g) => div()
+                .absolute()
+                .inset_0()
+                .rounded(r)
+                .overflow_hidden()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            paint_diamond_gradient(window, bounds, r, &g);
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element(),
+            ColorFill::FreeformGradient(g) => div()
+                .absolute()
+                .inset_0()
+                .rounded(r)
+                .overflow_hidden()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            paint_freeform_gradient(window, bounds, r, &g);
                         },
                     )
                     .size_full(),
@@ -837,7 +1240,15 @@ struct ColorPickerPanelState {
     last_selected_stop: usize,
     last_solid: Color,
     last_gradient: LinearGradient,
+    last_radial: RadialGradient,
+    last_conic: ConicGradient,
+    last_diamond: DiamondGradient,
+    last_freeform: FreeformGradient,
     has_custom_gradient: bool,
+    has_custom_radial: bool,
+    has_custom_conic: bool,
+    has_custom_diamond: bool,
+    has_custom_freeform: bool,
     remove_color_mode: bool,
     remove_gradient_mode: bool,
     eyedropper_generation: u64,
@@ -845,15 +1256,130 @@ struct ColorPickerPanelState {
     eyedropper_alpha: f32,
     eyedropper_restore: Color,
     eyedropper_preview: Option<Color>,
+    drag_offset: Point<Pixels>,
+    panel_drag: Option<(Point<Pixels>, Point<Pixels>)>,
 }
 
 impl ColorPickerPanelState {
     fn new(fill: &ColorFill, cx: &mut Context<Self>) -> Self {
         let initial_color = fill.primary_color();
         let hex = initial_color.to_hex();
-        let (last_solid, last_gradient, has_custom_gradient) = match fill {
-            ColorFill::Solid(c) => (*c, default_gradient_from_solid(*c), false),
-            ColorFill::LinearGradient(g) => (g.stops[0].color, g.clone(), true),
+        let (
+            last_solid,
+            last_gradient,
+            has_custom_gradient,
+            last_radial,
+            has_custom_radial,
+            last_conic,
+            has_custom_conic,
+            last_diamond,
+            has_custom_diamond,
+            last_freeform,
+            has_custom_freeform,
+        ) = match fill {
+            ColorFill::Solid(c) => {
+                let g = default_gradient_from_solid(*c);
+                let r = RadialGradient::from_linear(&g);
+                let co = ConicGradient::from_linear(&g);
+                let di = DiamondGradient::from_linear(&g);
+                let ff = FreeformGradient::from_linear(&g);
+                (*c, g, false, r, false, co, false, di, false, ff, false)
+            }
+            ColorFill::LinearGradient(g) => {
+                let r = RadialGradient::from_linear(g);
+                let co = ConicGradient::from_linear(g);
+                let di = DiamondGradient::from_linear(g);
+                let ff = FreeformGradient::from_linear(g);
+                (
+                    g.stops[0].color,
+                    g.clone(),
+                    true,
+                    r,
+                    false,
+                    co,
+                    false,
+                    di,
+                    false,
+                    ff,
+                    false,
+                )
+            }
+            ColorFill::RadialGradient(r) => {
+                let g = r.to_linear(135.0);
+                let co = ConicGradient::from_linear(&g);
+                let di = DiamondGradient::from_linear(&g);
+                let ff = FreeformGradient::from_linear(&g);
+                (
+                    r.stops[0].color,
+                    g,
+                    false,
+                    r.clone(),
+                    true,
+                    co,
+                    false,
+                    di,
+                    false,
+                    ff,
+                    false,
+                )
+            }
+            ColorFill::ConicGradient(co) => {
+                let g = co.to_linear(135.0);
+                let r = RadialGradient::from_linear(&g);
+                let di = DiamondGradient::from_linear(&g);
+                let ff = FreeformGradient::from_linear(&g);
+                (
+                    co.stops[0].color,
+                    g,
+                    false,
+                    r,
+                    false,
+                    co.clone(),
+                    true,
+                    di,
+                    false,
+                    ff,
+                    false,
+                )
+            }
+            ColorFill::DiamondGradient(di) => {
+                let g = di.to_linear(135.0);
+                let r = RadialGradient::from_linear(&g);
+                let co = ConicGradient::from_linear(&g);
+                let ff = FreeformGradient::from_linear(&g);
+                (
+                    di.stops[0].color,
+                    g,
+                    false,
+                    r,
+                    false,
+                    co,
+                    false,
+                    di.clone(),
+                    true,
+                    ff,
+                    false,
+                )
+            }
+            ColorFill::FreeformGradient(ff) => {
+                let g = ff.to_linear(135.0);
+                let r = RadialGradient::from_linear(&g);
+                let co = ConicGradient::from_linear(&g);
+                let di = DiamondGradient::from_linear(&g);
+                (
+                    ff.points[0].color,
+                    g,
+                    false,
+                    r,
+                    false,
+                    co,
+                    false,
+                    di,
+                    false,
+                    ff.clone(),
+                    true,
+                )
+            }
         };
         Self {
             focus_handle: cx.focus_handle(),
@@ -867,7 +1393,15 @@ impl ColorPickerPanelState {
             last_selected_stop: 0,
             last_solid,
             last_gradient,
+            last_radial,
+            last_conic,
+            last_diamond,
+            last_freeform,
             has_custom_gradient,
+            has_custom_radial,
+            has_custom_conic,
+            has_custom_diamond,
+            has_custom_freeform,
             remove_color_mode: false,
             remove_gradient_mode: false,
             eyedropper_generation: 0,
@@ -875,6 +1409,8 @@ impl ColorPickerPanelState {
             eyedropper_alpha: initial_color.a,
             eyedropper_restore: initial_color,
             eyedropper_preview: None,
+            drag_offset: Point::default(),
+            panel_drag: None,
         }
     }
 
@@ -924,6 +1460,30 @@ impl ColorPickerPanelState {
                 self.last_gradient = next_g.clone();
                 ColorFill::LinearGradient(next_g)
             }
+            ColorFill::RadialGradient(g) => {
+                let idx = self.selected_stop.min(g.stops.len().saturating_sub(1));
+                let next_g = g.set_stop_color(idx, color);
+                self.last_radial = next_g.clone();
+                ColorFill::RadialGradient(next_g)
+            }
+            ColorFill::ConicGradient(g) => {
+                let idx = self.selected_stop.min(g.stops.len().saturating_sub(1));
+                let next_g = g.with_stop_color(idx, color);
+                self.last_conic = next_g.clone();
+                ColorFill::ConicGradient(next_g)
+            }
+            ColorFill::DiamondGradient(g) => {
+                let idx = self.selected_stop.min(g.stops.len().saturating_sub(1));
+                let next_g = g.with_stop_color(idx, color);
+                self.last_diamond = next_g.clone();
+                ColorFill::DiamondGradient(next_g)
+            }
+            ColorFill::FreeformGradient(g) => {
+                let idx = self.selected_stop.min(g.points.len().saturating_sub(1));
+                let next_g = g.with_point_color(idx, color);
+                self.last_freeform = next_g.clone();
+                ColorFill::FreeformGradient(next_g)
+            }
         }
     }
 
@@ -965,6 +1525,54 @@ impl ColorPickerPanelState {
                 self.last_selected_stop = self.selected_stop;
                 if !self.eyedropper_active {
                     let c = g.stops[self.selected_stop].color;
+                    self.sync_color(c, is_focused, stop_changed);
+                }
+            }
+            ColorFill::RadialGradient(g) => {
+                self.last_radial = g.clone();
+                self.has_custom_radial = true;
+                let max_idx = g.stops.len().saturating_sub(1);
+                self.selected_stop = self.selected_stop.min(max_idx);
+                let stop_changed = self.selected_stop != self.last_selected_stop;
+                self.last_selected_stop = self.selected_stop;
+                if !self.eyedropper_active {
+                    let c = g.stops[self.selected_stop].color;
+                    self.sync_color(c, is_focused, stop_changed);
+                }
+            }
+            ColorFill::ConicGradient(g) => {
+                self.last_conic = g.clone();
+                self.has_custom_conic = true;
+                let max_idx = g.stops.len().saturating_sub(1);
+                self.selected_stop = self.selected_stop.min(max_idx);
+                let stop_changed = self.selected_stop != self.last_selected_stop;
+                self.last_selected_stop = self.selected_stop;
+                if !self.eyedropper_active {
+                    let c = g.stops[self.selected_stop].color;
+                    self.sync_color(c, is_focused, stop_changed);
+                }
+            }
+            ColorFill::DiamondGradient(g) => {
+                self.last_diamond = g.clone();
+                self.has_custom_diamond = true;
+                let max_idx = g.stops.len().saturating_sub(1);
+                self.selected_stop = self.selected_stop.min(max_idx);
+                let stop_changed = self.selected_stop != self.last_selected_stop;
+                self.last_selected_stop = self.selected_stop;
+                if !self.eyedropper_active {
+                    let c = g.stops[self.selected_stop].color;
+                    self.sync_color(c, is_focused, stop_changed);
+                }
+            }
+            ColorFill::FreeformGradient(g) => {
+                self.last_freeform = g.clone();
+                self.has_custom_freeform = true;
+                let max_idx = g.points.len().saturating_sub(1);
+                self.selected_stop = self.selected_stop.min(max_idx);
+                let stop_changed = self.selected_stop != self.last_selected_stop;
+                self.last_selected_stop = self.selected_stop;
+                if !self.eyedropper_active {
+                    let c = g.points[self.selected_stop].color;
                     self.sync_color(c, is_focused, stop_changed);
                 }
             }
@@ -1238,6 +1846,9 @@ pub struct ColorPicker {
     id: ElementId,
     fill: ColorFill,
     allow_gradient: bool,
+    allow_radial_gradient: bool,
+    allow_extended_gradients: bool,
+    selected_index: Option<usize>,
     show_hex: bool,
     outline: bool,
     label: Option<SharedString>,
@@ -1246,6 +1857,8 @@ pub struct ColorPicker {
     open: Option<bool>,
     inline_panel: bool,
     compact: bool,
+    draggable: bool,
+    close_on_outside_click: bool,
     width: Option<Pixels>,
     disabled: bool,
     driven: bool,
@@ -1254,6 +1867,7 @@ pub struct ColorPicker {
     custom_gradients: Vec<LinearGradient>,
     on_toggle_open: Option<ActionCallback>,
     on_close: Option<ActionCallback>,
+    on_select_index: Option<IndexCallback>,
     on_change: Option<ColorCallback>,
     on_fill_change: Option<FillCallback>,
     on_add_color: Option<ColorCallback>,
@@ -1273,6 +1887,9 @@ impl ColorPicker {
             id: id.into(),
             fill: ColorFill::Solid(color),
             allow_gradient: false,
+            allow_radial_gradient: false,
+            allow_extended_gradients: false,
+            selected_index: None,
             show_hex: false,
             outline: false,
             label: None,
@@ -1281,6 +1898,8 @@ impl ColorPicker {
             open: None,
             inline_panel: false,
             compact: false,
+            draggable: true,
+            close_on_outside_click: true,
             width: None,
             disabled: false,
             driven: false,
@@ -1289,6 +1908,7 @@ impl ColorPicker {
             custom_gradients: Vec::new(),
             on_toggle_open: None,
             on_close: None,
+            on_select_index: None,
             on_change: None,
             on_fill_change: None,
             on_add_color: None,
@@ -1309,6 +1929,9 @@ impl ColorPicker {
             id: id.into(),
             fill: fill.into(),
             allow_gradient: true,
+            allow_radial_gradient: false,
+            allow_extended_gradients: false,
+            selected_index: None,
             show_hex: false,
             outline: false,
             label: None,
@@ -1317,6 +1940,8 @@ impl ColorPicker {
             open: None,
             inline_panel: false,
             compact: false,
+            draggable: true,
+            close_on_outside_click: true,
             width: None,
             disabled: false,
             driven: false,
@@ -1325,6 +1950,7 @@ impl ColorPicker {
             custom_gradients: Vec::new(),
             on_toggle_open: None,
             on_close: None,
+            on_select_index: None,
             on_change: None,
             on_fill_change: None,
             on_add_color: None,
@@ -1341,6 +1967,46 @@ impl ColorPicker {
 
     pub fn allow_gradient(mut self, allow: bool) -> Self {
         self.allow_gradient = allow;
+        self
+    }
+
+    /// Enables the Radial gradient tab alongside Solid and Linear when `allow_gradient` is true.
+    pub fn allow_radial_gradient(mut self, allow: bool) -> Self {
+        self.allow_radial_gradient = allow;
+        self
+    }
+
+    /// Enables all 6 fill modes (`Solid`, `Linear`, `Radial`, `Conic`, `Diamond`, `Freeform`)
+    /// using an icon-only segmented switcher with tooltips. Defaults to `false`.
+    pub fn allow_extended_gradients(mut self, allow: bool) -> Self {
+        self.allow_extended_gradients = allow;
+        self
+    }
+
+    /// Optional externally controlled active stop/point index (syncs on-canvas selection).
+    pub fn selected_index(mut self, index: Option<usize>) -> Self {
+        self.selected_index = index;
+        self
+    }
+
+    /// Notified when the user selects a different stop or freeform point inside the panel.
+    pub fn on_select_index(mut self, cb: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select_index = Some(Rc::new(cb));
+        self
+    }
+
+    /// Shows a top `grip-vertical` drag zone on floating popovers so the user can reposition them.
+    /// Defaults to `true`.
+    pub fn draggable(mut self, draggable: bool) -> Self {
+        self.draggable = draggable;
+        self
+    }
+
+    /// Whether clicking outside a floating popover closes it. Defaults to `true`.
+    /// Set to `false` when the user needs to interact with on-canvas handles (e.g. gradients)
+    /// while the picker remains open.
+    pub fn close_on_outside_click(mut self, close: bool) -> Self {
+        self.close_on_outside_click = close;
         self
     }
 
@@ -1762,6 +2428,7 @@ impl ColorPicker {
         disabled: bool,
         panel_state: &gpui::Entity<ColorPickerPanelState>,
         emit_fill: Option<FillCallback>,
+        on_select_index: Option<IndexCallback>,
         theme: &Theme,
         density: Density,
         window: &Window,
@@ -1790,6 +2457,7 @@ impl ColorPicker {
             let st_ent = panel_state.clone();
             let g_clone = grad.clone();
             let emit = emit_fill.clone();
+            let sel_cb = on_select_index.clone();
             Button::icon_square("plus")
                 .id(SharedString::from(format!("{id}-stop-add")))
                 .compact()
@@ -1798,14 +2466,17 @@ impl ColorPicker {
                 .on_click(move |w, cx| {
                     if let Some(ref cb) = emit {
                         w.blur(cx);
-                        let next = st_ent.update(cx, |st, cx| {
+                        let (next, new_idx) = st_ent.update(cx, |st, cx| {
                             let s = st.selected_stop.min(g_clone.stops.len().saturating_sub(1));
                             let (next, new_idx) = g_clone.add_stop_midpoint(s);
                             st.selected_stop = new_idx;
                             st.last_gradient = next.clone();
                             cx.notify();
-                            next
+                            (next, new_idx)
                         });
+                        if let Some(ref scb) = sel_cb {
+                            scb(new_idx, w, cx);
+                        }
                         cb(ColorFill::LinearGradient(next), w, cx);
                     }
                 })
@@ -1817,6 +2488,7 @@ impl ColorPicker {
             let st_ent = panel_state.clone();
             let g_clone = grad.clone();
             let emit = emit_fill.clone();
+            let sel_cb = on_select_index.clone();
             Button::icon_square("arrows-left-right")
                 .id(SharedString::from(format!("{id}-stop-rev")))
                 .compact()
@@ -1825,7 +2497,7 @@ impl ColorPicker {
                 .on_click(move |w, cx| {
                     if let Some(ref cb) = emit {
                         w.blur(cx);
-                        let next = st_ent.update(cx, |st, cx| {
+                        let (next, next_sel) = st_ent.update(cx, |st, cx| {
                             let next = g_clone.reversed();
                             let count = next.stops.len();
                             if count > 0 {
@@ -1834,8 +2506,11 @@ impl ColorPicker {
                             }
                             st.last_gradient = next.clone();
                             cx.notify();
-                            next
+                            (next, st.selected_stop)
                         });
+                        if let Some(ref scb) = sel_cb {
+                            scb(next_sel, w, cx);
+                        }
                         cb(ColorFill::LinearGradient(next), w, cx);
                     }
                 })
@@ -1871,6 +2546,7 @@ impl ColorPicker {
             let st_ent = panel_state.clone();
             let g_clone = grad.clone();
             let emit = emit_fill.clone();
+            let sel_cb = on_select_index.clone();
             Button::icon_square("trash")
                 .id(SharedString::from(format!("{id}-stop-del")))
                 .compact()
@@ -1880,14 +2556,17 @@ impl ColorPicker {
                 .on_click(move |w, cx| {
                     if let Some(ref cb) = emit {
                         w.blur(cx);
-                        let next = st_ent.update(cx, |st, cx| {
+                        let (next, next_sel) = st_ent.update(cx, |st, cx| {
                             let s = st.selected_stop.min(g_clone.stops.len().saturating_sub(1));
                             let (next, next_sel) = g_clone.remove_stop(s);
                             st.selected_stop = next_sel;
                             st.last_gradient = next.clone();
                             cx.notify();
-                            next
+                            (next, next_sel)
                         });
+                        if let Some(ref scb) = sel_cb {
+                            scb(next_sel, w, cx);
+                        }
                         cb(ColorFill::LinearGradient(next), w, cx);
                     }
                 })
@@ -1957,6 +2636,8 @@ impl ColorPicker {
             let drag_id = bar_id.clone();
             let st_move = panel_state.clone();
             let emit_move = emit.clone();
+            let sel_down = on_select_index.clone();
+            let sel_move = on_select_index.clone();
 
             ramp_track = ramp_track
                 .cursor(CursorStyle::PointingHand)
@@ -1965,13 +2646,16 @@ impl ColorPicker {
                     window.blur(cx);
                     if let Some(b) = cell.get() {
                         let ratio = Self::ratio_for_x(ev.position.x.as_f32(), b);
-                        let next = st_down.update(cx, |st, cx| {
+                        let (next, new_idx) = st_down.update(cx, |st, cx| {
                             let (next, new_idx) = g_down.add_stop_at(ratio);
                             st.selected_stop = new_idx;
                             st.last_gradient = next.clone();
                             cx.notify();
-                            next
+                            (next, new_idx)
                         });
+                        if let Some(ref scb) = sel_down {
+                            scb(new_idx, window, cx);
+                        }
                         emit_down(ColorFill::LinearGradient(next), window, cx);
                     }
                 })
@@ -1985,7 +2669,7 @@ impl ColorPicker {
                     move |ev: &DragMoveEvent<GradientStopDrag>, window, cx| {
                         if ev.drag(cx).id == drag_id {
                             let ratio = Self::ratio_for_x(ev.event.position.x.as_f32(), ev.bounds);
-                            let next = st_move.update(cx, |st, cx| {
+                            let (next, next_idx) = st_move.update(cx, |st, cx| {
                                 let cur_idx = st
                                     .selected_stop
                                     .min(st.last_gradient.stops.len().saturating_sub(1));
@@ -1993,8 +2677,11 @@ impl ColorPicker {
                                 st.selected_stop = next_idx;
                                 st.last_gradient = next.clone();
                                 cx.notify();
-                                next
+                                (next, next_idx)
                             });
+                            if let Some(ref scb) = sel_move {
+                                scb(next_idx, window, cx);
+                            }
                             emit_move(ColorFill::LinearGradient(next), window, cx);
                         }
                     },
@@ -2008,6 +2695,8 @@ impl ColorPicker {
             } else {
                 theme.text.primary
             };
+            let st_select = panel_state.clone();
+            let sel_cb = on_select_index.clone();
             let handle_id = SharedString::from(format!("{id}-stop-handle-{i}"));
             let mut handle = div()
                 .id(handle_id)
@@ -2032,7 +2721,6 @@ impl ColorPicker {
                 );
 
             if !disabled {
-                let st_select = panel_state.clone();
                 handle = handle.cursor(CursorStyle::PointingHand).on_mouse_down(
                     MouseButton::Left,
                     move |_, window, cx| {
@@ -2042,6 +2730,9 @@ impl ColorPicker {
                             st.selected_stop = i;
                             cx.notify();
                         });
+                        if let Some(ref scb) = sel_cb {
+                            scb(i, window, cx);
+                        }
                     },
                 );
                 if can_edit {
@@ -2099,10 +2790,1674 @@ impl ColorPicker {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn build_radial_gradient_section(
+        id: &ElementId,
+        grad: &RadialGradient,
+        selected_stop: usize,
+        disabled: bool,
+        panel_state: &gpui::Entity<ColorPickerPanelState>,
+        emit_fill: Option<FillCallback>,
+        on_select_index: Option<IndexCallback>,
+        theme: &Theme,
+        density: Density,
+        window: &Window,
+    ) -> impl IntoElement {
+        let sizes = theme.control_sizes(density);
+        let thumb_size = sizes.slider_thumb;
+        let thumb_radius = px(theme.slider.thumb_radius.min(thumb_size * 0.5));
+        let hit_h = thumb_size.max(sizes.min_hit_target);
+        let rail_h = (sizes.color_rail * 1.6).round();
+        let sel = selected_stop.min(grad.stops.len().saturating_sub(1));
+        let active_stop = grad.stops[sel];
+
+        let stop_summary = format!(
+            "Stop {}/{} · {:.0}% · α {:.0}%",
+            sel + 1,
+            grad.stops.len(),
+            active_stop.position * 100.0,
+            active_stop.color.a * 100.0
+        );
+
+        let can_add = !disabled && emit_fill.is_some() && grad.stops.len() < MAX_GRADIENT_STOPS;
+        let can_remove = !disabled && emit_fill.is_some() && grad.stops.len() > MIN_GRADIENT_STOPS;
+        let can_edit = !disabled && emit_fill.is_some();
+
+        let add_btn = {
+            let st_ent = panel_state.clone();
+            let g_clone = grad.clone();
+            let emit = emit_fill.clone();
+            let sel_cb = on_select_index.clone();
+            Button::icon_square("plus")
+                .id(SharedString::from(format!("{id}-rstop-add")))
+                .compact()
+                .disabled(!can_add)
+                .tooltip("Add stop")
+                .on_click(move |w, cx| {
+                    if let Some(ref cb) = emit {
+                        w.blur(cx);
+                        let (next, new_idx) = st_ent.update(cx, |st, cx| {
+                            let s = st.selected_stop.min(g_clone.stops.len().saturating_sub(1));
+                            let (next, new_idx) = g_clone.add_stop_midpoint(s);
+                            st.selected_stop = new_idx;
+                            st.last_radial = next.clone();
+                            cx.notify();
+                            (next, new_idx)
+                        });
+                        if let Some(ref scb) = sel_cb {
+                            scb(new_idx, w, cx);
+                        }
+                        cb(ColorFill::RadialGradient(next), w, cx);
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+        };
+
+        let reverse_btn = {
+            let st_ent = panel_state.clone();
+            let g_clone = grad.clone();
+            let emit = emit_fill.clone();
+            let sel_cb = on_select_index.clone();
+            Button::icon_square("arrows-left-right")
+                .id(SharedString::from(format!("{id}-rstop-rev")))
+                .compact()
+                .disabled(!can_edit)
+                .tooltip("Reverse stops")
+                .on_click(move |w, cx| {
+                    if let Some(ref cb) = emit {
+                        w.blur(cx);
+                        let (next, next_sel) = st_ent.update(cx, |st, cx| {
+                            let next = g_clone.reversed();
+                            let count = next.stops.len();
+                            if count > 0 {
+                                st.selected_stop =
+                                    (count - 1).saturating_sub(st.selected_stop.min(count - 1));
+                            }
+                            st.last_radial = next.clone();
+                            cx.notify();
+                            (next, st.selected_stop)
+                        });
+                        if let Some(ref scb) = sel_cb {
+                            scb(next_sel, w, cx);
+                        }
+                        cb(ColorFill::RadialGradient(next), w, cx);
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+        };
+
+        let remove_btn = {
+            let st_ent = panel_state.clone();
+            let g_clone = grad.clone();
+            let emit = emit_fill.clone();
+            let sel_cb = on_select_index.clone();
+            Button::icon_square("trash")
+                .id(SharedString::from(format!("{id}-rstop-del")))
+                .compact()
+                .danger(true)
+                .disabled(!can_remove)
+                .tooltip("Remove stop")
+                .on_click(move |w, cx| {
+                    if let Some(ref cb) = emit {
+                        w.blur(cx);
+                        let (next, next_sel) = st_ent.update(cx, |st, cx| {
+                            let s = st.selected_stop.min(g_clone.stops.len().saturating_sub(1));
+                            let (next, next_sel) = g_clone.remove_stop(s);
+                            st.selected_stop = next_sel;
+                            st.last_radial = next.clone();
+                            cx.notify();
+                            (next, next_sel)
+                        });
+                        if let Some(ref scb) = sel_cb {
+                            scb(next_sel, w, cx);
+                        }
+                        cb(ColorFill::RadialGradient(next), w, cx);
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+        };
+
+        let header_row = Row::new()
+            .fill()
+            .justify_between()
+            .theme(theme.clone())
+            .density(density)
+            .child(
+                Text::new(stop_summary)
+                    .xs()
+                    .mono()
+                    .secondary()
+                    .nowrap()
+                    .theme(theme.clone()),
+            )
+            .child(
+                Row::new()
+                    .gap_small()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(add_btn)
+                    .child(reverse_btn)
+                    .child(remove_btn),
+            );
+
+        let bar_id = ElementId::Name(SharedString::from(format!("{id}-rramp-bar")));
+        let bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+        let bounds_writer = bounds_cell.clone();
+        let tracker = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, _, _| bounds_writer.set(Some(bounds)),
+        );
+        let ramp_preview = LinearGradient::new(90.0, grad.stops.clone());
+        let mut ramp_track = div()
+            .id(bar_id.clone())
+            .relative()
+            .w_full()
+            .h(px(hit_h))
+            .flex()
+            .items_center()
+            .child(div().absolute().inset_0().child(tracker))
+            .child(
+                div().w_full().h(px(rail_h)).child(
+                    FillPreview::new(ramp_preview)
+                        .radius(px(theme.frame.radius_min))
+                        .checkerboard(true)
+                        .bordered(true)
+                        .fill_size()
+                        .theme(theme.clone())
+                        .density(density),
+                ),
+            );
+
+        if can_edit && let Some(ref emit) = emit_fill {
+            let st_down = panel_state.clone();
+            let g_down = grad.clone();
+            let emit_down = emit.clone();
+            let cell = bounds_cell;
+            let drag_id = bar_id.clone();
+            let st_move = panel_state.clone();
+            let emit_move = emit.clone();
+            let sel_down = on_select_index.clone();
+            let sel_move = on_select_index.clone();
+            ramp_track = ramp_track
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    cx.stop_propagation();
+                    window.blur(cx);
+                    if let Some(b) = cell.get() {
+                        let ratio = Self::ratio_for_x(ev.position.x.as_f32(), b);
+                        let (next, new_idx) = st_down.update(cx, |st, cx| {
+                            let (next, new_idx) = g_down.add_stop_at(ratio);
+                            st.selected_stop = new_idx;
+                            st.last_radial = next.clone();
+                            cx.notify();
+                            (next, new_idx)
+                        });
+                        if let Some(ref scb) = sel_down {
+                            scb(new_idx, window, cx);
+                        }
+                        emit_down(ColorFill::RadialGradient(next), window, cx);
+                    }
+                })
+                .on_drag(
+                    GradientStopDrag {
+                        id: drag_id.clone(),
+                    },
+                    |_, _, _, cx| cx.new(|_| EmptyDragView),
+                )
+                .on_drag_move::<GradientStopDrag>(
+                    move |ev: &DragMoveEvent<GradientStopDrag>, window, cx| {
+                        if ev.drag(cx).id == drag_id {
+                            let ratio = Self::ratio_for_x(ev.event.position.x.as_f32(), ev.bounds);
+                            let (next, next_idx) = st_move.update(cx, |st, cx| {
+                                let cur_idx = st
+                                    .selected_stop
+                                    .min(st.last_radial.stops.len().saturating_sub(1));
+                                let (next, next_idx) = st.last_radial.move_stop(cur_idx, ratio);
+                                st.selected_stop = next_idx;
+                                st.last_radial = next.clone();
+                                cx.notify();
+                                (next, next_idx)
+                            });
+                            if let Some(ref scb) = sel_move {
+                                scb(next_idx, window, cx);
+                            }
+                            emit_move(ColorFill::RadialGradient(next), window, cx);
+                        }
+                    },
+                );
+        }
+
+        for (i, stop) in grad.stops.iter().copied().enumerate() {
+            let is_sel = i == sel;
+            let ring_color = if is_sel {
+                theme.accent
+            } else {
+                theme.text.primary
+            };
+            let st_select = panel_state.clone();
+            let sel_cb = on_select_index.clone();
+            let handle_id = SharedString::from(format!("{id}-rstop-handle-{i}"));
+            let mut handle = div()
+                .id(handle_id)
+                .absolute()
+                .left(relative(stop.position))
+                .ml(px(-thumb_size * 0.5))
+                .w(px(thumb_size))
+                .h(px(thumb_size))
+                .p(px(theme.frame.radius_min))
+                .rounded(thumb_radius)
+                .bg(to_hsla(ring_color))
+                .child(
+                    div().size_full().rounded_full().overflow_hidden().child(
+                        FillPreview::new(stop.color)
+                            .radius(thumb_radius)
+                            .checkerboard(true)
+                            .bordered(false)
+                            .fill_size()
+                            .theme(theme.clone())
+                            .density(density),
+                    ),
+                );
+            if !disabled {
+                handle = handle.cursor(CursorStyle::PointingHand).on_mouse_down(
+                    MouseButton::Left,
+                    move |_, window, cx| {
+                        cx.stop_propagation();
+                        window.blur(cx);
+                        st_select.update(cx, |st, cx| {
+                            st.selected_stop = i;
+                            cx.notify();
+                        });
+                        if let Some(ref scb) = sel_cb {
+                            scb(i, window, cx);
+                        }
+                    },
+                );
+                if can_edit {
+                    handle = handle
+                        .on_drag(GradientStopDrag { id: bar_id.clone() }, |_, _, _, cx| {
+                            cx.new(|_| EmptyDragView)
+                        });
+                }
+            }
+            ramp_track = ramp_track.child(handle);
+        }
+
+        let ramp_wrapper = div().w_full().px(px(thumb_size * 0.5)).child(ramp_track);
+
+        let cb_radius = if can_edit {
+            emit_fill.clone().map(|emit| {
+                let st = panel_state.clone();
+                Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                    let radius = 0.05 + t.clamp(0.0, 1.0) * 1.45;
+                    let next = st.update(cx, |st, cx| {
+                        let next = st.last_radial.with_radius(radius);
+                        st.last_radial = next.clone();
+                        cx.notify();
+                        next
+                    });
+                    emit(ColorFill::RadialGradient(next), w, cx);
+                }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+            })
+        } else {
+            None
+        };
+        let radius_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-rad-r")).into(),
+            "Radius",
+            ((grad.radius - 0.05) / 1.45).clamp(0.0, 1.0),
+            format!("{:.0}%", grad.radius * 100.0),
+            TrackFill::Progress(theme.slider.active_bg),
+            cb_radius,
+            theme,
+            density,
+            window,
+        );
+
+        let cb_cx = if can_edit {
+            emit_fill.clone().map(|emit| {
+                let st = panel_state.clone();
+                Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                    let next = st.update(cx, |st, cx| {
+                        let next = st.last_radial.with_center(t.clamp(0.0, 1.0), st.last_radial.center[1]);
+                        st.last_radial = next.clone();
+                        cx.notify();
+                        next
+                    });
+                    emit(ColorFill::RadialGradient(next), w, cx);
+                }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+            })
+        } else {
+            None
+        };
+        let cx_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-rad-cx")).into(),
+            "Center X",
+            grad.center[0].clamp(0.0, 1.0),
+            format!("{:.0}%", grad.center[0] * 100.0),
+            TrackFill::Progress(theme.slider.active_bg),
+            cb_cx,
+            theme,
+            density,
+            window,
+        );
+
+        let cb_cy = if can_edit {
+            emit_fill.clone().map(|emit| {
+                let st = panel_state.clone();
+                Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                    let next = st.update(cx, |st, cx| {
+                        let next = st.last_radial.with_center(st.last_radial.center[0], t.clamp(0.0, 1.0));
+                        st.last_radial = next.clone();
+                        cx.notify();
+                        next
+                    });
+                    emit(ColorFill::RadialGradient(next), w, cx);
+                }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+            })
+        } else {
+            None
+        };
+        let cy_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-rad-cy")).into(),
+            "Center Y",
+            grad.center[1].clamp(0.0, 1.0),
+            format!("{:.0}%", grad.center[1] * 100.0),
+            TrackFill::Progress(theme.slider.active_bg),
+            cb_cy,
+            theme,
+            density,
+            window,
+        );
+
+        let spread_ix = match grad.spread {
+            GradientSpread::Pad => 0,
+            GradientSpread::Reflect => 1,
+            GradientSpread::Repeat => 2,
+        };
+        let mut spread_seg = SegmentedControl::new(
+            SharedString::from(format!("{id}-rad-spread")),
+            vec![
+                SegmentedOption::new("Pad"),
+                SegmentedOption::new("Reflect"),
+                SegmentedOption::new("Repeat"),
+            ],
+            spread_ix,
+        )
+        .fill(true)
+        .disabled(disabled)
+        .theme(theme.clone())
+        .density(density);
+        if can_edit && let Some(ref emit) = emit_fill {
+            let emit_sp = emit.clone();
+            let st_sp = panel_state.clone();
+            spread_seg = spread_seg.on_select(move |ix, w, cx| {
+                let spread = match ix {
+                    1 => GradientSpread::Reflect,
+                    2 => GradientSpread::Repeat,
+                    _ => GradientSpread::Pad,
+                };
+                let next = st_sp.update(cx, |st, cx| {
+                    let next = st.last_radial.with_spread(spread);
+                    st.last_radial = next.clone();
+                    cx.notify();
+                    next
+                });
+                emit_sp(ColorFill::RadialGradient(next), w, cx);
+            });
+        }
+
+        Frame::medium()
+            .surface(SurfaceKind::Field)
+            .bordered(true)
+            .fill_width()
+            .theme(theme.clone())
+            .density(density)
+            .child(header_row)
+            .child(ramp_wrapper)
+            .child(radius_row)
+            .child(cx_row)
+            .child(cy_row)
+            .child(spread_seg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_conic_gradient_section(
+        id: &ElementId,
+        grad: &ConicGradient,
+        selected_stop: usize,
+        disabled: bool,
+        panel_state: &Entity<ColorPickerPanelState>,
+        emit_fill: Option<FillCallback>,
+        on_select_index: Option<IndexCallback>,
+        theme: &Theme,
+        density: Density,
+        window: &mut Window,
+    ) -> impl IntoElement {
+        let sizes = theme.control_sizes(density);
+        let thumb_size = sizes.slider_thumb;
+        let thumb_radius = px(theme.slider.thumb_radius.min(thumb_size * 0.5));
+        let hit_h = thumb_size.max(sizes.min_hit_target);
+        let rail_h = (sizes.color_rail * 1.6).round();
+        let sel = selected_stop.min(grad.stops.len().saturating_sub(1));
+        let active_stop = grad.stops[sel];
+
+        let stop_summary = format!(
+            "Stop {}/{} · {:.0}% · α {:.0}%",
+            sel + 1,
+            grad.stops.len(),
+            active_stop.position * 100.0,
+            active_stop.color.a * 100.0
+        );
+
+        let can_add = !disabled && emit_fill.is_some() && grad.stops.len() < MAX_GRADIENT_STOPS;
+        let can_remove = !disabled && emit_fill.is_some() && grad.stops.len() > MIN_GRADIENT_STOPS;
+        let can_edit = !disabled && emit_fill.is_some();
+
+        let add_btn = {
+            let st_ent = panel_state.clone();
+            let g_clone = grad.clone();
+            let emit = emit_fill.clone();
+            let sel_cb = on_select_index.clone();
+            Button::icon_square("plus")
+                .id(SharedString::from(format!("{id}-conic-stop-add")))
+                .compact()
+                .disabled(!can_add)
+                .tooltip("Add stop")
+                .on_click(move |w, cx| {
+                    if let Some(ref cb) = emit {
+                        w.blur(cx);
+                        let (next, new_idx) = st_ent.update(cx, |st, cx| {
+                            let s = st.selected_stop.min(g_clone.stops.len().saturating_sub(1));
+                            let (next, new_idx) = g_clone.add_stop_midpoint(s);
+                            st.selected_stop = new_idx;
+                            st.last_conic = next.clone();
+                            cx.notify();
+                            (next, new_idx)
+                        });
+                        if let Some(ref scb) = sel_cb {
+                            scb(new_idx, w, cx);
+                        }
+                        cb(ColorFill::ConicGradient(next), w, cx);
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+        };
+
+        let reverse_btn = {
+            let st_ent = panel_state.clone();
+            let g_clone = grad.clone();
+            let emit = emit_fill.clone();
+            let sel_cb = on_select_index.clone();
+            Button::icon_square("arrows-left-right")
+                .id(SharedString::from(format!("{id}-conic-stop-rev")))
+                .compact()
+                .disabled(!can_edit)
+                .tooltip("Reverse stops")
+                .on_click(move |w, cx| {
+                    if let Some(ref cb) = emit {
+                        w.blur(cx);
+                        let (next, next_sel) = st_ent.update(cx, |st, cx| {
+                            let next = g_clone.reversed();
+                            let count = next.stops.len();
+                            if count > 0 {
+                                st.selected_stop =
+                                    (count - 1).saturating_sub(st.selected_stop.min(count - 1));
+                            }
+                            st.last_conic = next.clone();
+                            cx.notify();
+                            (next, st.selected_stop)
+                        });
+                        if let Some(ref scb) = sel_cb {
+                            scb(next_sel, w, cx);
+                        }
+                        cb(ColorFill::ConicGradient(next), w, cx);
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+        };
+
+        let rotate_btn = {
+            let st_ent = panel_state.clone();
+            let g_clone = grad.clone();
+            let emit = emit_fill.clone();
+            Button::icon_square("rotate-clockwise")
+                .id(SharedString::from(format!("{id}-conic-rot")))
+                .compact()
+                .disabled(!can_edit)
+                .tooltip("Rotate +45°")
+                .on_click(move |w, cx| {
+                    if let Some(ref cb) = emit {
+                        let next = st_ent.update(cx, |st, cx| {
+                            let next = g_clone.with_angle(g_clone.angle + 45.0);
+                            st.last_conic = next.clone();
+                            cx.notify();
+                            next
+                        });
+                        cb(ColorFill::ConicGradient(next), w, cx);
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+        };
+
+        let remove_btn = {
+            let st_ent = panel_state.clone();
+            let g_clone = grad.clone();
+            let emit = emit_fill.clone();
+            let sel_cb = on_select_index.clone();
+            Button::icon_square("trash")
+                .id(SharedString::from(format!("{id}-conic-stop-del")))
+                .compact()
+                .danger(true)
+                .disabled(!can_remove)
+                .tooltip("Remove stop")
+                .on_click(move |w, cx| {
+                    if let Some(ref cb) = emit {
+                        w.blur(cx);
+                        let (next, next_sel) = st_ent.update(cx, |st, cx| {
+                            let s = st.selected_stop.min(g_clone.stops.len().saturating_sub(1));
+                            let (next, next_sel) = g_clone.remove_stop(s);
+                            st.selected_stop = next_sel;
+                            st.last_conic = next.clone();
+                            cx.notify();
+                            (next, next_sel)
+                        });
+                        if let Some(ref scb) = sel_cb {
+                            scb(next_sel, w, cx);
+                        }
+                        cb(ColorFill::ConicGradient(next), w, cx);
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+        };
+
+        let header_row = Row::new()
+            .fill()
+            .justify_between()
+            .theme(theme.clone())
+            .density(density)
+            .child(
+                Text::new(stop_summary)
+                    .xs()
+                    .mono()
+                    .secondary()
+                    .nowrap()
+                    .theme(theme.clone()),
+            )
+            .child(
+                Row::new()
+                    .gap_small()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(add_btn)
+                    .child(reverse_btn)
+                    .child(rotate_btn)
+                    .child(remove_btn),
+            );
+
+        let bar_id = ElementId::Name(SharedString::from(format!("{id}-conic-bar")));
+        let bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+        let bounds_writer = bounds_cell.clone();
+        let tracker = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, _, _| bounds_writer.set(Some(bounds)),
+        );
+        let ramp_preview = LinearGradient::new(90.0, grad.stops.clone());
+        let mut ramp_track = div()
+            .id(bar_id.clone())
+            .relative()
+            .w_full()
+            .h(px(hit_h))
+            .flex()
+            .items_center()
+            .child(div().absolute().inset_0().child(tracker))
+            .child(
+                div().w_full().h(px(rail_h)).child(
+                    FillPreview::new(ramp_preview)
+                        .radius(px(theme.frame.radius_min))
+                        .checkerboard(true)
+                        .bordered(true)
+                        .fill_size()
+                        .theme(theme.clone())
+                        .density(density),
+                ),
+            );
+
+        if can_edit && let Some(ref emit) = emit_fill {
+            let st_down = panel_state.clone();
+            let g_down = grad.clone();
+            let emit_down = emit.clone();
+            let cell = bounds_cell;
+            let drag_id = bar_id.clone();
+            let st_move = panel_state.clone();
+            let emit_move = emit.clone();
+            let sel_down = on_select_index.clone();
+            let sel_move = on_select_index.clone();
+            ramp_track = ramp_track
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    cx.stop_propagation();
+                    window.blur(cx);
+                    if let Some(b) = cell.get() {
+                        let ratio = Self::ratio_for_x(ev.position.x.as_f32(), b);
+                        let (next, new_idx) = st_down.update(cx, |st, cx| {
+                            let (next, new_idx) = g_down.add_stop_at(ratio);
+                            st.selected_stop = new_idx;
+                            st.last_conic = next.clone();
+                            cx.notify();
+                            (next, new_idx)
+                        });
+                        if let Some(ref scb) = sel_down {
+                            scb(new_idx, window, cx);
+                        }
+                        emit_down(ColorFill::ConicGradient(next), window, cx);
+                    }
+                })
+                .on_drag(
+                    GradientStopDrag {
+                        id: drag_id.clone(),
+                    },
+                    |_, _, _, cx| cx.new(|_| EmptyDragView),
+                )
+                .on_drag_move::<GradientStopDrag>(
+                    move |ev: &DragMoveEvent<GradientStopDrag>, window, cx| {
+                        if ev.drag(cx).id == drag_id {
+                            let ratio = Self::ratio_for_x(ev.event.position.x.as_f32(), ev.bounds);
+                            let (next, next_idx) = st_move.update(cx, |st, cx| {
+                                let cur_idx = st
+                                    .selected_stop
+                                    .min(st.last_conic.stops.len().saturating_sub(1));
+                                let (next, next_idx) =
+                                    st.last_conic.with_stop_position(cur_idx, ratio);
+                                st.selected_stop = next_idx;
+                                st.last_conic = next.clone();
+                                cx.notify();
+                                (next, next_idx)
+                            });
+                            if let Some(ref scb) = sel_move {
+                                scb(next_idx, window, cx);
+                            }
+                            emit_move(ColorFill::ConicGradient(next), window, cx);
+                        }
+                    },
+                );
+        }
+
+        for (i, stop) in grad.stops.iter().copied().enumerate() {
+            let is_sel = i == sel;
+            let ring_color = if is_sel {
+                theme.accent
+            } else {
+                theme.text.primary
+            };
+            let handle_id = SharedString::from(format!("{id}-conic-stop-handle-{i}"));
+            let mut handle = div()
+                .id(handle_id)
+                .absolute()
+                .left(relative(stop.position))
+                .ml(px(-thumb_size * 0.5))
+                .w(px(thumb_size))
+                .h(px(thumb_size))
+                .p(px(theme.frame.radius_min))
+                .rounded(thumb_radius)
+                .bg(to_hsla(ring_color))
+                .child(
+                    div().size_full().rounded_full().overflow_hidden().child(
+                        FillPreview::new(stop.color)
+                            .radius(thumb_radius)
+                            .checkerboard(true)
+                            .bordered(false)
+                            .fill_size()
+                            .theme(theme.clone())
+                            .density(density),
+                    ),
+                );
+            if !disabled {
+                let st_select = panel_state.clone();
+                let sel_cb = on_select_index.clone();
+                handle = handle.cursor(CursorStyle::PointingHand).on_mouse_down(
+                    MouseButton::Left,
+                    move |_, window, cx| {
+                        cx.stop_propagation();
+                        window.blur(cx);
+                        st_select.update(cx, |st, cx| {
+                            st.selected_stop = i;
+                            cx.notify();
+                        });
+                        if let Some(ref scb) = sel_cb {
+                            scb(i, window, cx);
+                        }
+                    },
+                );
+                if can_edit {
+                    handle = handle
+                        .on_drag(GradientStopDrag { id: bar_id.clone() }, |_, _, _, cx| {
+                            cx.new(|_| EmptyDragView)
+                        });
+                }
+            }
+            ramp_track = ramp_track.child(handle);
+        }
+
+        let ramp_wrapper = div().w_full().px(px(thumb_size * 0.5)).child(ramp_track);
+
+        let angle_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-conic-angle")).into(),
+            "Angle",
+            (grad.angle.rem_euclid(360.0)) / 360.0,
+            format!("{:.0}°", grad.angle),
+            TrackFill::Progress(theme.slider.active_bg),
+            if can_edit {
+                emit_fill.as_ref().map(|emit| {
+                    let emit = emit.clone();
+                    let st_a = panel_state.clone();
+                    Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                        let next = st_a.update(cx, |st, cx| {
+                            let next = st.last_conic.with_angle((t * 360.0).round());
+                            st.last_conic = next.clone();
+                            cx.notify();
+                            next
+                        });
+                        emit(ColorFill::ConicGradient(next), w, cx);
+                    }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+                })
+            } else {
+                None
+            },
+            theme,
+            density,
+            window,
+        );
+        let cx_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-conic-cx")).into(),
+            "Center X",
+            grad.center[0].clamp(0.0, 1.0),
+            format!("{:.0}%", grad.center[0] * 100.0),
+            TrackFill::Progress(theme.slider.active_bg),
+            if can_edit {
+                emit_fill.as_ref().map(|emit| {
+                    let emit = emit.clone();
+                    let st_c = panel_state.clone();
+                    Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                        let next = st_c.update(cx, |st, cx| {
+                            let cy = st.last_conic.center[1];
+                            let next = st.last_conic.with_center([t.clamp(0.0, 1.0), cy]);
+                            st.last_conic = next.clone();
+                            cx.notify();
+                            next
+                        });
+                        emit(ColorFill::ConicGradient(next), w, cx);
+                    }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+                })
+            } else {
+                None
+            },
+            theme,
+            density,
+            window,
+        );
+        let cy_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-conic-cy")).into(),
+            "Center Y",
+            grad.center[1].clamp(0.0, 1.0),
+            format!("{:.0}%", grad.center[1] * 100.0),
+            TrackFill::Progress(theme.slider.active_bg),
+            if can_edit {
+                emit_fill.as_ref().map(|emit| {
+                    let emit = emit.clone();
+                    let st_c = panel_state.clone();
+                    Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                        let next = st_c.update(cx, |st, cx| {
+                            let cx_v = st.last_conic.center[0];
+                            let next = st.last_conic.with_center([cx_v, t.clamp(0.0, 1.0)]);
+                            st.last_conic = next.clone();
+                            cx.notify();
+                            next
+                        });
+                        emit(ColorFill::ConicGradient(next), w, cx);
+                    }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+                })
+            } else {
+                None
+            },
+            theme,
+            density,
+            window,
+        );
+        let spread_ix = match grad.spread {
+            GradientSpread::Pad => 0,
+            GradientSpread::Reflect => 1,
+            GradientSpread::Repeat => 2,
+        };
+        let mut spread_seg = SegmentedControl::new(
+            SharedString::from(format!("{id}-conic-spread")),
+            vec![
+                SegmentedOption::new("Pad"),
+                SegmentedOption::new("Reflect"),
+                SegmentedOption::new("Repeat"),
+            ],
+            spread_ix,
+        )
+        .fill(true)
+        .disabled(disabled)
+        .theme(theme.clone())
+        .density(density);
+        if can_edit && let Some(ref emit) = emit_fill {
+            let emit_sp = emit.clone();
+            let st_sp = panel_state.clone();
+            spread_seg = spread_seg.on_select(move |ix, w, cx| {
+                let spread = match ix {
+                    1 => GradientSpread::Reflect,
+                    2 => GradientSpread::Repeat,
+                    _ => GradientSpread::Pad,
+                };
+                let next = st_sp.update(cx, |st, cx| {
+                    let next = st.last_conic.with_spread(spread);
+                    st.last_conic = next.clone();
+                    cx.notify();
+                    next
+                });
+                emit_sp(ColorFill::ConicGradient(next), w, cx);
+            });
+        }
+
+        Frame::medium()
+            .surface(SurfaceKind::Field)
+            .bordered(true)
+            .fill_width()
+            .theme(theme.clone())
+            .density(density)
+            .child(header_row)
+            .child(ramp_wrapper)
+            .child(angle_row)
+            .child(cx_row)
+            .child(cy_row)
+            .child(spread_seg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_diamond_gradient_section(
+        id: &ElementId,
+        grad: &DiamondGradient,
+        selected_stop: usize,
+        disabled: bool,
+        panel_state: &Entity<ColorPickerPanelState>,
+        emit_fill: Option<FillCallback>,
+        on_select_index: Option<IndexCallback>,
+        theme: &Theme,
+        density: Density,
+        window: &mut Window,
+    ) -> impl IntoElement {
+        let sizes = theme.control_sizes(density);
+        let thumb_size = sizes.slider_thumb;
+        let thumb_radius = px(theme.slider.thumb_radius.min(thumb_size * 0.5));
+        let hit_h = thumb_size.max(sizes.min_hit_target);
+        let rail_h = (sizes.color_rail * 1.6).round();
+        let sel = selected_stop.min(grad.stops.len().saturating_sub(1));
+        let active_stop = grad.stops[sel];
+
+        let stop_summary = format!(
+            "Stop {}/{} · {:.0}% · α {:.0}%",
+            sel + 1,
+            grad.stops.len(),
+            active_stop.position * 100.0,
+            active_stop.color.a * 100.0
+        );
+
+        let can_add = !disabled && emit_fill.is_some() && grad.stops.len() < MAX_GRADIENT_STOPS;
+        let can_remove = !disabled && emit_fill.is_some() && grad.stops.len() > MIN_GRADIENT_STOPS;
+        let can_edit = !disabled && emit_fill.is_some();
+
+        let add_btn = {
+            let st_ent = panel_state.clone();
+            let g_clone = grad.clone();
+            let emit = emit_fill.clone();
+            let sel_cb = on_select_index.clone();
+            Button::icon_square("plus")
+                .id(SharedString::from(format!("{id}-dia-stop-add")))
+                .compact()
+                .disabled(!can_add)
+                .tooltip("Add stop")
+                .on_click(move |w, cx| {
+                    if let Some(ref cb) = emit {
+                        w.blur(cx);
+                        let (next, new_idx) = st_ent.update(cx, |st, cx| {
+                            let s = st.selected_stop.min(g_clone.stops.len().saturating_sub(1));
+                            let (next, new_idx) = g_clone.add_stop_midpoint(s);
+                            st.selected_stop = new_idx;
+                            st.last_diamond = next.clone();
+                            cx.notify();
+                            (next, new_idx)
+                        });
+                        if let Some(ref scb) = sel_cb {
+                            scb(new_idx, w, cx);
+                        }
+                        cb(ColorFill::DiamondGradient(next), w, cx);
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+        };
+
+        let reverse_btn = {
+            let st_ent = panel_state.clone();
+            let g_clone = grad.clone();
+            let emit = emit_fill.clone();
+            let sel_cb = on_select_index.clone();
+            Button::icon_square("arrows-left-right")
+                .id(SharedString::from(format!("{id}-dia-stop-rev")))
+                .compact()
+                .disabled(!can_edit)
+                .tooltip("Reverse stops")
+                .on_click(move |w, cx| {
+                    if let Some(ref cb) = emit {
+                        w.blur(cx);
+                        let (next, next_sel) = st_ent.update(cx, |st, cx| {
+                            let next = g_clone.reversed();
+                            let count = next.stops.len();
+                            if count > 0 {
+                                st.selected_stop =
+                                    (count - 1).saturating_sub(st.selected_stop.min(count - 1));
+                            }
+                            st.last_diamond = next.clone();
+                            cx.notify();
+                            (next, st.selected_stop)
+                        });
+                        if let Some(ref scb) = sel_cb {
+                            scb(next_sel, w, cx);
+                        }
+                        cb(ColorFill::DiamondGradient(next), w, cx);
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+        };
+
+        let rotate_btn = {
+            let st_ent = panel_state.clone();
+            let g_clone = grad.clone();
+            let emit = emit_fill.clone();
+            Button::icon_square("rotate-clockwise")
+                .id(SharedString::from(format!("{id}-dia-rot")))
+                .compact()
+                .disabled(!can_edit)
+                .tooltip("Rotate +45°")
+                .on_click(move |w, cx| {
+                    if let Some(ref cb) = emit {
+                        let next = st_ent.update(cx, |st, cx| {
+                            let next = g_clone.with_angle(g_clone.angle + 45.0);
+                            st.last_diamond = next.clone();
+                            cx.notify();
+                            next
+                        });
+                        cb(ColorFill::DiamondGradient(next), w, cx);
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+        };
+
+        let remove_btn = {
+            let st_ent = panel_state.clone();
+            let g_clone = grad.clone();
+            let emit = emit_fill.clone();
+            let sel_cb = on_select_index.clone();
+            Button::icon_square("trash")
+                .id(SharedString::from(format!("{id}-dia-stop-del")))
+                .compact()
+                .danger(true)
+                .disabled(!can_remove)
+                .tooltip("Remove stop")
+                .on_click(move |w, cx| {
+                    if let Some(ref cb) = emit {
+                        w.blur(cx);
+                        let (next, next_sel) = st_ent.update(cx, |st, cx| {
+                            let s = st.selected_stop.min(g_clone.stops.len().saturating_sub(1));
+                            let (next, next_sel) = g_clone.remove_stop(s);
+                            st.selected_stop = next_sel;
+                            st.last_diamond = next.clone();
+                            cx.notify();
+                            (next, next_sel)
+                        });
+                        if let Some(ref scb) = sel_cb {
+                            scb(next_sel, w, cx);
+                        }
+                        cb(ColorFill::DiamondGradient(next), w, cx);
+                    }
+                })
+                .theme(theme.clone())
+                .density(density)
+        };
+
+        let header_row = Row::new()
+            .fill()
+            .justify_between()
+            .theme(theme.clone())
+            .density(density)
+            .child(
+                Text::new(stop_summary)
+                    .xs()
+                    .mono()
+                    .secondary()
+                    .nowrap()
+                    .theme(theme.clone()),
+            )
+            .child(
+                Row::new()
+                    .gap_small()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(add_btn)
+                    .child(reverse_btn)
+                    .child(rotate_btn)
+                    .child(remove_btn),
+            );
+
+        let bar_id = ElementId::Name(SharedString::from(format!("{id}-dia-bar")));
+        let bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+        let bounds_writer = bounds_cell.clone();
+        let tracker = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, _, _| bounds_writer.set(Some(bounds)),
+        );
+        let ramp_preview = LinearGradient::new(90.0, grad.stops.clone());
+        let mut ramp_track = div()
+            .id(bar_id.clone())
+            .relative()
+            .w_full()
+            .h(px(hit_h))
+            .flex()
+            .items_center()
+            .child(div().absolute().inset_0().child(tracker))
+            .child(
+                div().w_full().h(px(rail_h)).child(
+                    FillPreview::new(ramp_preview)
+                        .radius(px(theme.frame.radius_min))
+                        .checkerboard(true)
+                        .bordered(true)
+                        .fill_size()
+                        .theme(theme.clone())
+                        .density(density),
+                ),
+            );
+
+        if can_edit && let Some(ref emit) = emit_fill {
+            let st_down = panel_state.clone();
+            let g_down = grad.clone();
+            let emit_down = emit.clone();
+            let cell = bounds_cell;
+            let drag_id = bar_id.clone();
+            let st_move = panel_state.clone();
+            let emit_move = emit.clone();
+            let sel_down = on_select_index.clone();
+            let sel_move = on_select_index.clone();
+            ramp_track = ramp_track
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    cx.stop_propagation();
+                    window.blur(cx);
+                    if let Some(b) = cell.get() {
+                        let ratio = Self::ratio_for_x(ev.position.x.as_f32(), b);
+                        let (next, new_idx) = st_down.update(cx, |st, cx| {
+                            let (next, new_idx) = g_down.add_stop_at(ratio);
+                            st.selected_stop = new_idx;
+                            st.last_diamond = next.clone();
+                            cx.notify();
+                            (next, new_idx)
+                        });
+                        if let Some(ref scb) = sel_down {
+                            scb(new_idx, window, cx);
+                        }
+                        emit_down(ColorFill::DiamondGradient(next), window, cx);
+                    }
+                })
+                .on_drag(
+                    GradientStopDrag {
+                        id: drag_id.clone(),
+                    },
+                    |_, _, _, cx| cx.new(|_| EmptyDragView),
+                )
+                .on_drag_move::<GradientStopDrag>(
+                    move |ev: &DragMoveEvent<GradientStopDrag>, window, cx| {
+                        if ev.drag(cx).id == drag_id {
+                            let ratio = Self::ratio_for_x(ev.event.position.x.as_f32(), ev.bounds);
+                            let (next, next_idx) = st_move.update(cx, |st, cx| {
+                                let cur_idx = st
+                                    .selected_stop
+                                    .min(st.last_diamond.stops.len().saturating_sub(1));
+                                let (next, next_idx) =
+                                    st.last_diamond.with_stop_position(cur_idx, ratio);
+                                st.selected_stop = next_idx;
+                                st.last_diamond = next.clone();
+                                cx.notify();
+                                (next, next_idx)
+                            });
+                            if let Some(ref scb) = sel_move {
+                                scb(next_idx, window, cx);
+                            }
+                            emit_move(ColorFill::DiamondGradient(next), window, cx);
+                        }
+                    },
+                );
+        }
+
+        for (i, stop) in grad.stops.iter().copied().enumerate() {
+            let is_sel = i == sel;
+            let ring_color = if is_sel {
+                theme.accent
+            } else {
+                theme.text.primary
+            };
+            let handle_id = SharedString::from(format!("{id}-dia-stop-handle-{i}"));
+            let mut handle = div()
+                .id(handle_id)
+                .absolute()
+                .left(relative(stop.position))
+                .ml(px(-thumb_size * 0.5))
+                .w(px(thumb_size))
+                .h(px(thumb_size))
+                .p(px(theme.frame.radius_min))
+                .rounded(thumb_radius)
+                .bg(to_hsla(ring_color))
+                .child(
+                    div().size_full().rounded_full().overflow_hidden().child(
+                        FillPreview::new(stop.color)
+                            .radius(thumb_radius)
+                            .checkerboard(true)
+                            .bordered(false)
+                            .fill_size()
+                            .theme(theme.clone())
+                            .density(density),
+                    ),
+                );
+            if !disabled {
+                let st_select = panel_state.clone();
+                let sel_cb = on_select_index.clone();
+                handle = handle.cursor(CursorStyle::PointingHand).on_mouse_down(
+                    MouseButton::Left,
+                    move |_, window, cx| {
+                        cx.stop_propagation();
+                        window.blur(cx);
+                        st_select.update(cx, |st, cx| {
+                            st.selected_stop = i;
+                            cx.notify();
+                        });
+                        if let Some(ref scb) = sel_cb {
+                            scb(i, window, cx);
+                        }
+                    },
+                );
+                if can_edit {
+                    handle = handle
+                        .on_drag(GradientStopDrag { id: bar_id.clone() }, |_, _, _, cx| {
+                            cx.new(|_| EmptyDragView)
+                        });
+                }
+            }
+            ramp_track = ramp_track.child(handle);
+        }
+
+        let ramp_wrapper = div().w_full().px(px(thumb_size * 0.5)).child(ramp_track);
+
+        let radius_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-dia-radius")).into(),
+            "Radius",
+            ((grad.radius - 0.05) / 1.45).clamp(0.0, 1.0),
+            format!("{:.0}%", grad.radius * 100.0),
+            TrackFill::Progress(theme.slider.active_bg),
+            if can_edit {
+                emit_fill.as_ref().map(|emit| {
+                    let emit = emit.clone();
+                    let st_r = panel_state.clone();
+                    Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                        let next = st_r.update(cx, |st, cx| {
+                            let next =
+                                st.last_diamond.with_radius(0.05 + t.clamp(0.0, 1.0) * 1.45);
+                            st.last_diamond = next.clone();
+                            cx.notify();
+                            next
+                        });
+                        emit(ColorFill::DiamondGradient(next), w, cx);
+                    }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+                })
+            } else {
+                None
+            },
+            theme,
+            density,
+            window,
+        );
+        let angle_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-dia-angle")).into(),
+            "Angle",
+            (grad.angle.rem_euclid(360.0)) / 360.0,
+            format!("{:.0}°", grad.angle),
+            TrackFill::Progress(theme.slider.active_bg),
+            if can_edit {
+                emit_fill.as_ref().map(|emit| {
+                    let emit = emit.clone();
+                    let st_a = panel_state.clone();
+                    Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                        let next = st_a.update(cx, |st, cx| {
+                            let next = st.last_diamond.with_angle((t * 360.0).round());
+                            st.last_diamond = next.clone();
+                            cx.notify();
+                            next
+                        });
+                        emit(ColorFill::DiamondGradient(next), w, cx);
+                    }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+                })
+            } else {
+                None
+            },
+            theme,
+            density,
+            window,
+        );
+        let cx_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-dia-cx")).into(),
+            "Center X",
+            grad.center[0].clamp(0.0, 1.0),
+            format!("{:.0}%", grad.center[0] * 100.0),
+            TrackFill::Progress(theme.slider.active_bg),
+            if can_edit {
+                emit_fill.as_ref().map(|emit| {
+                    let emit = emit.clone();
+                    let st_c = panel_state.clone();
+                    Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                        let next = st_c.update(cx, |st, cx| {
+                            let cy = st.last_diamond.center[1];
+                            let next = st.last_diamond.with_center([t.clamp(0.0, 1.0), cy]);
+                            st.last_diamond = next.clone();
+                            cx.notify();
+                            next
+                        });
+                        emit(ColorFill::DiamondGradient(next), w, cx);
+                    }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+                })
+            } else {
+                None
+            },
+            theme,
+            density,
+            window,
+        );
+        let cy_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-dia-cy")).into(),
+            "Center Y",
+            grad.center[1].clamp(0.0, 1.0),
+            format!("{:.0}%", grad.center[1] * 100.0),
+            TrackFill::Progress(theme.slider.active_bg),
+            if can_edit {
+                emit_fill.as_ref().map(|emit| {
+                    let emit = emit.clone();
+                    let st_c = panel_state.clone();
+                    Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                        let next = st_c.update(cx, |st, cx| {
+                            let cx_v = st.last_diamond.center[0];
+                            let next = st.last_diamond.with_center([cx_v, t.clamp(0.0, 1.0)]);
+                            st.last_diamond = next.clone();
+                            cx.notify();
+                            next
+                        });
+                        emit(ColorFill::DiamondGradient(next), w, cx);
+                    }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+                })
+            } else {
+                None
+            },
+            theme,
+            density,
+            window,
+        );
+        let spread_ix = match grad.spread {
+            GradientSpread::Pad => 0,
+            GradientSpread::Reflect => 1,
+            GradientSpread::Repeat => 2,
+        };
+        let mut spread_seg = SegmentedControl::new(
+            SharedString::from(format!("{id}-dia-spread")),
+            vec![
+                SegmentedOption::new("Pad"),
+                SegmentedOption::new("Reflect"),
+                SegmentedOption::new("Repeat"),
+            ],
+            spread_ix,
+        )
+        .fill(true)
+        .disabled(disabled)
+        .theme(theme.clone())
+        .density(density);
+        if can_edit && let Some(ref emit) = emit_fill {
+            let emit_sp = emit.clone();
+            let st_sp = panel_state.clone();
+            spread_seg = spread_seg.on_select(move |ix, w, cx| {
+                let spread = match ix {
+                    1 => GradientSpread::Reflect,
+                    2 => GradientSpread::Repeat,
+                    _ => GradientSpread::Pad,
+                };
+                let next = st_sp.update(cx, |st, cx| {
+                    let next = st.last_diamond.with_spread(spread);
+                    st.last_diamond = next.clone();
+                    cx.notify();
+                    next
+                });
+                emit_sp(ColorFill::DiamondGradient(next), w, cx);
+            });
+        }
+
+        Frame::medium()
+            .surface(SurfaceKind::Field)
+            .bordered(true)
+            .fill_width()
+            .theme(theme.clone())
+            .density(density)
+            .child(header_row)
+            .child(ramp_wrapper)
+            .child(radius_row)
+            .child(angle_row)
+            .child(cx_row)
+            .child(cy_row)
+            .child(spread_seg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_freeform_gradient_section(
+        id: &ElementId,
+        grad: &FreeformGradient,
+        selected_stop: usize,
+        disabled: bool,
+        panel_state: &Entity<ColorPickerPanelState>,
+        emit_fill: Option<FillCallback>,
+        on_select_index: Option<IndexCallback>,
+        theme: &Theme,
+        density: Density,
+        window: &mut Window,
+    ) -> impl IntoElement {
+        let sizes = theme.control_sizes(density);
+        let sel = selected_stop.min(grad.points.len().saturating_sub(1));
+        let sel_pt = grad.points[sel];
+        let can_edit = !disabled && emit_fill.is_some();
+
+        let header_info = Text::new(format!(
+            "Point {}/{} · Spread {:.0}%",
+            sel + 1,
+            grad.points.len(),
+            sel_pt.spread * 100.0
+        ))
+        .xs()
+        .mono()
+        .secondary()
+        .nowrap()
+        .theme(theme.clone());
+
+        let mut add_btn = Button::icon_square("plus")
+            .id(SharedString::from(format!("{id}-ff-add")))
+            .compact()
+            .tooltip("Add point")
+            .disabled(!can_edit || grad.points.len() >= MAX_FREEFORM_POINTS)
+            .theme(theme.clone())
+            .density(density);
+        if can_edit && let Some(ref emit) = emit_fill {
+            let cb = emit.clone();
+            let st_add = panel_state.clone();
+            let sel_idx_cb = on_select_index.clone();
+            add_btn = add_btn.on_click(move |w, cx| {
+                let (next, idx) = st_add.update(cx, |st, cx| {
+                    let (next, idx) = st.last_freeform.add_point_auto();
+                    st.last_freeform = next.clone();
+                    st.selected_stop = idx;
+                    cx.notify();
+                    (next, idx)
+                });
+                if let Some(ref scb) = sel_idx_cb {
+                    scb(idx, w, cx);
+                }
+                cb(ColorFill::FreeformGradient(next), w, cx);
+            });
+        }
+
+        let mut reset_btn = Button::icon_square("refresh")
+            .id(SharedString::from(format!("{id}-ff-reset")))
+            .compact()
+            .tooltip("Reset points")
+            .disabled(!can_edit)
+            .theme(theme.clone())
+            .density(density);
+        if can_edit && let Some(ref emit) = emit_fill {
+            let cb = emit.clone();
+            let st_res = panel_state.clone();
+            let sel_idx_cb = on_select_index.clone();
+            reset_btn = reset_btn.on_click(move |w, cx| {
+                let next = st_res.update(cx, |st, cx| {
+                    let next = FreeformGradient::default_four_corner();
+                    st.last_freeform = next.clone();
+                    st.selected_stop = 0;
+                    cx.notify();
+                    next
+                });
+                if let Some(ref scb) = sel_idx_cb {
+                    scb(0, w, cx);
+                }
+                cb(ColorFill::FreeformGradient(next), w, cx);
+            });
+        }
+
+        let mut del_btn = Button::icon_square("trash")
+            .id(SharedString::from(format!("{id}-ff-del")))
+            .compact()
+            .danger(true)
+            .tooltip("Delete point")
+            .disabled(!can_edit || grad.points.len() <= MIN_FREEFORM_POINTS)
+            .theme(theme.clone())
+            .density(density);
+        if can_edit && let Some(ref emit) = emit_fill {
+            let cb = emit.clone();
+            let st_del = panel_state.clone();
+            let sel_idx_cb = on_select_index.clone();
+            del_btn = del_btn.on_click(move |w, cx| {
+                let (next, idx) = st_del.update(cx, |st, cx| {
+                    let (next, idx) = st.last_freeform.remove_point(sel);
+                    st.last_freeform = next.clone();
+                    st.selected_stop = idx;
+                    cx.notify();
+                    (next, idx)
+                });
+                if let Some(ref scb) = sel_idx_cb {
+                    scb(idx, w, cx);
+                }
+                cb(ColorFill::FreeformGradient(next), w, cx);
+            });
+        }
+
+        let header_row = Row::new()
+            .fill()
+            .align_center(true)
+            .justify_between()
+            .gap_small()
+            .theme(theme.clone())
+            .child(div().flex_1().min_w_0().child(header_info))
+            .child(
+                Row::new()
+                    .gap_small()
+                    .theme(theme.clone())
+                    .child(add_btn)
+                    .child(reset_btn)
+                    .child(del_btn),
+            );
+
+        let mut point_row = Row::new().wrap().gap_small().theme(theme.clone());
+        let chip_d = sizes.slider_thumb;
+        let chip_r = px(theme.slider.thumb_radius.min(chip_d * 0.5));
+        for (i, pt) in grad.points.iter().enumerate() {
+            let active = i == sel;
+            let ring_color = if active {
+                theme.accent
+            } else {
+                theme.text.primary
+            };
+            let st_pt = panel_state.clone();
+            let sel_idx_cb = on_select_index.clone();
+            let chip = div()
+                .id(SharedString::from(format!("{id}-ff-pt-{i}")))
+                .w(px(chip_d))
+                .h(px(chip_d))
+                .p(px(theme.frame.radius_min))
+                .rounded(chip_r)
+                .bg(to_hsla(ring_color))
+                .child(
+                    div().size_full().rounded_full().overflow_hidden().child(
+                        FillPreview::new(pt.color)
+                            .radius(chip_r)
+                            .checkerboard(true)
+                            .bordered(false)
+                            .fill_size()
+                            .theme(theme.clone())
+                            .density(density),
+                    ),
+                )
+                .when(can_edit, |d| {
+                    d.cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            cx.stop_propagation();
+                            w.blur(cx);
+                            st_pt.update(cx, |st, cx| {
+                                st.selected_stop = i;
+                                cx.notify();
+                            });
+                            if let Some(ref scb) = sel_idx_cb {
+                                scb(i, w, cx);
+                            }
+                        })
+                });
+            point_row = point_row.child(chip);
+        }
+
+        let spread_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-ff-spread")).into(),
+            "Spread",
+            ((sel_pt.spread - 0.1) / 3.9).clamp(0.0, 1.0),
+            format!("{:.0}%", sel_pt.spread * 100.0),
+            TrackFill::Progress(theme.slider.active_bg),
+            if can_edit {
+                emit_fill.as_ref().map(|emit| {
+                    let emit = emit.clone();
+                    let st_s = panel_state.clone();
+                    Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                        let next = st_s.update(cx, |st, cx| {
+                            let next = st
+                                .last_freeform
+                                .with_point_spread(st.selected_stop, 0.1 + t * 3.9);
+                            st.last_freeform = next.clone();
+                            cx.notify();
+                            next
+                        });
+                        emit(ColorFill::FreeformGradient(next), w, cx);
+                    }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+                })
+            } else {
+                None
+            },
+            theme,
+            density,
+            window,
+        );
+        let px_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-ff-px")).into(),
+            "Pos X",
+            sel_pt.pos[0].clamp(0.0, 1.0),
+            format!("{:.0}%", sel_pt.pos[0] * 100.0),
+            TrackFill::Progress(theme.slider.active_bg),
+            if can_edit {
+                emit_fill.as_ref().map(|emit| {
+                    let emit = emit.clone();
+                    let st_p = panel_state.clone();
+                    Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                        let next = st_p.update(cx, |st, cx| {
+                            let idx = st
+                                .selected_stop
+                                .min(st.last_freeform.points.len().saturating_sub(1));
+                            let py = st.last_freeform.points[idx].pos[1];
+                            let next = st
+                                .last_freeform
+                                .with_point_pos(idx, [t.clamp(0.0, 1.0), py]);
+                            st.last_freeform = next.clone();
+                            cx.notify();
+                            next
+                        });
+                        emit(ColorFill::FreeformGradient(next), w, cx);
+                    }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+                })
+            } else {
+                None
+            },
+            theme,
+            density,
+            window,
+        );
+        let py_row = Self::gradient_slider_row(
+            SharedString::from(format!("{id}-ff-py")).into(),
+            "Pos Y",
+            sel_pt.pos[1].clamp(0.0, 1.0),
+            format!("{:.0}%", sel_pt.pos[1] * 100.0),
+            TrackFill::Progress(theme.slider.active_bg),
+            if can_edit {
+                emit_fill.as_ref().map(|emit| {
+                    let emit = emit.clone();
+                    let st_p = panel_state.clone();
+                    Rc::new(move |t: f32, w: &mut Window, cx: &mut App| {
+                        let next = st_p.update(cx, |st, cx| {
+                            let idx = st
+                                .selected_stop
+                                .min(st.last_freeform.points.len().saturating_sub(1));
+                            let px_v = st.last_freeform.points[idx].pos[0];
+                            let next = st
+                                .last_freeform
+                                .with_point_pos(idx, [px_v, t.clamp(0.0, 1.0)]);
+                            st.last_freeform = next.clone();
+                            cx.notify();
+                            next
+                        });
+                        emit(ColorFill::FreeformGradient(next), w, cx);
+                    }) as Rc<dyn Fn(f32, &mut Window, &mut App)>
+                })
+            } else {
+                None
+            },
+            theme,
+            density,
+            window,
+        );
+
+        Frame::medium()
+            .surface(SurfaceKind::Field)
+            .bordered(true)
+            .fill_width()
+            .theme(theme.clone())
+            .density(density)
+            .child(header_row)
+            .child(point_row)
+            .child(spread_row)
+            .child(px_row)
+            .child(py_row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_panel(
         id: &ElementId,
         fill: ColorFill,
         allow_gradient: bool,
+        allow_radial_gradient: bool,
+        allow_extended_gradients: bool,
+        selected_index: Option<usize>,
+        on_select_index: Option<IndexCallback>,
         custom_colors: &[Color],
         custom_gradients: &[LinearGradient],
         disabled: bool,
@@ -2117,6 +4472,8 @@ impl ColorPicker {
         on_close: Option<ActionCallback>,
         trigger_bounds: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
         floating: bool,
+        draggable: bool,
+        close_on_outside_click: bool,
         theme: &Theme,
         density: Density,
         window: &mut Window,
@@ -2151,7 +4508,12 @@ impl ColorPicker {
         );
         let hex_focus = panel_state.read(cx).focus_handle.clone();
         let is_focused = hex_focus.is_focused(window);
-        panel_state.update(cx, |st, _| st.sync_fill(&fill, is_focused));
+        panel_state.update(cx, |st, _| {
+            if let Some(ext_idx) = selected_index {
+                st.selected_stop = ext_idx;
+            }
+            st.sync_fill(&fill, is_focused);
+        });
 
         let (
             selected_stop,
@@ -2197,6 +4559,10 @@ impl ColorPicker {
         let active_color = match &fill {
             ColorFill::Solid(c) => *c,
             ColorFill::LinearGradient(g) => g.stops[selected_stop.min(g.stops.len() - 1)].color,
+            ColorFill::RadialGradient(g) => g.stops[selected_stop.min(g.stops.len() - 1)].color,
+            ColorFill::ConicGradient(g) => g.stops[selected_stop.min(g.stops.len() - 1)].color,
+            ColorFill::DiamondGradient(g) => g.stops[selected_stop.min(g.stops.len() - 1)].color,
+            ColorFill::FreeformGradient(g) => g.points[selected_stop.min(g.points.len() - 1)].color,
         };
         let a = active_color.a;
         let display_color = if eyedropper_active {
@@ -2222,15 +4588,65 @@ impl ColorPicker {
              fill_ref: &ColorFill|
              -> ColorFill { st.write_active_color(color_next, fill_ref) };
 
-        // 0. Mode switcher (Solid / Gradient) when `allow_gradient` is true
+        // 0. Mode switcher when `allow_gradient` is true.
+        // With `allow_extended_gradients`, show all 6 modes as icon-only + tooltip.
         let mode_switcher = if allow_gradient {
-            let selected_mode = if fill.is_gradient() { 1 } else { 0 };
-            let mut seg = SegmentedControl::new(
-                SharedString::from(format!("{id}-mode")),
+            let selected_mode = match &fill {
+                ColorFill::Solid(_) => 0,
+                ColorFill::LinearGradient(_) => 1,
+                ColorFill::RadialGradient(_) => {
+                    if allow_extended_gradients || allow_radial_gradient {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                ColorFill::ConicGradient(_) => {
+                    if allow_extended_gradients {
+                        3
+                    } else {
+                        1
+                    }
+                }
+                ColorFill::DiamondGradient(_) => {
+                    if allow_extended_gradients {
+                        4
+                    } else {
+                        1
+                    }
+                }
+                ColorFill::FreeformGradient(_) => {
+                    if allow_extended_gradients {
+                        5
+                    } else {
+                        1
+                    }
+                }
+            };
+            let options = if allow_extended_gradients {
+                vec![
+                    SegmentedOption::icon_only("circle").tooltip("Solid"),
+                    SegmentedOption::icon_only("blend-mode").tooltip("Linear"),
+                    SegmentedOption::icon_only("circle-dot").tooltip("Radial"),
+                    SegmentedOption::icon_only("radar").tooltip("Conic"),
+                    SegmentedOption::icon_only("diamond").tooltip("Diamond"),
+                    SegmentedOption::icon_only("circles").tooltip("Freeform"),
+                ]
+            } else if allow_radial_gradient {
+                vec![
+                    SegmentedOption::new("Solid").icon("circle"),
+                    SegmentedOption::new("Linear").icon("blend-mode"),
+                    SegmentedOption::new("Radial").icon("circle-dot"),
+                ]
+            } else {
                 vec![
                     SegmentedOption::new("Solid").icon("circle"),
                     SegmentedOption::new("Gradient").icon("blend-mode"),
-                ],
+                ]
+            };
+            let mut seg = SegmentedControl::new(
+                SharedString::from(format!("{id}-mode")),
+                options,
                 selected_mode,
             )
             .fill(true)
@@ -2242,32 +4658,135 @@ impl ColorPicker {
                 let emit_mode = emit.clone();
                 let st_mode = panel_state.clone();
                 let fill_snapshot = fill.clone();
+                let stop_source = |f: &ColorFill| -> Option<Vec<gpui_duckx_theme::GradientStop>> {
+                    match f {
+                        ColorFill::LinearGradient(g) => Some(g.stops.clone()),
+                        ColorFill::RadialGradient(g) => Some(g.stops.clone()),
+                        ColorFill::ConicGradient(g) => Some(g.stops.clone()),
+                        ColorFill::DiamondGradient(g) => Some(g.stops.clone()),
+                        _ => None,
+                    }
+                };
                 seg = seg.on_select(move |ix, w, cx| {
-                    let currently_grad = fill_snapshot.is_gradient();
-                    if (ix == 1) == currently_grad {
+                    if ix == selected_mode {
                         return;
                     }
                     w.blur(cx);
                     let next_fill = st_mode.update(cx, |st, cx| {
-                        let next_fill = if ix == 1 {
-                            let grad = if st.has_custom_gradient {
-                                st.last_gradient.clone()
-                            } else {
-                                default_gradient_from_solid(st.last_solid)
-                            };
-                            st.has_custom_gradient = true;
-                            st.last_gradient = grad.clone();
-                            st.selected_stop = st.selected_stop.min(grad.stops.len() - 1);
-                            ColorFill::LinearGradient(grad)
-                        } else {
-                            let solid = match &fill_snapshot {
-                                ColorFill::Solid(c) => *c,
-                                ColorFill::LinearGradient(g) => {
-                                    g.stops[st.selected_stop.min(g.stops.len() - 1)].color
-                                }
-                            };
-                            st.last_solid = solid;
-                            ColorFill::Solid(solid)
+                        let next_fill = match ix {
+                            1 => {
+                                let grad = match stop_source(&fill_snapshot) {
+                                    Some(stops) => LinearGradient::new(st.last_gradient.angle, stops),
+                                    None if st.has_custom_gradient => st.last_gradient.clone(),
+                                    None => default_gradient_from_solid(st.last_solid),
+                                };
+                                st.has_custom_gradient = true;
+                                st.last_gradient = grad.clone();
+                                st.selected_stop = st.selected_stop.min(grad.stops.len() - 1);
+                                ColorFill::LinearGradient(grad)
+                            }
+                            2 if allow_extended_gradients || allow_radial_gradient => {
+                                let rad = match stop_source(&fill_snapshot) {
+                                    Some(stops) => RadialGradient {
+                                        center: st.last_radial.center,
+                                        radius: st.last_radial.radius,
+                                        spread: st.last_radial.spread,
+                                        stops,
+                                    },
+                                    None if st.has_custom_radial => st.last_radial.clone(),
+                                    None => RadialGradient::from_linear(
+                                        &default_gradient_from_solid(st.last_solid),
+                                    ),
+                                };
+                                st.has_custom_radial = true;
+                                st.last_radial = rad.clone();
+                                st.selected_stop = st.selected_stop.min(rad.stops.len() - 1);
+                                ColorFill::RadialGradient(rad)
+                            }
+                            3 if allow_extended_gradients => {
+                                let conic = match stop_source(&fill_snapshot) {
+                                    Some(stops) => ConicGradient {
+                                        center: st.last_conic.center,
+                                        angle: st.last_conic.angle,
+                                        spread: st.last_conic.spread,
+                                        stops,
+                                    },
+                                    None if st.has_custom_conic => st.last_conic.clone(),
+                                    None => ConicGradient::from_linear(
+                                        &default_gradient_from_solid(st.last_solid),
+                                    ),
+                                };
+                                st.has_custom_conic = true;
+                                st.last_conic = conic.clone();
+                                st.selected_stop = st.selected_stop.min(conic.stops.len() - 1);
+                                ColorFill::ConicGradient(conic)
+                            }
+                            4 if allow_extended_gradients => {
+                                let dia = match stop_source(&fill_snapshot) {
+                                    Some(stops) => DiamondGradient {
+                                        center: st.last_diamond.center,
+                                        radius: st.last_diamond.radius,
+                                        angle: st.last_diamond.angle,
+                                        spread: st.last_diamond.spread,
+                                        stops,
+                                    },
+                                    None if st.has_custom_diamond => st.last_diamond.clone(),
+                                    None => DiamondGradient::from_linear(
+                                        &default_gradient_from_solid(st.last_solid),
+                                    ),
+                                };
+                                st.has_custom_diamond = true;
+                                st.last_diamond = dia.clone();
+                                st.selected_stop = st.selected_stop.min(dia.stops.len() - 1);
+                                ColorFill::DiamondGradient(dia)
+                            }
+                            5 if allow_extended_gradients => {
+                                let ff = if st.has_custom_freeform {
+                                    st.last_freeform.clone()
+                                } else {
+                                    match &fill_snapshot {
+                                        ColorFill::LinearGradient(g) => {
+                                            FreeformGradient::from_linear(g)
+                                        }
+                                        ColorFill::RadialGradient(g) => {
+                                            FreeformGradient::from_linear(&g.to_linear(90.0))
+                                        }
+                                        ColorFill::ConicGradient(g) => {
+                                            FreeformGradient::from_linear(&g.to_linear(90.0))
+                                        }
+                                        ColorFill::DiamondGradient(g) => {
+                                            FreeformGradient::from_linear(&g.to_linear(90.0))
+                                        }
+                                        _ => FreeformGradient::default_four_corner(),
+                                    }
+                                };
+                                st.has_custom_freeform = true;
+                                st.last_freeform = ff.clone();
+                                st.selected_stop = st.selected_stop.min(ff.points.len() - 1);
+                                ColorFill::FreeformGradient(ff)
+                            }
+                            _ => {
+                                let solid = match &fill_snapshot {
+                                    ColorFill::Solid(c) => *c,
+                                    ColorFill::LinearGradient(g) => {
+                                        g.stops[st.selected_stop.min(g.stops.len() - 1)].color
+                                    }
+                                    ColorFill::RadialGradient(r) => {
+                                        r.stops[st.selected_stop.min(r.stops.len() - 1)].color
+                                    }
+                                    ColorFill::ConicGradient(c) => {
+                                        c.stops[st.selected_stop.min(c.stops.len() - 1)].color
+                                    }
+                                    ColorFill::DiamondGradient(d) => {
+                                        d.stops[st.selected_stop.min(d.stops.len() - 1)].color
+                                    }
+                                    ColorFill::FreeformGradient(f) => {
+                                        f.points[st.selected_stop.min(f.points.len() - 1)].color
+                                    }
+                                };
+                                st.last_solid = solid;
+                                ColorFill::Solid(solid)
+                            }
                         };
                         cx.notify();
                         next_fill
@@ -2280,20 +4799,85 @@ impl ColorPicker {
             None
         };
 
-        // 0b. Multi-stop Gradient Editor Section (when in Gradient mode)
-        let gradient_section = fill.as_gradient().map(|grad| {
-            Self::build_gradient_section(
-                id,
-                grad,
-                selected_stop,
-                disabled,
-                &panel_state,
-                effective_emit.clone(),
-                theme,
-                density,
-                window,
-            )
-        });
+        // 0b. Multi-stop / Freeform Gradient Editor Section
+        let gradient_section = match &fill {
+            ColorFill::Solid(_) => None,
+            ColorFill::LinearGradient(grad) => Some(
+                Self::build_gradient_section(
+                    id,
+                    grad,
+                    selected_stop,
+                    disabled,
+                    &panel_state,
+                    effective_emit.clone(),
+                    on_select_index.clone(),
+                    theme,
+                    density,
+                    window,
+                )
+                .into_any_element(),
+            ),
+            ColorFill::RadialGradient(grad) => Some(
+                Self::build_radial_gradient_section(
+                    id,
+                    grad,
+                    selected_stop,
+                    disabled,
+                    &panel_state,
+                    effective_emit.clone(),
+                    on_select_index.clone(),
+                    theme,
+                    density,
+                    window,
+                )
+                .into_any_element(),
+            ),
+            ColorFill::ConicGradient(grad) => Some(
+                Self::build_conic_gradient_section(
+                    id,
+                    grad,
+                    selected_stop,
+                    disabled,
+                    &panel_state,
+                    effective_emit.clone(),
+                    on_select_index.clone(),
+                    theme,
+                    density,
+                    window,
+                )
+                .into_any_element(),
+            ),
+            ColorFill::DiamondGradient(grad) => Some(
+                Self::build_diamond_gradient_section(
+                    id,
+                    grad,
+                    selected_stop,
+                    disabled,
+                    &panel_state,
+                    effective_emit.clone(),
+                    on_select_index.clone(),
+                    theme,
+                    density,
+                    window,
+                )
+                .into_any_element(),
+            ),
+            ColorFill::FreeformGradient(grad) => Some(
+                Self::build_freeform_gradient_section(
+                    id,
+                    grad,
+                    selected_stop,
+                    disabled,
+                    &panel_state,
+                    effective_emit.clone(),
+                    on_select_index.clone(),
+                    theme,
+                    density,
+                    window,
+                )
+                .into_any_element(),
+            ),
+        };
 
         // 1. Active-color channels. HSV, HSL, and RGB share Hue / Alpha where they apply.
         let model_ix = match model {
@@ -2301,12 +4885,54 @@ impl ColorPicker {
             ColorModel::Hsl => 1,
             ColorModel::Rgb => 2,
         };
+        let is_dragging_panel = panel_state.read(cx).panel_drag.is_some();
+        let make_grip_zone = |height: f32| {
+            let st_drag = panel_state.clone();
+            let hover_bg = to_hsla(theme.field.hover_bg);
+            let mut grip = div()
+                .id(SharedString::from(format!("{id}-drag-handle")))
+                .flex_shrink_0()
+                .w(px(sizes.icon_xs + 6.0))
+                .h(px(height))
+                .rounded(small_r)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(if is_dragging_panel {
+                    CursorStyle::ClosedHand
+                } else {
+                    CursorStyle::OpenHand
+                })
+                .hover(move |s| s.bg(hover_bg))
+                .child(
+                    Icon::new("grip-vertical")
+                        .size(px(sizes.icon_xs))
+                        .color(theme.text.muted)
+                        .theme(theme.clone()),
+                )
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    cx.stop_propagation();
+                    st_drag.update(cx, |st, cx| {
+                        st.panel_drag = Some((ev.position, st.drag_offset));
+                        cx.notify();
+                    });
+                    window.refresh();
+                });
+            if is_dragging_panel {
+                grip = grip.bg(hover_bg);
+            }
+            grip
+        };
+
         let mut model_row = Row::new()
             .fill()
             .gap_small()
             .align_center(true)
             .theme(theme.clone())
             .density(density);
+        if floating && draggable && mode_switcher.is_none() {
+            model_row = model_row.child(make_grip_zone(sizes.field_row));
+        }
         for (ix, label) in ["HSV", "HSL", "RGB"].into_iter().enumerate() {
             let st_model = panel_state.clone();
             model_row = model_row.child(
@@ -3235,17 +5861,57 @@ impl ColorPicker {
                         let cb = emit.clone();
                         let st_preset = panel_state.clone();
                         let preset_sel = preset.clone();
+                        let is_radial_mode = fill.is_radial();
+                        let is_conic_mode = fill.is_conic();
+                        let is_diamond_mode = fill.is_diamond();
+                        let is_freeform_mode = fill.is_freeform();
                         chip = chip.cursor_pointer().on_mouse_down(
                             MouseButton::Left,
                             move |_, w, cx| {
                                 cx.stop_propagation();
                                 w.blur(cx);
-                                st_preset.update(cx, |st, cx| {
+                                let next_fill = st_preset.update(cx, |st, cx| {
                                     st.selected_stop = 0;
-                                    st.last_gradient = preset_sel.clone();
+                                    let out = if is_radial_mode {
+                                        let rad = RadialGradient {
+                                            center: st.last_radial.center,
+                                            radius: st.last_radial.radius,
+                                            spread: st.last_radial.spread,
+                                            stops: preset_sel.stops.clone(),
+                                        };
+                                        st.last_radial = rad.clone();
+                                        ColorFill::RadialGradient(rad)
+                                    } else if is_conic_mode {
+                                        let conic = ConicGradient {
+                                            center: st.last_conic.center,
+                                            angle: st.last_conic.angle,
+                                            spread: st.last_conic.spread,
+                                            stops: preset_sel.stops.clone(),
+                                        };
+                                        st.last_conic = conic.clone();
+                                        ColorFill::ConicGradient(conic)
+                                    } else if is_diamond_mode {
+                                        let dia = DiamondGradient {
+                                            center: st.last_diamond.center,
+                                            radius: st.last_diamond.radius,
+                                            angle: st.last_diamond.angle,
+                                            spread: st.last_diamond.spread,
+                                            stops: preset_sel.stops.clone(),
+                                        };
+                                        st.last_diamond = dia.clone();
+                                        ColorFill::DiamondGradient(dia)
+                                    } else if is_freeform_mode {
+                                        let ff = FreeformGradient::from_linear(&preset_sel);
+                                        st.last_freeform = ff.clone();
+                                        ColorFill::FreeformGradient(ff)
+                                    } else {
+                                        st.last_gradient = preset_sel.clone();
+                                        ColorFill::LinearGradient(preset_sel.clone())
+                                    };
                                     cx.notify();
+                                    out
                                 });
-                                cb(ColorFill::LinearGradient(preset_sel.clone()), w, cx);
+                                cb(next_fill, w, cx);
                             },
                         );
                     }
@@ -3311,8 +5977,56 @@ impl ColorPicker {
             .width(px(panel_w))
             .theme(theme.clone())
             .density(density);
+
         if let Some(switcher) = mode_switcher {
-            body = body.child(switcher);
+            if floating && draggable {
+                let st_drag = panel_state.clone();
+                let hover_bg = to_hsla(theme.field.hover_bg);
+                let mut grip = div()
+                    .id(SharedString::from(format!("{id}-drag-handle")))
+                    .flex_shrink_0()
+                    .w(px(sizes.icon_xs + 6.0))
+                    .h(px(sizes.pill))
+                    .rounded(small_r)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(if is_dragging_panel {
+                        CursorStyle::ClosedHand
+                    } else {
+                        CursorStyle::OpenHand
+                    })
+                    .hover(move |s| s.bg(hover_bg))
+                    .child(
+                        Icon::new("grip-vertical")
+                            .size(px(sizes.icon_xs))
+                            .color(theme.text.muted)
+                            .theme(theme.clone()),
+                    )
+                    .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                        cx.stop_propagation();
+                        st_drag.update(cx, |st, cx| {
+                            st.panel_drag = Some((ev.position, st.drag_offset));
+                            cx.notify();
+                        });
+                        window.refresh();
+                    });
+                if is_dragging_panel {
+                    grip = grip.bg(hover_bg);
+                }
+                body = body.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme.frame.gap(FrameTier::Small)))
+                        .child(grip)
+                        .child(div().flex_1().min_w_0().child(switcher)),
+                );
+            } else {
+                body = body.child(switcher);
+            }
         }
         if let Some(grad_sec) = gradient_section {
             body = body.child(grad_sec);
@@ -3322,39 +6036,108 @@ impl ColorPicker {
             .child(Divider::horizontal().theme(theme.clone()))
             .child(palette_section);
 
+        let panel_drag_tracker = (floating && draggable).then(|| {
+            let st_track = panel_state.clone();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, cx| {
+                    let Some((start_pos, start_offset)) = st_track.read(cx).panel_drag else {
+                        return;
+                    };
+                    window.set_window_cursor_style(CursorStyle::ClosedHand);
+                    let vp = window.viewport_size();
+                    let active = Rc::new(Cell::new(true));
+
+                    let move_active = active.clone();
+                    let move_st = st_track.clone();
+                    window.on_mouse_event::<MouseMoveEvent>(move |ev, phase, window, cx| {
+                        if phase != DispatchPhase::Capture || !move_active.get() {
+                            return;
+                        }
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            move_active.set(false);
+                            move_st.update(cx, |st, cx| {
+                                st.panel_drag = None;
+                                cx.notify();
+                            });
+                            window.refresh();
+                            return;
+                        }
+                        let dx = ev.position.x - start_pos.x;
+                        let dy = ev.position.y - start_pos.y;
+                        let next = point(
+                            (start_offset.x + dx).clamp(-vp.width, vp.width),
+                            (start_offset.y + dy).clamp(-vp.height, vp.height),
+                        );
+                        move_st.update(cx, |st, cx| {
+                            st.drag_offset = next;
+                            cx.notify();
+                        });
+                        window.refresh();
+                        cx.stop_propagation();
+                    });
+
+                    let up_active = active;
+                    let up_st = st_track.clone();
+                    window.on_mouse_event::<MouseUpEvent>(move |ev, phase, window, cx| {
+                        if phase != DispatchPhase::Capture
+                            || ev.button != MouseButton::Left
+                            || !up_active.get()
+                        {
+                            return;
+                        }
+                        up_active.set(false);
+                        up_st.update(cx, |st, cx| {
+                            st.panel_drag = None;
+                            cx.notify();
+                        });
+                        window.refresh();
+                        cx.stop_propagation();
+                    });
+                },
+            )
+            .absolute()
+            .size(px(0.0))
+        });
+
         div()
+            .relative()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .when(floating, |d| {
                 d.on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                     .on_scroll(|_, _, cx| cx.stop_propagation())
             })
-            .when_some(on_close, |d, close| {
-                // Capture-phase outside press. A left press on another activatable
-                // control closes this picker and is delivered to that control.
-                // A press on empty canvas is consumed so it does not also deselect.
-                // The open swatch itself is excluded so its toggle can close the picker.
-                let st_out = panel_state.clone();
-                let trigger_bounds = trigger_bounds.clone();
-                d.on_mouse_down_out(move |ev, w, cx| {
-                    // Sampling uses Enter / Esc. An outside press must not close
-                    // the popover or fall through to the canvas.
-                    if st_out.read(cx).eyedropper_active {
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if ev.button == MouseButton::Left
-                        && trigger_bounds
-                            .as_ref()
-                            .and_then(|cell| cell.get())
-                            .is_some_and(|bounds| bounds.contains(&ev.position))
-                    {
-                        return;
-                    }
-                    stop_outside_press(ev.button, true, w, cx);
-                    close(w, cx);
+            .when(close_on_outside_click, |d| {
+                d.when_some(on_close, |d, close| {
+                    // Capture-phase outside press. A left press on another activatable
+                    // control closes this picker and is delivered to that control.
+                    // A press on empty canvas is consumed so it does not also deselect.
+                    // The open swatch itself is excluded so its toggle can close the picker.
+                    let st_out = panel_state.clone();
+                    let trigger_bounds = trigger_bounds.clone();
+                    d.on_mouse_down_out(move |ev, w, cx| {
+                        // Sampling uses Enter / Esc. An outside press must not close
+                        // the popover or fall through to the canvas.
+                        let st = st_out.read(cx);
+                        if st.eyedropper_active || st.panel_drag.is_some() {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if ev.button == MouseButton::Left
+                            && trigger_bounds
+                                .as_ref()
+                                .and_then(|cell| cell.get())
+                                .is_some_and(|bounds| bounds.contains(&ev.position))
+                        {
+                            return;
+                        }
+                        stop_outside_press(ev.button, true, w, cx);
+                        close(w, cx);
+                    })
                 })
             })
+            .when_some(panel_drag_tracker, |d, tracker| d.child(tracker))
             .child(body)
     }
 }
@@ -3541,6 +6324,10 @@ impl RenderOnce for ColorPicker {
                 &self.id,
                 self.fill,
                 self.allow_gradient,
+                self.allow_radial_gradient,
+                self.allow_extended_gradients,
+                self.selected_index,
+                self.on_select_index,
                 &self.custom_colors,
                 &self.custom_gradients,
                 disabled || driven,
@@ -3555,6 +6342,8 @@ impl RenderOnce for ColorPicker {
                 None,
                 None,
                 false,
+                false,
+                true,
                 &theme,
                 density,
                 window,
@@ -3758,7 +6547,25 @@ impl RenderOnce for ColorPicker {
             window,
             cx,
         );
+        let panel_state = window.use_keyed_state(
+            SharedString::from(format!("{}-panel-state", self.id)),
+            cx,
+            |_, cx| ColorPickerPanelState::new(&self.fill, cx),
+        );
+        if !presence.is_visible() {
+            let needs_reset = {
+                let st = panel_state.read(cx);
+                st.drag_offset != Point::default() || st.panel_drag.is_some()
+            };
+            if needs_reset {
+                panel_state.update(cx, |st, _| {
+                    st.drag_offset = Point::default();
+                    st.panel_drag = None;
+                });
+            }
+        }
         if presence.is_visible() {
+            let drag_offset = panel_state.read(cx).drag_offset;
             let user_close = self.on_close.or(self.on_toggle_open);
             let close_cb: Option<ActionCallback> = if presence.is_exiting() {
                 None
@@ -3783,6 +6590,10 @@ impl RenderOnce for ColorPicker {
                 &self.id,
                 self.fill,
                 self.allow_gradient,
+                self.allow_radial_gradient,
+                self.allow_extended_gradients,
+                self.selected_index,
+                self.on_select_index,
                 &self.custom_colors,
                 &self.custom_gradients,
                 self.disabled || self.driven,
@@ -3797,6 +6608,8 @@ impl RenderOnce for ColorPicker {
                 close_cb,
                 Some(trigger_bounds.clone()),
                 true,
+                self.draggable,
+                self.close_on_outside_click,
                 popover_theme,
                 density,
                 window,
@@ -3815,7 +6628,10 @@ impl RenderOnce for ColorPicker {
                 deferred(
                     anchored()
                         .anchor(Anchor::TopLeft)
-                        .offset(point(px(0.0), px(trigger_h + theme.frame.medium.padding)))
+                        .offset(point(
+                            drag_offset.x,
+                            px(trigger_h + theme.frame.medium.padding) + drag_offset.y,
+                        ))
                         .snap_to_window_with_margin(px(layout::CHROME_GAP))
                         .child(popover),
                 )

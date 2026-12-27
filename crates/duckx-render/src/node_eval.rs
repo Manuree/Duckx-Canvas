@@ -1172,6 +1172,13 @@ fn eval_custom_node_recursive(
     Ok(out)
 }
 
+fn paint_socket_json(paint: &duckx_core::Paint) -> serde_json::Value {
+    match paint {
+        duckx_core::Paint::Solid(c) => serde_json::json!([c.r, c.g, c.b, c.a]),
+        other => serde_json::to_value(other).unwrap_or(serde_json::Value::Null),
+    }
+}
+
 fn extract_color_socket_json(doc: &Document, object_id: ObjectId) -> Option<serde_json::Value> {
     let payload = doc.object_payload(object_id)?;
     match payload {
@@ -1181,7 +1188,13 @@ fn extract_color_socket_json(doc: &Document, object_id: ObjectId) -> Option<serd
             }
             _ => None,
         },
-        Payload::Path(p) => p.fill.map(|c| serde_json::json!([c.r, c.g, c.b, c.a])),
+        Payload::Path(p) => p
+            .fill
+            .as_ref()
+            .map(|paint| {
+                let c = paint.representative_rgba();
+                serde_json::json!([c.r, c.g, c.b, c.a])
+            }),
         Payload::Frame(f) => Some(serde_json::json!([f.fill.r, f.fill.g, f.fill.b, f.fill.a])),
         Payload::Text(t) => Some(serde_json::json!([t.color.r, t.color.g, t.color.b, t.color.a])),
         _ => None,
@@ -1212,6 +1225,8 @@ fn extract_canvas_socket_json(
                     .map(|sp| sp.points.len())
                     .sum();
                 let closed = p.geometry.subpaths.iter().all(|sp| sp.closed);
+                let fill = p.fill.as_ref().map(paint_socket_json);
+                let stroke = paint_socket_json(&p.stroke);
                 Some(serde_json::json!({
                     "key": obj.key(),
                     "name": obj.name(),
@@ -1220,8 +1235,8 @@ fn extract_canvas_socket_json(
                     "closed": closed,
                     "subpath_count": p.geometry.subpaths.len(),
                     "point_count": point_count,
-                    "fill": p.fill.map(|c| [c.r, c.g, c.b, c.a]),
-                    "stroke": [p.stroke.r, p.stroke.g, p.stroke.b, p.stroke.a],
+                    "fill": fill,
+                    "stroke": stroke,
                     "stroke_width": p.stroke_width,
                 }))
             } else {
@@ -1234,12 +1249,16 @@ fn extract_canvas_socket_json(
             }
         }
         SocketType::Style => match &payload {
-            Payload::Path(p) => Some(serde_json::json!({
-                "fill": p.fill.map(|c| [c.r, c.g, c.b, c.a]),
-                "stroke": [p.stroke.r, p.stroke.g, p.stroke.b, p.stroke.a],
-                "stroke_width": p.stroke_width,
-                "corner_radius": p.corner_radius,
-            })),
+            Payload::Path(p) => {
+                let fill = p.fill.as_ref().map(paint_socket_json);
+                let stroke = paint_socket_json(&p.stroke);
+                Some(serde_json::json!({
+                    "fill": fill,
+                    "stroke": stroke,
+                    "stroke_width": p.stroke_width,
+                    "corner_radius": p.corner_radius,
+                }))
+            }
             Payload::Frame(f) => Some(serde_json::json!({
                 "fill": [f.fill.r, f.fill.g, f.fill.b, f.fill.a],
                 "stroke": [f.stroke.r, f.stroke.g, f.stroke.b, f.stroke.a],

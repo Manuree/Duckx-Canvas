@@ -252,9 +252,17 @@ duckx-cli render-node board.duckx --sink Out --out tiled.png
   - **Extra:** `reflect`, `glow`, `negation`, `xor`
 - Use `reorder_blend_layer` (`{ key, from_index, to_index }`) and `remove_blend_layer` (`{ key, index }`) to reorder or remove layers while automatically shifting connected image and opacity/mask wires.
 
-### Vector Path Stroke & Point Operations (`stroke_align`, `outline_stroke`, `merge_path_points`, `align_path_points`, `distribute_path_points`)
+### Vector Path Gradients, Stroke & Point Operations (`fill`/`stroke` `Paint`, `stroke_align`, `outline_stroke`, `merge_path_points`, `align_path_points`, `distribute_path_points`)
 
-- Path payloads (`add_rect`, `add_ellipse`, `add_polygon`, `patch_object`) accept `"stroke_align": "center" | "inner" | "outer"` (serde aliases `"inside"` / `"outside"`). `outline_stroke` expands strokes honoring `stroke_align`, `stroke_miter_limit`, and dash settings.
+- `add_rect`, `add_ellipse`, `add_polygon`, `add_object` (`kind: "path"`), and `patch_object` accept a `Paint` JSON value on both `fill` and `stroke`:
+  - **Solid:** `{ "r", "g", "b", "a" }` (backward-compatible with all existing scripts)
+  - **Linear gradient:** `{ "kind": "linear", "start": [x, y], "end": [x, y], "stops": [{ "offset": 0.0, "color": { "r", "g", "b", "a" } }, ...], "spread"?: "pad" | "reflect" | "repeat", "transform"?: [sx, ky, kx, sy, tx, ty] }`
+  - **Radial gradient:** `{ "kind": "radial", "center": [x, y], "radius": r, "focal"?: [x, y], "focal_radius"?: fr, "stops": [...], "spread"?: "pad" | "reflect" | "repeat", "transform"?: [sx, ky, kx, sy, tx, ty] }`
+  - **Conic gradient:** `{ "kind": "conic", "center": [x, y], "angle"?: deg, "stops": [...], "spread"?: "pad" | "reflect" | "repeat", "transform"?: [6 floats] }`
+  - **Diamond gradient:** `{ "kind": "diamond", "center": [x, y], "radius": r, "angle"?: deg, "stops": [...], "spread"?: "pad" | "reflect" | "repeat", "transform"?: [6 floats] }`
+  - **Freeform gradient:** `{ "kind": "freeform", "points": [{ "pos": [x, y], "color": { "r", "g", "b", "a" }, "spread"?: 1.0 }, ...], "transform"?: [6 floats] }` (2–16 points, smooth inverse-distance weighting)
+- Gradient coordinates live in normalized `[0..1] × [0..1]` local path bbox space. `patch_object` cleanly replaces across all paint variants and preserves unspecified fields when patching within the same variant. `export` renders fill and stroke gradients identically to PNG and SVG (`<linearGradient>` / `<radialGradient>`, or embedded PNG `<pattern>` for conic/diamond/freeform). Inspect formats anytime with `duckx-cli schema --kind path --json`.
+- Path payloads (`add_rect`, `add_ellipse`, `add_polygon`, `patch_object`) accept `"stroke_align": "center" | "inner" | "outer"` (serde aliases `"inside"` / `"outside"`). `outline_stroke` expands strokes honoring `stroke_align`, `stroke_miter_limit`, and dash settings; paths with a visible fill keep their fill (stroke cleared) and emit an outlined `"<Name> Stroke"` path immediately above them, while stroke-only paths convert in-place.
 - Address anchors with `{ "contour": 0, "anchor": 0 }`.
 - `merge_path_points` (`{ key, points }`) welds adjacent anchors, closes an open contour from its endpoints, or joins two open contours at their endpoints.
 - `align_path_points` (`{ key, points, kind, key_point? }`) aligns 2+ anchors along `left | center_h | right | top | center_v | bottom` in world space (pinning optional `key_point` stationary); `distribute_path_points` (`{ key, points, kind }`) spaces 3+ anchors evenly (`horizontal | vertical`).

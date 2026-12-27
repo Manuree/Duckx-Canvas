@@ -78,8 +78,8 @@ pub use node_eval::{
 pub use photo_ops::{LinearRgbaBuffer, NodeScopeTelemetry};
 pub use rasterize::{
     ComicRasterSource, RasterCompositeOptions, RasterFormat, RasterItem, RasterItemKind,
-    RasterOutput, RasterTextFont, rasterize_items, rasterize_items_exact,
-    rasterize_items_masked_rgba, rasterize_items_with_options,
+    RasterOutput, RasterTextFont, path_visual_bounds, rasterize_items, rasterize_items_exact,
+    rasterize_items_masked_rgba, rasterize_items_with_options, rasterize_path_bgra,
 };
 pub use svg::{
     MAX_SVG_BYTES, SvgExportOutput, SvgTree, SvgVectorImport, can_export_objects_to_svg,

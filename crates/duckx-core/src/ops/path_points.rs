@@ -544,7 +544,7 @@ pub fn extract_sibling_path_snap_geometries(
 }
 
 fn path_has_visible_fill(path: &VectorPath) -> bool {
-    path.fill.is_none_or(|c| c.a > 0.001)
+    path.has_visible_fill()
 }
 
 /// Returns `true` when `world` lies inside the filled region formed by `contours` of `path`
@@ -1275,7 +1275,7 @@ mod tests {
 
         // Transparent fill disables fill hit-testing.
         let mut transparent = ring;
-        transparent.fill = Some(crate::Rgba::new(0.0, 0.0, 0.0, 0.0));
+        transparent.fill = Some(crate::Paint::TRANSPARENT);
         assert_eq!(
             hit_path_fill_contours(&transparent, Transform2D::IDENTITY, Vec2::new(10.0, 50.0)),
             None

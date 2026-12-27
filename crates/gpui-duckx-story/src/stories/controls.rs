@@ -1791,6 +1791,10 @@ pub fn render_color_picker(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
     let mode_badge_text = match &app.state.ctrl_fill {
         ColorFill::Solid(c) => format!("Solid · {} · α {:.0}%", c.to_hex(), c.a * 100.0),
         ColorFill::LinearGradient(g) => format!("Linear · {}", g.summary_label()),
+        ColorFill::RadialGradient(g) => g.summary_label(),
+        ColorFill::ConicGradient(g) => g.summary_label(),
+        ColorFill::DiamondGradient(g) => g.summary_label(),
+        ColorFill::FreeformGradient(g) => g.summary_label(),
     };
 
     let stage = div()
@@ -1979,6 +1983,70 @@ pub fn render_color_picker(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
                 );
             }
         }
+        ColorFill::RadialGradient(g) => {
+            for (ix, stop) in g.stops.iter().enumerate() {
+                stop_badges = stop_badges.child(
+                    Badge::new(format!(
+                        "#{} {} · {:.0}% · α {:.0}%",
+                        ix + 1,
+                        stop.color.to_hex(),
+                        stop.position * 100.0,
+                        stop.color.a * 100.0
+                    ))
+                    .mono()
+                    .theme(theme.clone())
+                    .density(density),
+                );
+            }
+        }
+        ColorFill::ConicGradient(g) => {
+            for (ix, stop) in g.stops.iter().enumerate() {
+                stop_badges = stop_badges.child(
+                    Badge::new(format!(
+                        "#{} {} · {:.0}% · α {:.0}%",
+                        ix + 1,
+                        stop.color.to_hex(),
+                        stop.position * 100.0,
+                        stop.color.a * 100.0
+                    ))
+                    .mono()
+                    .theme(theme.clone())
+                    .density(density),
+                );
+            }
+        }
+        ColorFill::DiamondGradient(g) => {
+            for (ix, stop) in g.stops.iter().enumerate() {
+                stop_badges = stop_badges.child(
+                    Badge::new(format!(
+                        "#{} {} · {:.0}% · α {:.0}%",
+                        ix + 1,
+                        stop.color.to_hex(),
+                        stop.position * 100.0,
+                        stop.color.a * 100.0
+                    ))
+                    .mono()
+                    .theme(theme.clone())
+                    .density(density),
+                );
+            }
+        }
+        ColorFill::FreeformGradient(g) => {
+            for (ix, pt) in g.points.iter().enumerate() {
+                stop_badges = stop_badges.child(
+                    Badge::new(format!(
+                        "#{} {} · ({:.0}%,{:.0}%)",
+                        ix + 1,
+                        pt.color.to_hex(),
+                        pt.pos[0] * 100.0,
+                        pt.pos[1] * 100.0
+                    ))
+                    .mono()
+                    .theme(theme.clone())
+                    .density(density),
+                );
+            }
+        }
     }
 
     let css_card = Frame::medium()
@@ -2158,6 +2226,8 @@ pub fn render_color_picker(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<An
         .theme(theme.clone())
         .child(
             ColorPicker::fill("showcase-picker-inline", app.state.ctrl_fill.clone())
+                .allow_radial_gradient(true)
+                .allow_extended_gradients(true)
                 .inline_panel(true)
                 .disabled(dis)
                 .driven(drv)

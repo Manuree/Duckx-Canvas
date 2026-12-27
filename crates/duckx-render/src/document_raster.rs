@@ -326,8 +326,8 @@ fn card_or_frame_raster_item(
     match payload {
         Payload::Frame(frame) => {
             let mut rect = VectorPath::rectangle(frame.width, frame.height, frame.corner_radius);
-            rect.fill = Some(frame.fill);
-            rect.stroke = frame.stroke;
+            rect.fill = Some(duckx_core::Paint::Solid(frame.fill));
+            rect.stroke = duckx_core::Paint::Solid(frame.stroke);
             rect.stroke_width = frame.stroke_width;
             rect.border_dashed = frame.border_dashed;
             rect.border_dash_length = frame.border_dash_length;
@@ -1121,7 +1121,7 @@ mod tests {
             panic!("image");
         };
         let mut cover = VectorPath::rectangle(50.0, 50.0, 0.0);
-        cover.fill = Some(Rgba::new(0.9, 0.1, 0.1, 1.0));
+        cover.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.9, 0.1, 0.1, 1.0)));
         cover.stroke_width = 0.0;
         let OpResult::Done(_) = session.exec(AddObject {
             name: "Cover".into(),
@@ -1466,7 +1466,7 @@ mod tests {
             panic!("group");
         };
         let mut rect_a = VectorPath::rectangle(40.0, 40.0, 0.0);
-        rect_a.fill = Some(Rgba::new(0.2, 0.2, 0.2, 1.0));
+        rect_a.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.2, 0.2, 0.2, 1.0)));
         let OpResult::Done(a) = session.exec(AddObject {
             name: "A".into(),
             object: NewObject::Path(rect_a),
@@ -1479,7 +1479,7 @@ mod tests {
             panic!("a");
         };
         let mut rect_b = VectorPath::rectangle(40.0, 40.0, 0.0);
-        rect_b.fill = Some(Rgba::new(0.2, 0.2, 0.2, 1.0));
+        rect_b.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.2, 0.2, 0.2, 1.0)));
         let OpResult::Done(b) = session.exec(AddObject {
             name: "B".into(),
             object: NewObject::Path(rect_b),
@@ -1492,7 +1492,7 @@ mod tests {
             panic!("b");
         };
         let mut ext_rect = VectorPath::rectangle(40.0, 40.0, 0.0);
-        ext_rect.fill = Some(Rgba::new(0.0, 0.9, 0.0, 1.0));
+        ext_rect.fill = Some(duckx_core::Paint::Solid(Rgba::new(0.0, 0.9, 0.0, 1.0)));
         let OpResult::Done(external) = session.exec(AddObject {
             name: "Ext".into(),
             object: NewObject::Path(ext_rect),
