@@ -694,32 +694,106 @@ impl Markdown {
     /// Estimated height of the rendered Markdown preview body in world units.
     pub fn estimate_preview_content_height(&self) -> f32 {
         let mut height = 0.0_f32;
+        let mut has_block = false;
         let mut in_code = false;
-        let mut code_line_count: usize = 0;
-        let line_h = self.line_height;
+        let mut code_lines: Vec<&str> = Vec::new();
+        let line_h = self.line_height.max(8.0);
+        let font_size = self.font_size.max(6.0);
+        let content_width = (self.width - self.padding * 2.0).max(1.0);
 
-        for raw_line in self.markdown.lines() {
-            let line = raw_line.trim_end();
+        let push_code = |height: &mut f32, has_block: &mut bool, code_lines: &mut Vec<&str>| {
+            if code_lines.is_empty() {
+                return;
+            }
+            let code_font = (font_size * 0.88).max(6.0);
+            let code_line_h = (line_h * 0.92).max(8.0);
+            let code_width = (content_width - 16.0).max(1.0);
+            let wrapped_lines: usize = code_lines
+                .iter()
+                .map(|line| estimate_wrapped_line_count(line, code_width, code_font, 0.62))
+                .sum();
+            *height += 16.0 + wrapped_lines.max(1) as f32 * code_line_h + 10.0;
+            *has_block = true;
+            code_lines.clear();
+        };
+
+        let lines: Vec<&str> = self.markdown.lines().collect();
+        let mut i = 0usize;
+        while i < lines.len() {
+            let line = lines[i].trim_end();
             if line.trim_start().starts_with("```") {
                 if in_code {
-                    let code_line_h = (line_h * 0.92).max(12.0);
-                    height += 16.0 + code_line_count as f32 * code_line_h + 10.0;
-                    code_line_count = 0;
+                    push_code(&mut height, &mut has_block, &mut code_lines);
                     in_code = false;
                 } else {
                     in_code = true;
                 }
+                i += 1;
                 continue;
             }
             if in_code {
-                code_line_count += 1;
+                code_lines.push(line);
+                i += 1;
                 continue;
             }
+
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 height += 7.0;
+                has_block = true;
+                i += 1;
                 continue;
             }
+
+            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                height += 1.0 + 12.0;
+                has_block = true;
+                i += 1;
+                continue;
+            }
+
+            if i + 1 < lines.len()
+                && let Some(header_cells) = parse_table_row_cells(line)
+                && is_table_separator_line(lines[i + 1], header_cells.len())
+            {
+                let col_count = header_cells.len();
+                let cell_font = (font_size * 0.94).max(6.0);
+                let cell_line_h = (line_h * 0.94).max(8.0);
+                let col_text_width = (content_width / col_count as f32 - 16.0).max(1.0);
+                let row_height = |cells: &[&str], char_factor: f32| -> f32 {
+                    let max_lines = cells
+                        .iter()
+                        .map(|cell| {
+                            let plain = strip_inline_markdown(cell);
+                            estimate_wrapped_line_count(&plain, col_text_width, cell_font, char_factor)
+                        })
+                        .max()
+                        .unwrap_or(1)
+                        .max(1);
+                    max_lines as f32 * cell_line_h + 8.0
+                };
+                height += 10.0 + row_height(&header_cells, 0.62);
+                i += 2;
+                while i < lines.len() {
+                    let row_line = lines[i].trim_end();
+                    let row_trimmed = row_line.trim();
+                    if row_trimmed.is_empty()
+                        || row_trimmed.starts_with("```")
+                        || row_trimmed.starts_with('#')
+                        || !row_trimmed.contains('|')
+                    {
+                        break;
+                    }
+                    let Some(row_cells) = parse_table_row_cells(row_line) else {
+                        break;
+                    };
+                    height += row_height(&row_cells, 0.58);
+                    i += 1;
+                }
+                has_block = true;
+                continue;
+            }
+
             let hashes = trimmed.chars().take_while(|ch| *ch == '#').count().min(6);
             if hashes > 0 && trimmed.chars().nth(hashes) == Some(' ') {
                 let factor = match hashes {
@@ -728,15 +802,46 @@ impl Markdown {
                     3 => 1.18,
                     _ => 1.05,
                 };
-                height += if hashes <= 2 { 8.0 } else { 5.0 } + 3.0 + line_h * factor;
+                let h_font = (font_size * factor).max(6.0);
+                let h_line = (line_h * factor).max(8.0);
+                let top_mt = if !has_block {
+                    0.0
+                } else if hashes <= 2 {
+                    8.0
+                } else {
+                    5.0
+                };
+                let heading_text = strip_inline_markdown(trimmed[hashes + 1..].trim());
+                let wrapped =
+                    estimate_wrapped_line_count(&heading_text, content_width, h_font, 0.62);
+                height += top_mt + 3.0 + wrapped as f32 * h_line;
+                has_block = true;
+                i += 1;
                 continue;
             }
-            height += 2.0 + line_h;
+
+            let (prefix, body, avail_width) = if let Some(rest) = trimmed.strip_prefix("- ") {
+                ("• ", rest, content_width)
+            } else if let Some(rest) = trimmed.strip_prefix("* ") {
+                ("• ", rest, content_width)
+            } else if let Some(rest) = trimmed.strip_prefix("> ") {
+                ("", rest, (content_width - 11.0).max(1.0))
+            } else {
+                ("", trimmed, content_width)
+            };
+            let plain = if prefix.is_empty() {
+                strip_inline_markdown(body)
+            } else {
+                format!("{prefix}{}", strip_inline_markdown(body))
+            };
+            let wrapped = estimate_wrapped_line_count(&plain, avail_width, font_size, 0.58);
+            height += 2.0 + wrapped as f32 * line_h;
+            has_block = true;
+            i += 1;
         }
 
         if in_code {
-            let code_line_h = (line_h * 0.92).max(12.0);
-            height += 16.0 + code_line_count as f32 * code_line_h + 10.0;
+            push_code(&mut height, &mut has_block, &mut code_lines);
         }
 
         if height == 0.0 {
@@ -764,6 +869,129 @@ fn visible_line_capacity(
     ((object_height - header_height - padding * 2.0) / line_height.max(1.0))
         .floor()
         .max(0.0) as usize
+}
+
+fn parse_table_row_cells(line: &str) -> Option<Vec<&str>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let mut cells: Vec<&str> = trimmed.split('|').collect();
+    if trimmed.starts_with('|') && !cells.is_empty() {
+        cells.remove(0);
+    }
+    if trimmed.ends_with('|') && cells.last().is_some_and(|c| c.is_empty()) {
+        cells.pop();
+    }
+    let cells: Vec<&str> = cells.into_iter().map(str::trim).collect();
+    if cells.is_empty() { None } else { Some(cells) }
+}
+
+fn is_table_separator_line(line: &str, expected_cols: usize) -> bool {
+    let Some(cells) = parse_table_row_cells(line) else {
+        return false;
+    };
+    if cells.len() != expected_cols || expected_cols == 0 {
+        return false;
+    }
+    cells.iter().all(|cell| {
+        if cell.is_empty() {
+            return false;
+        }
+        let core = cell.strip_prefix(':').unwrap_or(cell);
+        let core = core.strip_suffix(':').unwrap_or(core);
+        !core.is_empty() && core.chars().all(|ch| ch == '-')
+    })
+}
+
+fn strip_inline_markdown(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(label_end_rel) = input[i + 1..].find("](")
+        {
+            let label_start = i + 1;
+            let label_end = label_start + label_end_rel;
+            let url_start = label_end + 2;
+            if let Some(url_end_rel) = input[url_start..].find(')') {
+                out.push_str(&input[label_start..label_end]);
+                i = url_start + url_end_rel + 1;
+                continue;
+            }
+        }
+        if bytes[i] == b'`' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'*' || bytes[i] == b'~' {
+            let marker = bytes[i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == marker {
+                j += 1;
+            }
+            if j - i <= 2 {
+                i = j;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0E31}'
+            | '\u{0E34}'..='\u{0E3A}'
+            | '\u{0E47}'..='\u{0E4E}'
+            | '\u{0EB1}'
+            | '\u{0EB4}'..='\u{0EBC}'
+            | '\u{0EC8}'..='\u{0ECD}'
+    )
+}
+
+fn char_display_width_units(ch: char) -> f32 {
+    if is_combining_mark(ch) {
+        0.0
+    } else if ch == ' ' {
+        0.35
+    } else if ch.is_ascii() {
+        1.0
+    } else if ('\u{0E00}'..='\u{0E7F}').contains(&ch) {
+        // Thai base glyphs are roughly similar width to Latin glyphs.
+        1.0
+    } else if ('\u{2E80}'..='\u{9FFF}').contains(&ch)
+        || ('\u{AC00}'..='\u{D7AF}').contains(&ch)
+        || ('\u{FF00}'..='\u{FFEF}').contains(&ch)
+    {
+        1.8
+    } else {
+        1.0
+    }
+}
+
+fn estimate_wrapped_line_count(text: &str, max_width: f32, font_size: f32, char_factor: f32) -> usize {
+    if max_width <= 0.0 || font_size <= 0.0 {
+        return 1;
+    }
+    let total_width: f32 = text
+        .chars()
+        .map(|ch| char_display_width_units(ch) * font_size * char_factor)
+        .sum();
+    if total_width <= max_width {
+        1
+    } else {
+        (total_width / max_width).ceil().max(1.0) as usize
+    }
 }
 
 fn floor_char_boundary(s: &str, idx: usize) -> usize {
@@ -1040,5 +1268,29 @@ mod tests {
 
         let md = Markdown::new("# Title\n\n```rs\nlet x = 1;\n```\n\nBody line", "a.md");
         assert!(md.estimate_preview_content_height() > md.line_height * 3.0);
+
+        // Wrapped long lines on a narrow card must increase estimated preview height
+        // so scrolling can reach the end of the document.
+        let long_body = "ข้อความภาษาไทยที่ยาวมากพอที่จะต้องตัดบรรทัดหลายรอบเมื่ออยู่ในการ์ดขนาดแคบ และมี `inline_code` ปนอยู่ด้วย";
+        let mut narrow = Markdown::new(long_body, "wrap.md");
+        narrow.width = 360.0;
+        let mut wide = Markdown::new(long_body, "wrap.md");
+        wide.width = 1600.0;
+        assert!(
+            narrow.estimate_preview_content_height() > wide.estimate_preview_content_height(),
+            "narrow card should estimate more wrapped height than wide card"
+        );
+        assert!(narrow.max_preview_scroll_offset() >= 0.0);
+
+        // Long fenced code lines should also wrap inside the preview card.
+        let long_code = format!("```rust\n{}\n```", "let value = very_long_function_call(); ".repeat(6));
+        let mut narrow_code = Markdown::new(&long_code, "code.md");
+        narrow_code.width = 360.0;
+        let mut wide_code = Markdown::new(&long_code, "code.md");
+        wide_code.width = 2400.0;
+        assert!(
+            narrow_code.estimate_preview_content_height()
+                > wide_code.estimate_preview_content_height()
+        );
     }
 }
