@@ -224,3 +224,9 @@ irm https://raw.githubusercontent.com/Manuree/Duckx-Canvas/main/uninstall.ps1 | 
 
 ---
 
+## Support
+
+If you find Duckx-Canvas helpful, consider supporting its development:
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kanongmanuree)
+
