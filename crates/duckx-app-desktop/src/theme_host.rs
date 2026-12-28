@@ -46,6 +46,7 @@ pub struct ThemeHost {
     /// Snap dragged points onto anchors.
     pub snap_to_point: bool,
     pub snap_to_grid: bool,
+    pub show_node_wires: bool,
     pub topbar_recent_enabled: bool,
     pub panel_opacity: f32,
     pub bento_gap: f32,
@@ -98,6 +99,7 @@ impl ThemeHost {
             smart_guides: config.smart_guides,
             snap_to_point: config.snap_to_point,
             snap_to_grid: config.snap_to_grid,
+            show_node_wires: config.show_node_wires,
             topbar_recent_enabled: config.topbar_recent_enabled,
             panel_opacity: 0.85,
             bento_gap: config.bento_gap,
@@ -163,6 +165,11 @@ impl ThemeHost {
 
     pub fn set_snap_to_grid(&mut self, enabled: bool) {
         self.snap_to_grid = enabled;
+        self.remember();
+    }
+
+    pub fn set_show_node_wires(&mut self, enabled: bool) {
+        self.show_node_wires = enabled;
         self.remember();
     }
 
@@ -493,6 +500,7 @@ impl ThemeHost {
             smart_guides: self.smart_guides,
             snap_to_point: self.snap_to_point,
             snap_to_grid: self.snap_to_grid,
+            show_node_wires: self.show_node_wires,
             bento_gap: self.bento_gap,
             motion_preference: self.motion_preference,
             camera_smoothness: self.camera_smoothness,
@@ -942,6 +950,7 @@ mod tests {
             host.set_smart_guides(false);
             host.set_snap_to_point(false);
             host.set_snap_to_grid(true);
+            host.set_show_node_wires(false);
             host.set_topbar_recent_enabled(true);
             host.set_bento_gap(28.0);
             host.set_camera_smoothness(0.8);
@@ -954,6 +963,7 @@ mod tests {
         assert!(!host.smart_guides);
         assert!(!host.snap_to_point);
         assert!(host.snap_to_grid);
+        assert!(!host.show_node_wires);
         assert!(host.topbar_recent_enabled);
         assert_eq!(host.bento_gap, 28.0);
         assert!((host.camera_smoothness - 0.8).abs() < 1e-6);

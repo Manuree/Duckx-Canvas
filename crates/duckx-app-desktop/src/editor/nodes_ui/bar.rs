@@ -1,6 +1,49 @@
 use super::*;
 
 impl Editor {
+    /// Bottom-center Node System wire visibility toggle rendered right of the zoom pill.
+    pub(crate) fn wire_visibility_zoom_control(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity();
+        let show_wires = self.themes.show_node_wires;
+        Button::icon_square(if show_wires { "route" } else { "route-off" })
+            .id("canvas-node-wires")
+            .small()
+            .selected(show_wires)
+            .tooltip(if show_wires {
+                "Node wires shown"
+            } else {
+                "Node wires hidden"
+            })
+            .tooltip_description(if show_wires {
+                "Hide node system wires"
+            } else {
+                "Show node system wires"
+            })
+            .on_click(move |_, cx| {
+                view.update(cx, |this, cx| {
+                    let next = !this.themes.show_node_wires;
+                    this.themes.set_show_node_wires(next);
+                    if !next {
+                        this.nodes.hovered_wire = None;
+                        this.nodes.hovered_wire_cursor = None;
+                        this.nodes.wire_cut = None;
+                        if matches!(this.drag, Some(super::super::Drag::WireCut { .. })) {
+                            this.drag = None;
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .theme(theme.clone())
+            .density(density)
+            .into_any_element()
+    }
+
     /// Icon button that opens this object's output socket picker.
     ///
     /// Any object `ObjectBar` can include it. Returns `None` when the object

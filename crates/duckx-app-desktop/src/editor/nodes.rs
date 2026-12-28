@@ -366,6 +366,7 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) pump_scheduled: bool,
     pub(crate) outline_cache: HashMap<ObjectId, u64>,
     pub(crate) outline_status: HashMap<ObjectId, String>,
+    pub(crate) outline_target_ref_font_size: HashMap<(ObjectId, ObjectId), f32>,
     pub(crate) fill_stroke_cache: HashMap<ObjectId, u64>,
     pub(crate) fill_stroke_status: HashMap<ObjectId, String>,
     pub(crate) node_errors: HashMap<ObjectId, String>,
@@ -448,6 +449,7 @@ impl NodeRuntimeState {
             pump_scheduled: false,
             outline_cache: HashMap::new(),
             outline_status: HashMap::new(),
+            outline_target_ref_font_size: HashMap::new(),
             fill_stroke_cache: HashMap::new(),
             fill_stroke_status: HashMap::new(),
             node_errors: HashMap::new(),
@@ -504,6 +506,7 @@ impl NodeRuntimeState {
         self.pump_scheduled = false;
         self.outline_cache.clear();
         self.outline_status.clear();
+        self.outline_target_ref_font_size.clear();
         self.fill_stroke_cache.clear();
         self.fill_stroke_status.clear();
         self.node_errors.clear();
@@ -2105,6 +2108,9 @@ impl Editor {
         self.nodes
             .outline_status
             .retain(|id, _| live_ids.contains(id));
+        self.nodes
+            .outline_target_ref_font_size
+            .retain(|(nid, _), _| live_ids.contains(nid));
 
         for (node_id, split_by_color) in outline_nodes {
             let (source, path_targets, svg_targets, text_targets, bg_targets) = {
@@ -2117,6 +2123,11 @@ impl Editor {
                     doc.connected_outline_background_targets(node_id),
                 )
             };
+            self.nodes
+                .outline_target_ref_font_size
+                .retain(|&(nid, tid), _| {
+                    nid != node_id || text_targets.contains(&tid) || path_targets.contains(&tid)
+                });
             let mut hasher = DefaultHasher::new();
             node_id.hash(&mut hasher);
             split_by_color.hash(&mut hasher);
@@ -2234,7 +2245,7 @@ impl Editor {
                         }
                     }
 
-                    // `Text` output -> glyph outline paths only.
+                    // `Text` output -> glyph outline paths only (always preserve target style & em-scale).
                     if !text_targets.is_empty() && !glyph_items.is_empty() {
                         for (idx, target_id) in text_targets.iter().enumerate() {
                             if let Some((_, path, _)) =
@@ -2242,13 +2253,27 @@ impl Editor {
                             {
                                 let mut next = path.clone();
                                 next.shift_to_origin();
-                                self.session
-                                    .overwrite_styled_path_from_node(*target_id, next);
+                                let mut ref_fs = self
+                                    .nodes
+                                    .outline_target_ref_font_size
+                                    .get(&(node_id, *target_id))
+                                    .copied();
+                                self.session.overwrite_outline_path_geometry_from_node(
+                                    *target_id,
+                                    next.geometry,
+                                    src_text.font_size,
+                                    &mut ref_fs,
+                                );
+                                if let Some(fs) = ref_fs {
+                                    self.nodes
+                                        .outline_target_ref_font_size
+                                        .insert((node_id, *target_id), fs);
+                                }
                             }
                         }
                     }
 
-                    // `Background` output -> text box fill + border path only.
+                    // `Background` output -> text box fill + border path only (always preserve target style).
                     if !bg_targets.is_empty()
                         && let Some(bg) = text_background_path(&src_text)
                     {
@@ -2256,11 +2281,11 @@ impl Editor {
                             let mut next = bg.clone();
                             next.shift_to_origin();
                             self.session
-                                .overwrite_styled_path_from_node(*target_id, next);
+                                .overwrite_path_geometry_from_node(*target_id, next.geometry);
                         }
                     }
 
-                    // `Path` output -> Path objects receive glyphs (or bg if empty text).
+                    // `Path` output -> Path objects receive glyphs (or bg if empty text), always preserving target style.
                     if !path_targets.is_empty() {
                         let assigned = if path_targets.len() == 1
                             && has_bg
@@ -2271,13 +2296,34 @@ impl Editor {
                             &imported.items[..]
                         };
                         for (idx, target_id) in path_targets.iter().enumerate() {
-                            if let Some((_, path, _)) =
+                            if let Some((name, path, _)) =
                                 assigned.get(idx).or_else(|| assigned.last())
                             {
                                 let mut next = path.clone();
                                 next.shift_to_origin();
-                                self.session
-                                    .overwrite_styled_path_from_node(*target_id, next);
+                                if name == "Text Background" {
+                                    self.session.overwrite_path_geometry_from_node(
+                                        *target_id,
+                                        next.geometry,
+                                    );
+                                } else {
+                                    let mut ref_fs = self
+                                        .nodes
+                                        .outline_target_ref_font_size
+                                        .get(&(node_id, *target_id))
+                                        .copied();
+                                    self.session.overwrite_outline_path_geometry_from_node(
+                                        *target_id,
+                                        next.geometry,
+                                        src_text.font_size,
+                                        &mut ref_fs,
+                                    );
+                                    if let Some(fs) = ref_fs {
+                                        self.nodes
+                                            .outline_target_ref_font_size
+                                            .insert((node_id, *target_id), fs);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2854,6 +2900,10 @@ impl Editor {
                 self.nodes.open_category = None;
                 self.nodes.open_subcategory = None;
                 self.nodes.addons_menu_open = false;
+                let alt_down = pointer.alt || window.modifiers().alt;
+                if self.try_gradient_or_picker_select_down(screen, alt_down, window, cx) {
+                    return;
+                }
                 // Left click selects or marquees. Slash-cutting wires is a right-drag.
                 self.begin_select(pointer, window, cx);
             }
@@ -2876,7 +2926,9 @@ impl Editor {
                     self.nodes.tool_mode = NodeToolMode::Idle;
                     self.session.select_only(id);
                     cx.notify();
-                } else if kind == NodeKind::Reroute && self.session.document().connection_count() > 0
+                } else if kind == NodeKind::Reroute
+                    && self.themes.show_node_wires
+                    && self.session.document().connection_count() > 0
                 {
                     self.nodes.wire_cut = Some(gpui_duckx::NodeWireCut::new(pointer.position));
                     self.nodes.hovered_wire = None;
@@ -3207,6 +3259,9 @@ impl Editor {
     }
 
     pub(crate) fn hit_test_wire(&self, screen: Vec2) -> Option<ConnectionId> {
+        if !self.themes.show_node_wires {
+            return None;
+        }
         let doc = self.session.document();
         let target = point(px(screen.x), px(screen.y));
         for (cid, conn) in doc.iter_connections() {
@@ -3226,6 +3281,9 @@ impl Editor {
     }
 
     pub(crate) fn wires_intersecting_segment(&self, start: Vec2, end: Vec2) -> Vec<ConnectionId> {
+        if !self.themes.show_node_wires {
+            return Vec::new();
+        }
         let doc = self.session.document();
         let cs = point(px(start.x), px(start.y));
         let ce = point(px(end.x), px(end.y));
@@ -3247,7 +3305,8 @@ impl Editor {
 
     pub(crate) fn update_hovered_wire(&mut self, screen: Vec2, cx: &mut Context<Self>) {
         let doc = self.session.document();
-        let blocked = !self.nodes.flow.is_idle()
+        let blocked = !self.themes.show_node_wires
+            || !self.nodes.flow.is_idle()
             || self.nodes.wire_cut.is_some()
             || self.drag.is_some()
             || self.menu.is_some()
@@ -3340,6 +3399,9 @@ impl Editor {
         start: Vec2,
         end: Vec2,
     ) -> Vec<RerouteSlashPreview> {
+        if !self.themes.show_node_wires {
+            return Vec::new();
+        }
         let doc = self.session.document();
         let viewport = self.session.context().viewport();
         let cs = point(px(start.x), px(start.y));

@@ -795,7 +795,41 @@ fn resolve_gradient_target_for_picker(
     }
 }
 
+fn is_gradient_edit_tool(tool: ToolKind, node_mode: super::nodes::NodeToolMode) -> bool {
+    match tool {
+        ToolKind::Select => true,
+        ToolKind::Node => node_mode == super::nodes::NodeToolMode::Idle,
+        _ => false,
+    }
+}
+
 impl Editor {
+    pub(super) fn try_gradient_or_picker_select_down(
+        &mut self,
+        screen: Vec2,
+        alt: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let gradient_mode = self.active_gradient_target().is_some();
+        if self.try_gradient_select_down(screen, alt, window, cx) {
+            return true;
+        }
+        let picker_dismissed = self.gradient_edit.consume_recent_picker_close();
+        if (gradient_mode || self.picker.is_some() || picker_dismissed)
+            && !self.gradient_edit.is_dragging()
+        {
+            // Clicking canvas while a ColorPicker is open (or just dismissed by
+            // outside-click in the same pointer event) only dismisses the picker
+            // without clearing the current single or multi-selection.
+            self.picker = None;
+            self.gradient_edit.selected_stop = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     pub(super) fn active_gradient_target(&self) -> Option<(ObjectId, GradientTarget)> {
         if !matches!(
             self.picker,
@@ -807,7 +841,7 @@ impl Editor {
             return Some((drag.id, drag.target));
         }
         if self.session.context().mode() != EditorMode::Object
-            || self.session.context().tool() != ToolKind::Select
+            || !is_gradient_edit_tool(self.session.context().tool(), self.nodes.tool_mode)
             || self.drag.is_some()
             || self.crop.is_open()
             || self.inline_edit.target.is_some()
@@ -2322,5 +2356,14 @@ mod tests {
         state.note_picker_closed();
         state.reset();
         assert!(!state.consume_recent_picker_close());
+    }
+
+    #[test]
+    fn select_like_tool_allows_select_and_idle_node_tool() {
+        use super::super::nodes::NodeToolMode;
+        assert!(is_gradient_edit_tool(ToolKind::Select, NodeToolMode::Idle));
+        assert!(is_gradient_edit_tool(ToolKind::Node, NodeToolMode::Idle));
+        assert!(!is_gradient_edit_tool(ToolKind::Node, NodeToolMode::GetSocket));
+        assert!(!is_gradient_edit_tool(ToolKind::Rectangle, NodeToolMode::Idle));
     }
 }

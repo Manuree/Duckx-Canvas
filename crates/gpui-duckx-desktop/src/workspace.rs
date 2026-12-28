@@ -144,6 +144,8 @@ pub struct CanvasWorkspace {
     on_zoom_reset: Option<RcAction>,
     /// Optional control rendered immediately left of the bottom zoom pill (e.g. Snap).
     zoom_leading: Option<AnyElement>,
+    /// Optional control rendered immediately right of the bottom zoom pill (e.g. Node wires toggle).
+    zoom_trailing: Option<AnyElement>,
     /// Optional control on the bottom-left of the canvas, just right of the tool dock (e.g. dimensions).
     bottom_left: Option<AnyElement>,
     stage_size: Size<Pixels>,
@@ -337,6 +339,7 @@ fn zoom_control(
     zoom: f32,
     on_reset: Option<RcAction>,
     leading: Option<AnyElement>,
+    trailing: Option<AnyElement>,
     theme: Theme,
     density: Density,
 ) -> impl IntoElement {
@@ -358,6 +361,9 @@ fn zoom_control(
         row = row.child(leading);
     }
     row = row.child(button);
+    if let Some(trailing) = trailing {
+        row = row.child(trailing);
+    }
     div()
         .absolute()
         .bottom(px(layout::CHROME_GAP))
@@ -388,6 +394,7 @@ impl CanvasWorkspace {
             zoom: None,
             on_zoom_reset: None,
             zoom_leading: None,
+            zoom_trailing: None,
             bottom_left: None,
             stage_size: Size {
                 width: px(0.0),
@@ -508,6 +515,12 @@ impl CanvasWorkspace {
     /// Places a control immediately left of the bottom-center zoom pill.
     pub fn zoom_leading(mut self, el: impl IntoElement) -> Self {
         self.zoom_leading = Some(el.into_any_element());
+        self
+    }
+
+    /// Places a control immediately right of the bottom-center zoom pill.
+    pub fn zoom_trailing(mut self, el: impl IntoElement) -> Self {
+        self.zoom_trailing = Some(el.into_any_element());
         self
     }
 
@@ -1470,6 +1483,7 @@ impl RenderOnce for CanvasWorkspace {
                 zoom,
                 self.on_zoom_reset.clone(),
                 self.zoom_leading,
+                self.zoom_trailing,
                 theme.clone(),
                 density,
             ));

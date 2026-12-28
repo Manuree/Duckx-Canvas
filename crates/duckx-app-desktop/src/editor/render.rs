@@ -410,6 +410,7 @@ impl Render for Editor {
                 }
             })
             .zoom_leading(self.snap_zoom_control(&theme, density, cx))
+            .zoom_trailing(self.wire_visibility_zoom_control(&theme, density, cx))
             .stage_size(size(px(screen.x), px(screen.y)))
             .on_tool({
                 let view = cx.entity();

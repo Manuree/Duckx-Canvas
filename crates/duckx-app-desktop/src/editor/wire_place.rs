@@ -452,7 +452,7 @@ impl Editor {
 
     /// Returns the compatible wire under the pointer while one node is being translated.
     pub(crate) fn drag_splice_wire(&self) -> Option<ConnectionId> {
-        if !self.session.modal_translate_moved() {
+        if !self.themes.show_node_wires || !self.session.modal_translate_moved() {
             return None;
         }
         let doc = self.session.document();

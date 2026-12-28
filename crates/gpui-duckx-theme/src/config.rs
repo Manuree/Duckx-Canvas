@@ -147,6 +147,8 @@ pub struct AppConfig {
     pub snap_to_point: bool,
     #[serde(default)]
     pub snap_to_grid: bool,
+    #[serde(default = "default_true")]
+    pub show_node_wires: bool,
     #[serde(default = "default_bento_gap")]
     pub bento_gap: f32,
     #[serde(default)]
@@ -166,6 +168,7 @@ impl Default for AppConfig {
             smart_guides: true,
             snap_to_point: true,
             snap_to_grid: false,
+            show_node_wires: true,
             bento_gap: default_bento_gap(),
             motion_preference: MotionPreference::System,
             camera_smoothness: DEFAULT_CAMERA_SMOOTHNESS,
@@ -227,6 +230,7 @@ mod tests {
         assert!(cfg.smart_guides);
         assert!(cfg.snap_to_point);
         assert!(!cfg.snap_to_grid);
+        assert!(cfg.show_node_wires);
         assert_eq!(cfg.bento_gap, crate::scale::layout::CANVAS_BENTO_GAP);
         assert_eq!(cfg.motion_preference, MotionPreference::System);
         assert_eq!(cfg.camera_smoothness, DEFAULT_CAMERA_SMOOTHNESS);
@@ -271,6 +275,7 @@ mod tests {
             smart_guides: false,
             snap_to_point: false,
             snap_to_grid: true,
+            show_node_wires: false,
             bento_gap: 24.0,
             motion_preference: MotionPreference::Reduced,
             camera_smoothness: 0.75,
@@ -290,6 +295,7 @@ mod tests {
         assert!(legacy_loaded.smart_guides);
         assert!(legacy_loaded.snap_to_point);
         assert!(!legacy_loaded.snap_to_grid);
+        assert!(legacy_loaded.show_node_wires);
         assert_eq!(
             legacy_loaded.bento_gap,
             crate::scale::layout::CANVAS_BENTO_GAP

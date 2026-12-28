@@ -269,6 +269,112 @@ impl Session {
         self.document.clear_output_preview(id)
     }
 
+    /// Overwrites only a canvas [`crate::VectorPath`]'s geometry from a connected node
+    /// (such as [`crate::NodeKind::CreateOutline`]) without recording undo history.
+    ///
+    /// Preserves the target path's fill (including gradients), stroke, corner radius,
+    /// dash settings, and URL so editing source text does not wipe custom styling.
+    /// Returns `false` when the object is missing, locked, invalid, or already matches.
+    pub fn overwrite_path_geometry_from_node(
+        &mut self,
+        id: ObjectId,
+        geometry: duckx_geom::PathData,
+    ) -> bool {
+        if self.is_payload_locked_by_modal(id) || !geometry.is_valid() {
+            return false;
+        }
+        let Some(Payload::Path(mut existing)) = self.document.object_payload(id) else {
+            return false;
+        };
+        if existing.geometry == geometry {
+            return false;
+        }
+        existing.geometry = geometry;
+        if self.document.replace_payload(id, Payload::Path(existing)) {
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Overwrites a canvas [`crate::VectorPath`]'s geometry from a `CreateOutline` node
+    /// while preserving both custom styling and the target's locked em-scale (`ref_font_size`).
+    ///
+    /// On the first call for a `(node, target)` pair (`*ref_font_size == None`), captures the
+    /// target's effective reference font size from the ratio of `existing` height to `geometry`
+    /// height (falling back to `src_font_size` when heights match or the target is degenerate).
+    /// Subsequent updates scale incoming glyph outlines by `ref_font_size / src_font_size`
+    /// and re-shift to origin so changing source `font_size` does not resize the output path,
+    /// while keeping natural glyph proportions (e.g. uppercase vs lowercase) intact.
+    ///
+    /// Returns `false` when the object is missing, locked, invalid, or already matches.
+    pub fn overwrite_outline_path_geometry_from_node(
+        &mut self,
+        id: ObjectId,
+        geometry: duckx_geom::PathData,
+        src_font_size: f32,
+        ref_font_size: &mut Option<f32>,
+    ) -> bool {
+        if self.is_payload_locked_by_modal(id) || !geometry.is_valid() {
+            return false;
+        }
+        let Some(Payload::Path(mut existing)) = self.document.object_payload(id) else {
+            return false;
+        };
+        let src_fs = if src_font_size.is_finite() {
+            src_font_size.max(1.0)
+        } else {
+            1.0
+        };
+        let ref_fs = *ref_font_size.get_or_insert_with(|| {
+            let raw_h = geometry
+                .control_bounds()
+                .map(|r| r.height() as f32)
+                .unwrap_or(0.0);
+            let existing_h = existing
+                .geometry
+                .control_bounds()
+                .map(|r| r.height() as f32)
+                .unwrap_or(0.0);
+            if raw_h > 1e-3 && existing_h >= 1.0 {
+                let ratio = existing_h / raw_h;
+                if (ratio - 1.0).abs() <= 1e-3 {
+                    src_fs
+                } else {
+                    (src_fs * ratio).clamp(1.0, 10_000.0)
+                }
+            } else {
+                src_fs
+            }
+        });
+        let scale = ref_fs / src_fs;
+        let next_geometry = if !scale.is_finite() || (scale - 1.0).abs() <= 1e-4 {
+            geometry
+        } else {
+            let mut scaled =
+                geometry.transformed(duckx_geom::Affine::scale(f64::from(scale)));
+            scaled.shift_to_origin();
+            if !scaled.is_valid() {
+                return false;
+            }
+            if path_data_approx_eq(&existing.geometry, &scaled, 1e-2) {
+                return false;
+            }
+            scaled
+        };
+        if existing.geometry == next_geometry {
+            return false;
+        }
+        existing.geometry = next_geometry;
+        if self.document.replace_payload(id, Payload::Path(existing)) {
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Overwrites a canvas [`crate::VectorPath`]'s geometry and fill from a connected node
     /// (such as [`crate::NodeKind::CreateOutline`]) without recording undo history.
     ///
@@ -841,4 +947,206 @@ mod tests {
         assert!(!session.overwrite_path_from_node(path_id, next));
         assert_eq!(session.epoch(), epoch_after);
     }
+
+    #[test]
+    fn overwrite_path_geometry_from_node_preserves_style_and_dedups() {
+        let mut session = Session::new(Vec2::new(1280.0, 720.0));
+        let mut styled = crate::VectorPath::rectangle(10.0, 10.0, 4.0);
+        let custom_fill = Some(crate::Paint::Solid(crate::Rgba::new(0.2, 0.6, 1.0, 1.0)));
+        let custom_stroke = crate::Paint::Solid(crate::Rgba::new(1.0, 0.3, 0.1, 1.0));
+        styled.fill = custom_fill.clone();
+        styled.stroke = custom_stroke.clone();
+        styled.stroke_width = 3.5;
+        styled.border_dashed = true;
+        styled.border_dash_length = 8.0;
+        styled.border_dash_gap = 4.0;
+        styled.url = Some(std::sync::Arc::from("https://example.com"));
+
+        let OpResult::Done(path_id) = session.exec(AddObject {
+            name: "StyledOutPath".into(),
+            object: NewObject::Path(styled),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add path");
+        };
+
+        session.mark_saved();
+        let history_before = session.history().len();
+        let next_geom = crate::VectorPath::rectangle(40.0, 20.0, 0.0).geometry;
+
+        assert!(session.overwrite_path_geometry_from_node(path_id, next_geom.clone()));
+        assert_eq!(session.history().len(), history_before);
+        assert!(session.is_dirty());
+        let epoch_after = session.epoch();
+
+        let Some(Payload::Path(updated)) = session.document().object_payload(path_id) else {
+            panic!("expected path");
+        };
+        assert_eq!(updated.geometry, next_geom);
+        assert_eq!(updated.corner_radius, 4.0);
+        assert_eq!(updated.fill, custom_fill);
+        assert_eq!(updated.stroke, custom_stroke);
+        assert_eq!(updated.stroke_width, 3.5);
+        assert!(updated.border_dashed);
+        assert_eq!(updated.border_dash_length, 8.0);
+        assert_eq!(updated.border_dash_gap, 4.0);
+        assert_eq!(updated.url.as_deref(), Some("https://example.com"));
+
+        // Identical geometry overwrite is a no-op
+        assert!(!session.overwrite_path_geometry_from_node(path_id, next_geom));
+        assert_eq!(session.epoch(), epoch_after);
+
+        // Invalid single-anchor subpath is rejected without bumping epoch or dirtying
+        session.mark_saved();
+        let invalid_geom = duckx_geom::PathData::single(
+            duckx_geom::SubPath::new(
+                vec![duckx_geom::PathAnchor::corner(duckx_geom::Point::new(
+                    0.0, 0.0,
+                ))],
+                false,
+            ),
+            duckx_geom::FillRule::EvenOdd,
+        );
+        assert!(!session.overwrite_path_geometry_from_node(path_id, invalid_geom));
+        assert_eq!(session.epoch(), epoch_after);
+        assert!(!session.is_dirty());
+    }
+
+    #[test]
+    fn overwrite_outline_path_geometry_preserves_em_scale_and_avoids_reload_dirty() {
+        let mut session = Session::new(Vec2::new(1280.0, 720.0));
+        let mut styled = crate::VectorPath::rectangle(10.0, 20.0, 3.0);
+        let custom_fill = Some(crate::Paint::Solid(crate::Rgba::new(0.1, 0.8, 0.4, 1.0)));
+        let custom_stroke = crate::Paint::Solid(crate::Rgba::new(0.9, 0.2, 0.3, 1.0));
+        styled.fill = custom_fill.clone();
+        styled.stroke = custom_stroke.clone();
+        styled.stroke_width = 2.5;
+
+        let OpResult::Done(path_id) = session.exec(AddObject {
+            name: "OutlineTarget".into(),
+            object: NewObject::Path(styled),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add path");
+        };
+
+        session.mark_saved();
+        let history_before = session.history().len();
+        let mut ref_font_size = None;
+
+        // Initial sync: raw height matches target height (20.0) at font_size 24.0
+        let raw_24 = crate::VectorPath::rectangle(10.0, 20.0, 0.0).geometry;
+        assert!(!session.overwrite_outline_path_geometry_from_node(
+            path_id,
+            raw_24,
+            24.0,
+            &mut ref_font_size,
+        ));
+        assert_eq!(ref_font_size, Some(24.0));
+        assert!(!session.is_dirty());
+
+        // Source font_size jumps 3x (24 -> 72), raw geometry jumps 3x (20 -> 60).
+        // Target height must stay 20.0 and approx-eq dedup keeps it clean.
+        let raw_72_same = crate::VectorPath::rectangle(30.0, 60.0, 0.0).geometry;
+        assert!(!session.overwrite_outline_path_geometry_from_node(
+            path_id,
+            raw_72_same,
+            72.0,
+            &mut ref_font_size,
+        ));
+        assert!(!session.is_dirty());
+
+        // New text at font_size 72 with 0.75x height (45.0) scales to 0.75x of 20.0 (= 15.0).
+        let raw_72_shorter = crate::VectorPath::rectangle(36.0, 45.0, 0.0).geometry;
+        assert!(session.overwrite_outline_path_geometry_from_node(
+            path_id,
+            raw_72_shorter.clone(),
+            72.0,
+            &mut ref_font_size,
+        ));
+        assert_eq!(session.history().len(), history_before);
+        assert!(session.is_dirty());
+
+        let Some(Payload::Path(updated)) = session.document().object_payload(path_id) else {
+            panic!("expected path");
+        };
+        let b = updated.geometry.control_bounds().expect("bounds");
+        assert!((b.width() - 12.0).abs() < 1e-2, "expected width 12, got {}", b.width());
+        assert!((b.height() - 15.0).abs() < 1e-2, "expected height 15, got {}", b.height());
+        assert_eq!(updated.corner_radius, 3.0);
+        assert_eq!(updated.fill, custom_fill);
+        assert_eq!(updated.stroke, custom_stroke);
+        assert_eq!(updated.stroke_width, 2.5);
+
+        // Simulate reload: fresh ref_font_size recovers ~24.0 and skips dirtying.
+        session.mark_saved();
+        let mut reloaded_ref = None;
+        assert!(!session.overwrite_outline_path_geometry_from_node(
+            path_id,
+            raw_72_shorter,
+            72.0,
+            &mut reloaded_ref,
+        ));
+        let recovered = reloaded_ref.expect("reloaded ref");
+        assert!((recovered - 24.0).abs() < 1e-2, "expected ~24.0, got {recovered}");
+        assert!(!session.is_dirty());
+
+        // Degenerate flat target (height < 1.0) falls back to src_font_size.
+        let OpResult::Done(flat_id) = session.exec(AddObject {
+            name: "FlatTarget".into(),
+            object: NewObject::Path(crate::VectorPath::rectangle(20.0, 0.5, 0.0)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add flat path");
+        };
+        let mut flat_ref = None;
+        let incoming = crate::VectorPath::rectangle(10.0, 20.0, 0.0).geometry;
+        assert!(session.overwrite_outline_path_geometry_from_node(
+            flat_id,
+            incoming,
+            32.0,
+            &mut flat_ref,
+        ));
+        assert_eq!(flat_ref, Some(32.0));
+        let Some(Payload::Path(flat_updated)) = session.document().object_payload(flat_id) else {
+            panic!("expected flat path");
+        };
+        let fb = flat_updated.geometry.control_bounds().expect("flat bounds");
+        assert!((fb.height() - 20.0).abs() < 1e-2, "expected height 20, got {}", fb.height());
+    }
+}
+
+fn opt_vec2_approx_eq(
+    a: Option<duckx_geom::Vec2>,
+    b: Option<duckx_geom::Vec2>,
+    eps: f64,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(va), Some(vb)) => (va.x - vb.x).abs() <= eps && (va.y - vb.y).abs() <= eps,
+        _ => false,
+    }
+}
+
+fn path_data_approx_eq(
+    a: &duckx_geom::PathData,
+    b: &duckx_geom::PathData,
+    eps: f64,
+) -> bool {
+    if a.fill_rule != b.fill_rule || a.subpaths.len() != b.subpaths.len() {
+        return false;
+    }
+    a.subpaths.iter().zip(b.subpaths.iter()).all(|(sa, sb)| {
+        sa.closed == sb.closed
+            && sa.points.len() == sb.points.len()
+            && sa.points.iter().zip(sb.points.iter()).all(|(pa, pb)| {
+                (pa.anchor.x - pb.anchor.x).abs() <= eps
+                    && (pa.anchor.y - pb.anchor.y).abs() <= eps
+                    && opt_vec2_approx_eq(pa.handle_in, pb.handle_in, eps)
+                    && opt_vec2_approx_eq(pa.handle_out, pb.handle_out, eps)
+            })
+    })
 }

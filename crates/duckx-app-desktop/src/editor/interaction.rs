@@ -94,6 +94,7 @@ impl Editor {
             self.scheduled.view_menu = None;
             self.scheduled.color_picker = None;
             if pointer.hit.is_none()
+                && self.themes.show_node_wires
                 && self.session.document().connection_count() > 0
                 && self.session.context().mode() == EditorMode::Object
             {
@@ -211,21 +212,8 @@ impl Editor {
                 if self.try_flow_select_down(world, screen, pointer.click_count, window, cx) {
                     return;
                 }
-                let gradient_mode = self.active_gradient_target().is_some();
                 let alt_down = pointer.alt || window.modifiers().alt;
-                if self.try_gradient_select_down(screen, alt_down, window, cx) {
-                    return;
-                }
-                let picker_dismissed = self.gradient_edit.consume_recent_picker_close();
-                if (gradient_mode || self.picker.is_some() || picker_dismissed)
-                    && !self.gradient_edit.is_dragging()
-                {
-                    // Clicking canvas while a ColorPicker is open (or just dismissed by
-                    // outside-click in the same pointer event) only dismisses the picker
-                    // without clearing the current single or multi-selection.
-                    self.picker = None;
-                    self.gradient_edit.selected_stop = None;
-                    cx.notify();
+                if self.try_gradient_or_picker_select_down(screen, alt_down, window, cx) {
                     return;
                 }
                 if self.session.context().mode() == EditorMode::EditAscii {

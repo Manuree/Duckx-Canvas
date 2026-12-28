@@ -63,8 +63,10 @@ impl Editor {
 
         let is_carrying = self.nodes.flow.is_carrying();
         let is_cutting = self.nodes.wire_cut.is_some();
-        let is_hover_wire =
-            self.nodes.flow.is_idle() && !is_cutting && self.nodes.hovered_wire.is_some();
+        let is_hover_wire = self.themes.show_node_wires
+            && self.nodes.flow.is_idle()
+            && !is_cutting
+            && self.nodes.hovered_wire.is_some();
         let is_placing = self.nodes.output_place.is_some() || self.nodes.wire_duplicate.is_some();
         let place_open = self.nodes.place_picker.is_some();
         let wire_move_open = self.nodes.wire_move_picker.is_some();
@@ -237,60 +239,63 @@ impl Editor {
         let drag_insert_wire = self.drag_splice_wire();
         let slash_mode = self.active_wire_slash_mode();
         let mut insert_marker: Option<(Point<Pixels>, Point<Pixels>)> = None;
-        for pass_front in [false, true] {
-            for (cid, conn) in doc.iter_connections() {
-                if !in_isolation_scope(conn.from_object) || !in_isolation_scope(conn.to_object) {
-                    continue;
-                }
-                let front = in_front(conn.from_object) && in_front(conn.to_object);
-                if front != pass_front {
-                    continue;
-                }
-                if moving_wire
-                    .as_ref()
-                    .is_some_and(|band| band.connection == cid)
-                {
-                    continue;
-                }
-                let Some((from_pt, to_pt)) = self.wire_endpoints_screen(conn) else {
-                    continue;
-                };
-                let sock_color = doc
-                    .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
-                    .map(|def| socket_type_to_ui(def.ty).color(theme))
-                    .unwrap_or_else(|| theme.wire());
-                let sock_color = if front {
-                    sock_color
-                } else {
-                    sock_color.opacity(0.35)
-                };
-                let is_cut_hit = front
-                    && slash_mode == Some(super::super::nodes::WireSlashMode::Cut)
-                    && self
-                        .nodes
-                        .wire_cut
+        if self.themes.show_node_wires {
+            for pass_front in [false, true] {
+                for (cid, conn) in doc.iter_connections() {
+                    if !in_isolation_scope(conn.from_object) || !in_isolation_scope(conn.to_object)
+                    {
+                        continue;
+                    }
+                    let front = in_front(conn.from_object) && in_front(conn.to_object);
+                    if front != pass_front {
+                        continue;
+                    }
+                    if moving_wire
                         .as_ref()
-                        .is_some_and(|cut| cut.hits_wire(from_pt, to_pt));
-                let is_drag_insert = front && drag_insert_wire == Some(cid);
-                let is_hover_hit = front
-                    && self.nodes.flow.is_idle()
-                    && !is_cutting
-                    && self.nodes.hovered_wire == Some(cid);
-                let insert_hit =
-                    is_drag_insert || (is_hover_hit && self.place_wire_would_connect(cid));
-                layer = layer.child(
-                    WirePreview::new(from_pt, to_pt)
-                        .dashed(false)
-                        .color(sock_color)
-                        .cut_hover(is_hover_hit && !insert_hit)
-                        .cut_slash_hit(is_cut_hit)
-                        .zoom(zoom)
-                        .show_endpoints(false)
-                        .theme(theme.clone())
-                        .density(density),
-                );
-                if insert_hit {
-                    insert_marker = Some((from_pt, to_pt));
+                        .is_some_and(|band| band.connection == cid)
+                    {
+                        continue;
+                    }
+                    let Some((from_pt, to_pt)) = self.wire_endpoints_screen(conn) else {
+                        continue;
+                    };
+                    let sock_color = doc
+                        .get_socket(conn.from_object, conn.from_socket, SocketDir::Out)
+                        .map(|def| socket_type_to_ui(def.ty).color(theme))
+                        .unwrap_or_else(|| theme.wire());
+                    let sock_color = if front {
+                        sock_color
+                    } else {
+                        sock_color.opacity(0.35)
+                    };
+                    let is_cut_hit = front
+                        && slash_mode == Some(super::super::nodes::WireSlashMode::Cut)
+                        && self
+                            .nodes
+                            .wire_cut
+                            .as_ref()
+                            .is_some_and(|cut| cut.hits_wire(from_pt, to_pt));
+                    let is_drag_insert = front && drag_insert_wire == Some(cid);
+                    let is_hover_hit = front
+                        && self.nodes.flow.is_idle()
+                        && !is_cutting
+                        && self.nodes.hovered_wire == Some(cid);
+                    let insert_hit =
+                        is_drag_insert || (is_hover_hit && self.place_wire_would_connect(cid));
+                    layer = layer.child(
+                        WirePreview::new(from_pt, to_pt)
+                            .dashed(false)
+                            .color(sock_color)
+                            .cut_hover(is_hover_hit && !insert_hit)
+                            .cut_slash_hit(is_cut_hit)
+                            .zoom(zoom)
+                            .show_endpoints(false)
+                            .theme(theme.clone())
+                            .density(density),
+                    );
+                    if insert_hit {
+                        insert_marker = Some((from_pt, to_pt));
+                    }
                 }
             }
         }
