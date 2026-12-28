@@ -511,7 +511,7 @@ impl StoryId {
                 "Checkbox::new(id, checked).indeterminate(b).label(l).disabled(b).driven(b).on_toggle(cb)"
             }
             StoryId::Slider => {
-                "Slider::new(id, val, min..=max).label(l).unit(u).precision(n).on_change(cb)"
+                "Slider::new(id, val, min..=max).label(l).unit(u).precision(n).track_gradient(stops).on_change(cb)"
             }
             StoryId::NumberInput => {
                 "NumberInput::new(id, val, min..=max).integer().signed(b).fill_width().show_steppers(b).on_change(cb)"
@@ -711,6 +711,7 @@ pub struct StoryState {
     pub ctrl_seg_h: usize,
     pub ctrl_seg_v: usize,
     pub ctrl_slider: f32,
+    pub ctrl_hue: f32,
     pub ctrl_number: f32,
     pub ctrl_num_show_steppers: bool,
     pub ctrl_num_show_label: bool,
@@ -952,6 +953,7 @@ impl StoryState {
             ctrl_seg_h: 0,
             ctrl_seg_v: 1,
             ctrl_slider: 0.68,
+            ctrl_hue: 190.0,
             ctrl_number: 18.0,
             ctrl_num_show_steppers: true,
             ctrl_num_show_label: true,

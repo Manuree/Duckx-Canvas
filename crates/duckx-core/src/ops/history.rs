@@ -39,6 +39,8 @@ pub enum CommittedEdit {
     Markdown,
     /// Bookmark label or style.
     Bookmark,
+    /// Color palette title, swatches, or swatch colors.
+    ColorPalette,
     /// Todo list title, tasks, or metrics.
     TodoList,
     /// Scheduled tasks title, rows, bars, granularity, or metrics.

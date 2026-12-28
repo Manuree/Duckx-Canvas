@@ -523,6 +523,31 @@ pub fn render_slider(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyEleme
                     .theme(theme.clone())
                     .density(density),
             ),
+        )
+        .child(
+            div().w(px(280.0)).child(
+                Slider::new("live-slider-hue", app.state.ctrl_hue, 0.0..=360.0)
+                    .label("Hue")
+                    .unit("°")
+                    .precision(0)
+                    .track_gradient(vec![
+                        Color::rgb8(230, 56, 56),
+                        Color::rgb8(235, 200, 52),
+                        Color::rgb8(64, 204, 88),
+                        Color::rgb8(54, 188, 224),
+                        Color::rgb8(72, 92, 232),
+                        Color::rgb8(216, 68, 210),
+                        Color::rgb8(230, 56, 56),
+                    ])
+                    .disabled(dis)
+                    .driven(drv)
+                    .on_change(bind(cx, |this, v: f32, _, cx| {
+                        this.state.ctrl_hue = v.round();
+                        cx.notify();
+                    }))
+                    .theme(theme.clone())
+                    .density(density),
+            ),
         );
 
     let mut matrix = Row::new().fill().gap_large().theme(theme.clone());

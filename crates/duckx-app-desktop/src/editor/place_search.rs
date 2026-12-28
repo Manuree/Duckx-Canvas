@@ -184,6 +184,13 @@ const CANVAS_PLACEABLES: &[CanvasPlaceable] = &[
         coming_soon: false,
     },
     CanvasPlaceable {
+        id: "color_palette",
+        label: "Color Palette",
+        icon: "palette",
+        group: "Utility",
+        coming_soon: false,
+    },
+    CanvasPlaceable {
         id: "scheduled_tasks",
         label: "Scheduled Tasks",
         icon: "calendar",

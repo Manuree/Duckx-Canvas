@@ -7,6 +7,7 @@ pub mod ai_providers;
 pub mod canvas;
 pub mod canvas_ascii;
 mod canvas_clip_mask;
+pub mod canvas_color_palette;
 pub mod canvas_comic;
 pub mod canvas_copy_files;
 pub mod canvas_document;
@@ -60,6 +61,10 @@ pub use canvas_scheduled_tasks::{
     CanvasScheduledBar, CanvasScheduledContextGroup, CanvasScheduledTask, CanvasScheduledTasks,
     CanvasScheduledTickLabel, SCHEDULED_COLLAPSED_ZOOM_THRESHOLD, ScheduledBarLayout,
     ScheduledTaskRowLayout, ScheduledTasksHitZone, ScheduledTasksLayout,
+};
+pub use canvas_color_palette::{
+    CanvasColorPalette, CanvasPaletteSwatch, ColorPaletteHitZone, ColorPaletteLayout,
+    PaletteSwatchLayout,
 };
 pub use canvas_todo::{
     CanvasTodoList, CanvasTodoTask, TODO_COLLAPSED_ZOOM_THRESHOLD, TODO_DETAIL_PLACEHOLDER,

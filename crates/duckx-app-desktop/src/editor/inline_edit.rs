@@ -1,5 +1,7 @@
 //! Inline TextSession editing, text/code/markdown splices & formatting, document & Copy Files card clicks/scrolls.
 
+use std::sync::Arc;
+
 use super::*;
 
 pub(super) struct InlineEditSpec {
@@ -83,6 +85,30 @@ impl Editor {
                                 coalesce: false,
                             });
                         }
+                    }
+                }
+                EditTarget::ColorPaletteTitle(id) => {
+                    if let Some(Payload::ColorPalette(mut pal)) =
+                        self.session.document().object_payload(id)
+                        && pal.set_title(draft.as_str())
+                    {
+                        let _ = self.session.exec(SetColorPalette {
+                            id,
+                            palette: pal,
+                            coalesce: false,
+                        });
+                    }
+                }
+                EditTarget::ColorPaletteSwatchName(id, swatch_id) => {
+                    if let Some(Payload::ColorPalette(mut pal)) =
+                        self.session.document().object_payload(id)
+                        && pal.update_swatch(swatch_id, Some(Arc::from(draft.as_str())), None)
+                    {
+                        let _ = self.session.exec(SetColorPalette {
+                            id,
+                            palette: pal,
+                            coalesce: false,
+                        });
                     }
                 }
                 EditTarget::TodoTaskLabel(id, task_id) => {
@@ -606,6 +632,68 @@ impl Editor {
             InlineEditSpec {
                 id,
                 target: EditTarget::TodoTitle(id),
+                content,
+                select_all: true,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
+            |_, _, _, _, cx| cx.notify(),
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn begin_color_palette_title_edit(
+        &mut self,
+        id: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.active_modal().is_some() {
+            return;
+        }
+        let Some(Payload::ColorPalette(pal)) = self.session.document().object_payload(id) else {
+            return;
+        };
+        let content = pal.title.to_string();
+        self.start_inline_session(
+            InlineEditSpec {
+                id,
+                target: EditTarget::ColorPaletteTitle(id),
+                content,
+                select_all: true,
+                single_line: true,
+                tab_inserts_spaces: false,
+                cancel_reverts: true,
+            },
+            |_, _, _, _, cx| cx.notify(),
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn begin_color_palette_swatch_name_edit(
+        &mut self,
+        id: ObjectId,
+        swatch_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.active_modal().is_some() {
+            return;
+        }
+        let Some(Payload::ColorPalette(pal)) = self.session.document().object_payload(id) else {
+            return;
+        };
+        let Some(swatch) = pal.swatches.iter().find(|s| s.id == swatch_id) else {
+            return;
+        };
+        let content = swatch.name.to_string();
+        self.start_inline_session(
+            InlineEditSpec {
+                id,
+                target: EditTarget::ColorPaletteSwatchName(id, swatch_id),
                 content,
                 select_all: true,
                 single_line: true,

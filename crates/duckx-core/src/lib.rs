@@ -73,7 +73,8 @@ pub use context::{Context, EditorMode, Selection, ToolKind, Viewport};
 pub use data::{
     ALL_COMIC_LAYOUT_PRESETS, ALL_TIME_GRANULARITIES, AnimatedImage, AsciiArtboard, AsciiBoxStyle, AssetStore,
     AxialFringe, BlankBackground, BlankGradient, BlankGradientAxis, BlankGradientStop, BlankUnit,
-    BlendLayer, BlendMode, BokehShape, Bookmark, ChannelMode, CodeBlock, ColorRampColorMode,
+    BlendLayer, BlendMode, BokehShape, Bookmark, ChannelMode, CodeBlock, ColorPalette,
+    ColorRampColorMode,
     ColorRampHueInterpolation, ColorRampInterpolation, ColorRampParams, ColorRampStop,
     ComicEvalResult, ComicGrid, ComicLayoutPreset, ComicNode, ComicPoly, CompareDataType,
     CompareOp, CompareVecMode, Compass4, Compass8,
@@ -189,7 +190,7 @@ pub use ops::{
     RemoveCustomChannel, RenameObject, ReorderBlendLayer, ReorderObjectIds, ReorderSelection,
     ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage, RerouteBundleSpec,
     ResizeHandle, RewireSocket, SpliceReroutesOnWires,
-    SelectionGroupFrame, SetAsciiArtboard, SetBookmark, SetCodeBlock, SetComicGrid, SetCopyFiles,
+    SelectionGroupFrame, SetAsciiArtboard, SetBookmark, SetCodeBlock, SetColorPalette, SetComicGrid, SetCopyFiles,
     SetDocumentMeta, SetDraw, SetFlow, SetFlowEnd, SetFrameSource, SetLine, SetMarkdown, SetNode,
     SetObjectMeta, SetObjectSize, SetObjectUrl, SetParents, SetPath, SetPathFillRule,
     SetPathFromBase, SetScheduledTasks, SetText, SetTodoList, StackMove, TextPathReplacement,

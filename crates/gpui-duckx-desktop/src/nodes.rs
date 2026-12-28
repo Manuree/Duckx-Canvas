@@ -461,7 +461,7 @@ pub enum SocketDirectionUi {
     Output,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SocketDefUi {
     pub key: SharedString,
     pub label: SharedString,
@@ -474,6 +474,8 @@ pub struct SocketDefUi {
     pub also_accepts: Option<SocketTypeUi>,
     /// Semantic handle tag when `ty == SocketTypeUi::Handle` (e.g., `MODEL`, `CLIP`, `VAE`).
     pub handle_tag: Option<SharedString>,
+    /// Optional explicit dot fill color (e.g. actual swatch color for `ColorPalette` sockets).
+    pub dot_color: Option<Color>,
 }
 
 impl SocketDefUi {
@@ -492,6 +494,7 @@ impl SocketDefUi {
             connected: false,
             also_accepts: None,
             handle_tag: None,
+            dot_color: None,
         }
     }
 
@@ -510,7 +513,13 @@ impl SocketDefUi {
             connected: false,
             also_accepts: None,
             handle_tag: None,
+            dot_color: None,
         }
+    }
+
+    pub fn dot_color(mut self, color: Color) -> Self {
+        self.dot_color = Some(color);
+        self
     }
 
     pub fn multi(mut self, multi: bool) -> Self {
@@ -1545,7 +1554,12 @@ impl RenderOnce for SocketPicker {
             let compatible = sock.compatible && matches_filter;
             let is_selected = self.selected_key.as_ref().is_some_and(|k| k == &sock.key);
             let type_label = SharedString::from(sock.type_label());
-            let dot_color = sock.ty.color(&theme);
+            let dot_color = sock.dot_color.unwrap_or_else(|| sock.ty.color(&theme));
+            let dot_border = if sock.dot_color.is_some() {
+                to_hsla(theme.border)
+            } else {
+                to_hsla(theme.panel.bg)
+            };
             let key_down = sock.key.clone();
             let key_up = sock.key.clone();
             let cb = self.on_pick.clone();
@@ -1561,7 +1575,7 @@ impl RenderOnce for SocketPicker {
                     .rounded(px(theme.frame.radius_min))
                     .bg(to_hsla(dot_color))
                     .border_1()
-                    .border_color(to_hsla(theme.panel.bg))
+                    .border_color(dot_border)
             } else {
                 div()
                     .w(px(sizes.icon_xs))
@@ -1569,7 +1583,7 @@ impl RenderOnce for SocketPicker {
                     .rounded_full()
                     .bg(to_hsla(dot_color))
                     .border_1()
-                    .border_color(to_hsla(theme.panel.bg))
+                    .border_color(dot_border)
             };
 
             let row_bg = if is_selected {

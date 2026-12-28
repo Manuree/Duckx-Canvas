@@ -28,6 +28,7 @@ use crate::canvas_comic::{CanvasComicGrid, paint_canvas_comic_grid};
 use crate::canvas_copy_files::{CanvasCopyFiles, render_canvas_copy_files};
 use crate::canvas_document::{CanvasDocument, render_canvas_document};
 use crate::canvas_scheduled_tasks::{CanvasScheduledTasks, render_canvas_scheduled_tasks};
+use crate::canvas_color_palette::{CanvasColorPalette, render_canvas_color_palette};
 use crate::canvas_todo::{CanvasTodoList, render_canvas_todo_list};
 use crate::selection::box_corners;
 
@@ -95,6 +96,8 @@ pub struct CanvasShape {
     pub document: Option<CanvasDocument>,
     /// Interactive Todo List card rendered inside the card frame.
     pub todo: Option<CanvasTodoList>,
+    /// Interactive Color Palette card rendered inside the card frame.
+    pub color_palette: Option<CanvasColorPalette>,
     /// Interactive Scheduled Tasks (Gantt timeline) card rendered inside the card frame.
     pub scheduled_tasks: Option<CanvasScheduledTasks>,
     /// Interactive Copy Files card rendered inside the card frame.
@@ -1616,6 +1619,7 @@ impl RenderOnce for CanvasStage {
         let has_split_layers = paint_shapes.iter().any(|s| {
             s.document.is_some()
                 || s.todo.is_some()
+                || s.color_palette.is_some()
                 || s.scheduled_tasks.is_some()
                 || s.copy_files.is_some()
                 || s.ascii_artboard.is_some()
@@ -1794,6 +1798,9 @@ impl RenderOnce for CanvasStage {
                 } else if let Some(todo) = &shape.todo {
                     stage = flush_run(stage, &mut run);
                     stage = stage.child(render_canvas_todo_list(shape, todo, &theme));
+                } else if let Some(palette) = &shape.color_palette {
+                    stage = flush_run(stage, &mut run);
+                    stage = stage.child(render_canvas_color_palette(shape, palette, &theme));
                 } else if let Some(scheduled) = &shape.scheduled_tasks {
                     stage = flush_run(stage, &mut run);
                     stage = stage.child(render_canvas_scheduled_tasks(shape, scheduled, &theme));
@@ -2949,6 +2956,7 @@ mod tests {
             hit_mask: None,
             document: None,
             todo: None,
+            color_palette: None,
             scheduled_tasks: None,
             copy_files: None,
             ascii_artboard: None,

@@ -3,7 +3,7 @@
 use crate::ObjectId;
 use crate::context::Context;
 use crate::data::{
-    AsciiArtboard, Bookmark, CodeBlock, ComicGrid, CopyFiles, Document, DocumentError, Draw, Flow,
+    AsciiArtboard, Bookmark, CodeBlock, ColorPalette, ComicGrid, CopyFiles, Document, DocumentError, Draw, Flow,
     Frame, Group, Line, Markdown, NodePayload, Rgba, ScheduledTasks, Text, TodoList, VectorPath,
 };
 use crate::math::Transform2D;
@@ -36,6 +36,7 @@ pub enum NewObject {
     CodeBlock(CodeBlock),
     Markdown(Markdown),
     Bookmark(Bookmark),
+    ColorPalette(ColorPalette),
     TodoList(TodoList),
     ScheduledTasks(ScheduledTasks),
     CopyFiles(CopyFiles),
@@ -112,6 +113,9 @@ fn insert_new_object(document: &mut Document, item: AddObject) -> Result<ObjectI
         }
         NewObject::Bookmark(bookmark) => {
             document.add_bookmark(item.name, bookmark, item.transform, item.parent)
+        }
+        NewObject::ColorPalette(palette) => {
+            document.add_color_palette(item.name, palette, item.transform, item.parent)
         }
         NewObject::PluginObject(plugin_object) => {
             document.add_plugin_object(item.name, plugin_object, item.transform, item.parent)

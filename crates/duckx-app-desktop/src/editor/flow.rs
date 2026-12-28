@@ -796,6 +796,7 @@ fn blank_shape(id: &str) -> CanvasShape {
         hit_mask: None,
         document: None,
         todo: None,
+        color_palette: None,
         scheduled_tasks: None,
         ascii_artboard: None,
         comic_grid: None,

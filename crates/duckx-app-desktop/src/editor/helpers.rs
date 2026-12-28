@@ -90,6 +90,7 @@ pub(super) fn object_info_details(
         Some(Payload::CodeBlock(_)) => "Code",
         Some(Payload::Markdown(_)) => "Markdown",
         Some(Payload::Bookmark(_)) => "Bookmark",
+        Some(Payload::ColorPalette(_)) => "Color Palette",
         Some(Payload::PluginObject(obj)) => obj.display_title(),
         Some(Payload::TodoList(_)) => "Todo List",
         Some(Payload::ScheduledTasks(_)) => "Scheduled Tasks",
@@ -237,6 +238,7 @@ pub(super) fn object_info_details(
 fn payload_display_name(payload: Option<&Payload>) -> Option<String> {
     let raw: &str = match payload? {
         Payload::TodoList(p) => p.title.as_ref(),
+        Payload::ColorPalette(p) => p.title.as_ref(),
         Payload::ScheduledTasks(p) => p.title.as_ref(),
         Payload::AsciiArtboard(p) => p.title.as_ref(),
         Payload::CodeBlock(p) => p.filename.as_ref(),
@@ -292,6 +294,7 @@ pub(super) fn has_placement_preview(tool: ToolKind) -> bool {
     matches!(
         tool,
         ToolKind::Bookmark
+            | ToolKind::ColorPalette
             | ToolKind::Code
             | ToolKind::Markdown
             | ToolKind::TodoList
@@ -429,6 +432,7 @@ pub(super) fn has_pending_gesture(
                 | Some(Drag::InkErase)
                 | Some(Drag::LineDraft(_))
                 | Some(Drag::TodoTaskReorder(_))
+                | Some(Drag::PaletteSwatchColor(_))
                 | Some(Drag::ScheduledBar(_))
                 | Some(Drag::ScheduledScrollbar(_))
                 | Some(Drag::CopyFilesScroll(_))
@@ -463,6 +467,7 @@ pub(super) fn cancel_pending_draft(
             | Some(Drag::InkErase)
             | Some(Drag::LineDraft(_))
             | Some(Drag::TodoTaskReorder(_))
+            | Some(Drag::PaletteSwatchColor(_))
             | Some(Drag::ScheduledScrollbar(_))
             | Some(Drag::CopyFilesScroll(_))
             | Some(Drag::AsciiEdit(_))
@@ -990,6 +995,7 @@ pub(super) fn placed_outline_shape(
         hit_mask: None,
         document: None,
         todo: None,
+        color_palette: None,
         scheduled_tasks: None,
         ascii_artboard: None,
         comic_grid: None,

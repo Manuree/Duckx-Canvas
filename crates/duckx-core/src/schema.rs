@@ -60,6 +60,7 @@ pub fn payload_kind(payload: &Payload) -> &'static str {
         Payload::CodeBlock(_) => "code_block",
         Payload::Markdown(_) => "markdown",
         Payload::Bookmark(_) => "bookmark",
+        Payload::ColorPalette(_) => "color_palette",
         Payload::TodoList(_) => "todo_list",
         Payload::ScheduledTasks(_) => "scheduled_tasks",
         Payload::CopyFiles(_) => "copy_files",
@@ -80,6 +81,7 @@ pub fn payload_kind(payload: &Payload) -> &'static str {
 pub fn canonical_kind_name(kind: &str) -> &str {
     match kind.trim() {
         "code" => "code_block",
+        "palette" => "color_palette",
         "todo" => "todo_list",
         "rect" | "rectangle" => "path",
         other => other,
@@ -293,6 +295,7 @@ pub fn default_payload_for_kind(kind: &str) -> Result<Payload, String> {
             Bookmark::DEFAULT_FILL,
             Bookmark::DEFAULT_TEXT_COLOR,
         ))),
+        "color_palette" => Ok(Payload::ColorPalette(crate::data::ColorPalette::new())),
         "todo_list" => Ok(Payload::TodoList(TodoList::new())),
         "scheduled_tasks" => Ok(Payload::ScheduledTasks(ScheduledTasks::new())),
         "copy_files" => Ok(Payload::CopyFiles(CopyFiles::new())),

@@ -1838,6 +1838,15 @@ impl RenderOnce for SwatchGrid {
     }
 }
 
+/// Transient app-global state while dragging a swatch color across the UI.
+#[derive(Clone, Debug)]
+pub struct ActiveColorDrop {
+    pub color: Color,
+    pub consumed: bool,
+}
+
+impl gpui::Global for ActiveColorDrop {}
+
 /// Swatch trigger + floating popover (or inline panel) supporting Solid colors and
 /// multi-stop Linear Gradients (per-stop color + opacity), editable hex input with copy button,
 /// transparency toggle, screen eyedropper, presets, and Built-in + Custom color palettes.
@@ -6319,8 +6328,12 @@ impl RenderOnce for ColorPicker {
             false
         };
 
+        let color_drop_active = cx.try_global::<ActiveColorDrop>().is_some();
+        let drop_on_change = self.on_change.clone();
+        let drop_on_fill_change = self.on_fill_change.clone();
+
         if self.inline_panel {
-            return Self::build_panel(
+            let panel = Self::build_panel(
                 &self.id,
                 self.fill,
                 self.allow_gradient,
@@ -6348,8 +6361,35 @@ impl RenderOnce for ColorPicker {
                 density,
                 window,
                 cx,
-            )
-            .into_any_element();
+            );
+            if interactive && color_drop_active {
+                let drop_accent = to_hsla(theme.accent);
+                let drop_bg = to_hsla(theme.accent.with_alpha(0.14));
+                return div()
+                    .id(SharedString::from(format!("{}-drop-inline", self.id)))
+                    .rounded(px(theme.frame.radius(FrameTier::Medium)))
+                    .border_1()
+                    .border_color(to_hsla(Color::TRANSPARENT))
+                    .hover(move |s| s.border_color(drop_accent).bg(drop_bg))
+                    .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                        let dropped = cx
+                            .try_global::<ActiveColorDrop>()
+                            .filter(|d| !d.consumed)
+                            .map(|d| d.color);
+                        let Some(dropped) = dropped else {
+                            return;
+                        };
+                        cx.global_mut::<ActiveColorDrop>().consumed = true;
+                        if let Some(ref cb) = drop_on_fill_change {
+                            cb(ColorFill::Solid(dropped), window, cx);
+                        } else if let Some(ref cb) = drop_on_change {
+                            cb(dropped, window, cx);
+                        }
+                    })
+                    .child(panel)
+                    .into_any_element();
+            }
+            return panel.into_any_element();
         }
 
         let trigger_h = if self.compact {
@@ -6419,8 +6459,15 @@ impl RenderOnce for ColorPicker {
             }))
             .when(disabled, |d| d.opacity(0.42))
             .when(interactive, |d| {
-                d.cursor_pointer()
-                    .hover(move |s| s.border_color(hover_border))
+                let drop_accent = to_hsla(theme.accent);
+                let drop_bg = to_hsla(theme.accent.with_alpha(0.14));
+                d.cursor_pointer().hover(move |s| {
+                    if color_drop_active {
+                        s.border_color(drop_accent).bg(drop_bg)
+                    } else {
+                        s.border_color(hover_border)
+                    }
+                })
             })
             .child(div().flex_shrink_0().child(swatch_square));
 
@@ -6522,6 +6569,24 @@ impl RenderOnce for ColorPicker {
                 }
                 if let Some(ref cb) = toggle_cb {
                     cb(w, cx);
+                }
+            });
+        }
+
+        if interactive && color_drop_active {
+            trigger = trigger.on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                let dropped = cx
+                    .try_global::<ActiveColorDrop>()
+                    .filter(|d| !d.consumed)
+                    .map(|d| d.color);
+                let Some(dropped) = dropped else {
+                    return;
+                };
+                cx.global_mut::<ActiveColorDrop>().consumed = true;
+                if let Some(ref cb) = drop_on_fill_change {
+                    cb(ColorFill::Solid(dropped), window, cx);
+                } else if let Some(ref cb) = drop_on_change {
+                    cb(dropped, window, cx);
                 }
             });
         }

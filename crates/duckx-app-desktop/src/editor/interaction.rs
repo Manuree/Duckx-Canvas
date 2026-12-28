@@ -200,6 +200,15 @@ impl Editor {
                     self.add_bookmark_at(world, window, cx);
                 }
             }
+            ToolKind::ColorPalette => {
+                if let Some(id) = pointer.hit.as_deref().and_then(parse_object_key) {
+                    self.set_tool("select", window, cx);
+                    self.session.select_only(id);
+                    cx.notify();
+                } else {
+                    self.add_color_palette_at(world, window, cx);
+                }
+            }
             ToolKind::Node => {
                 self.handle_node_tool_pointer(pointer, window, cx);
             }
@@ -714,6 +723,9 @@ impl Editor {
             let _ = self.session.modal_cancel();
             self.drag = None;
             self.last_drag_sample = None;
+            if cx.has_global::<ActiveColorDrop>() {
+                cx.remove_global::<ActiveColorDrop>();
+            }
             self.end_snap();
             cx.notify();
             return;
@@ -734,6 +746,7 @@ impl Editor {
                 | Some(Drag::InkErase)
                 | Some(Drag::LineDraft(_))
                 | Some(Drag::TodoTaskReorder(_))
+                | Some(Drag::PaletteSwatchColor(_))
                 | Some(Drag::ScheduledScrollbar(_))
                 | Some(Drag::CopyFilesScroll(_))
                 | Some(Drag::AsciiEdit(_))
@@ -748,6 +761,9 @@ impl Editor {
             }
             self.drag = None;
             self.last_drag_sample = None;
+            if cx.has_global::<ActiveColorDrop>() {
+                cx.remove_global::<ActiveColorDrop>();
+            }
             self.end_snap();
             cx.notify();
             return;
@@ -1086,6 +1102,26 @@ impl Editor {
                     }
                 }
             }
+            Some(Drag::PaletteSwatchColor(drag)) => {
+                let dx = screen.x - drag.last_sample_screen.x;
+                drag.last_sample_screen = screen;
+                drag.current_screen = screen;
+                if !drag.active {
+                    let odx = screen.x - drag.origin_screen.x;
+                    let ody = screen.y - drag.origin_screen.y;
+                    if odx.hypot(ody) < CLICK_PX {
+                        return;
+                    }
+                    drag.active = true;
+                    drag.last_step = Instant::now();
+                    cx.set_global(ActiveColorDrop {
+                        color: ui_color(drag.color),
+                        consumed: false,
+                    });
+                }
+                drag.angular_vel = (drag.angular_vel - dx * 0.18).clamp(-15.0, 15.0);
+                cx.notify();
+            }
             Some(Drag::ScheduledBar(drag)) => {
                 let grid_id = drag.grid_id;
                 let task_id = drag.task_id;
@@ -1357,6 +1393,9 @@ impl Editor {
                     let _ = self.session.modal_confirm();
                 }
             }
+            Some(Drag::PaletteSwatchColor(drag)) => {
+                self.finish_palette_swatch_drag(drag, screen, keys, cx);
+            }
             Some(Drag::ScheduledBar(_drag)) => {
                 let _ = self.session.modal_confirm();
             }
@@ -1503,6 +1542,7 @@ impl Editor {
         enum CardKind {
             Document,
             Todo,
+            ColorPalette,
             Scheduled,
             CopyFiles,
             InlineEdit,
@@ -1511,6 +1551,7 @@ impl Editor {
         let kind = match self.session.document().object_payload_ref(id) {
             Some(Payload::CodeBlock(_) | Payload::Markdown(_)) => CardKind::Document,
             Some(Payload::TodoList(_)) => CardKind::Todo,
+            Some(Payload::ColorPalette(_)) => CardKind::ColorPalette,
             Some(Payload::ScheduledTasks(_)) => CardKind::Scheduled,
             Some(Payload::CopyFiles(_)) => CardKind::CopyFiles,
             Some(
@@ -1530,6 +1571,9 @@ impl Editor {
             }
             CardKind::Todo => {
                 self.try_todo_pointer_down(id, at, shift, alt, click_count, window, cx)
+            }
+            CardKind::ColorPalette => {
+                self.try_color_palette_pointer_down(id, at, shift, alt, click_count, window, cx)
             }
             CardKind::Scheduled => {
                 self.try_scheduled_tasks_pointer_down(id, at, shift, alt, click_count, window, cx)

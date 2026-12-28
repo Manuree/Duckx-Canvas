@@ -4,6 +4,7 @@ mod ascii_artboard;
 mod asset;
 mod bookmark;
 mod bool_nodes;
+mod color_palette;
 mod color_ramp;
 mod comic_grid;
 mod copy_files;
@@ -41,6 +42,7 @@ pub use bool_nodes::{
     MAX_COMPARE_EPSILON, MIN_COMPARE_EPSILON, eval_compare_color, eval_compare_number,
     eval_compare_text, eval_compare_vec2, sanitize_compare_epsilon,
 };
+pub use color_palette::{ColorPalette, PaletteSwatch, PaletteSwatchSeed};
 pub use color_ramp::{
     ColorRampColorMode, ColorRampHueInterpolation, ColorRampInterpolation, ColorRampParams,
     ColorRampStop, DEFAULT_COLOR_RAMP_FACTOR, MAX_COLOR_RAMP_STOPS, MIN_COLOR_RAMP_STOPS,

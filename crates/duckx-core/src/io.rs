@@ -669,6 +669,35 @@ pub(crate) enum FilePayload {
         corner_radius: f32,
         text_color: FileRgba,
     },
+    ColorPalette {
+        title: String,
+        #[serde(default)]
+        swatches: Vec<FilePaletteSwatch>,
+        #[serde(default = "default_palette_next_id")]
+        next_swatch_id: u64,
+        #[serde(default)]
+        width: f32,
+        #[serde(default)]
+        height: f32,
+        #[serde(default = "default_palette_padding")]
+        padding: f32,
+        #[serde(default = "default_palette_swatch_gap")]
+        swatch_gap: f32,
+        #[serde(default = "default_palette_swatch_width")]
+        swatch_width: f32,
+        #[serde(default = "default_palette_swatch_height")]
+        swatch_height: f32,
+        #[serde(default = "default_palette_header_height")]
+        header_height: f32,
+        #[serde(default = "default_palette_corner_radius")]
+        corner_radius: f32,
+        #[serde(default = "default_palette_swatch_corner_radius")]
+        swatch_corner_radius: f32,
+        #[serde(default = "default_palette_title_font_size")]
+        title_font_size: f32,
+        #[serde(default = "default_palette_label_font_size")]
+        label_font_size: f32,
+    },
     PluginObject {
         type_id: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1059,6 +1088,45 @@ pub(crate) struct FileScheduledTask {
     color: FileRgba,
     bars: Vec<FileScheduledBar>,
     next_bar_id: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FilePaletteSwatch {
+    id: u64,
+    name: String,
+    color: FileRgba,
+}
+
+fn default_palette_next_id() -> u64 {
+    1
+}
+fn default_palette_padding() -> f32 {
+    crate::data::ColorPalette::DEFAULT_PADDING
+}
+fn default_palette_swatch_gap() -> f32 {
+    crate::data::ColorPalette::DEFAULT_SWATCH_GAP
+}
+fn default_palette_swatch_width() -> f32 {
+    crate::data::ColorPalette::DEFAULT_SWATCH_WIDTH
+}
+fn default_palette_swatch_height() -> f32 {
+    crate::data::ColorPalette::DEFAULT_SWATCH_HEIGHT
+}
+fn default_palette_header_height() -> f32 {
+    crate::data::ColorPalette::DEFAULT_HEADER_HEIGHT
+}
+fn default_palette_corner_radius() -> f32 {
+    crate::data::ColorPalette::DEFAULT_CORNER_RADIUS
+}
+fn default_palette_swatch_corner_radius() -> f32 {
+    crate::data::ColorPalette::DEFAULT_SWATCH_CORNER_RADIUS
+}
+fn default_palette_title_font_size() -> f32 {
+    crate::data::ColorPalette::DEFAULT_TITLE_FONT_SIZE
+}
+fn default_palette_label_font_size() -> f32 {
+    crate::data::ColorPalette::DEFAULT_LABEL_FONT_SIZE
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1712,6 +1780,54 @@ where
             corner_radius,
             text_color: text_color.into(),
         }),
+        FilePayload::ColorPalette {
+            title,
+            swatches,
+            next_swatch_id,
+            width: _,
+            height: _,
+            padding,
+            swatch_gap,
+            swatch_width,
+            swatch_height,
+            header_height,
+            corner_radius,
+            swatch_corner_radius,
+            title_font_size,
+            label_font_size,
+        } => {
+            let mut max_id = 0u64;
+            let swatches: Vec<crate::data::PaletteSwatch> = swatches
+                .into_iter()
+                .take(crate::data::ColorPalette::MAX_SWATCHES)
+                .map(|s| {
+                    max_id = max_id.max(s.id);
+                    crate::data::PaletteSwatch {
+                        id: s.id,
+                        name: std::sync::Arc::from(s.name),
+                        color: s.color.into(),
+                    }
+                })
+                .collect();
+            let mut pal = crate::data::ColorPalette {
+                title: std::sync::Arc::from(title),
+                swatches,
+                next_swatch_id: next_swatch_id.max(max_id + 1),
+                width: 0.0,
+                height: 0.0,
+                padding: padding.max(0.0),
+                swatch_gap: swatch_gap.max(0.0),
+                swatch_width: swatch_width.max(24.0),
+                swatch_height: swatch_height.max(32.0),
+                header_height: header_height.max(20.0),
+                corner_radius: corner_radius.max(0.0),
+                swatch_corner_radius: swatch_corner_radius.max(0.0),
+                title_font_size: title_font_size.max(8.0),
+                label_font_size: label_font_size.max(8.0),
+            };
+            pal.recompute_size();
+            Payload::ColorPalette(pal)
+        }
         FilePayload::PluginObject {
             type_id,
             plugin_id,
@@ -2345,6 +2461,30 @@ impl From<Payload> for FilePayload {
                 stroke: bm.stroke.into(),
                 corner_radius: bm.corner_radius,
                 text_color: bm.text_color.into(),
+            },
+            Payload::ColorPalette(pal) => FilePayload::ColorPalette {
+                title: pal.title.to_string(),
+                swatches: pal
+                    .swatches
+                    .iter()
+                    .map(|s| FilePaletteSwatch {
+                        id: s.id,
+                        name: s.name.to_string(),
+                        color: s.color.into(),
+                    })
+                    .collect(),
+                next_swatch_id: pal.next_swatch_id,
+                width: pal.width,
+                height: pal.height,
+                padding: pal.padding,
+                swatch_gap: pal.swatch_gap,
+                swatch_width: pal.swatch_width,
+                swatch_height: pal.swatch_height,
+                header_height: pal.header_height,
+                corner_radius: pal.corner_radius,
+                swatch_corner_radius: pal.swatch_corner_radius,
+                title_font_size: pal.title_font_size,
+                label_font_size: pal.label_font_size,
             },
             Payload::PluginObject(obj) => FilePayload::PluginObject {
                 type_id: obj.type_id.clone(),

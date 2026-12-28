@@ -5,6 +5,7 @@ mod align;
 mod ascii_artboard;
 mod bento;
 mod bookmark;
+mod color_palette;
 mod comic_grid;
 mod connect;
 mod copy_files;
@@ -45,6 +46,7 @@ pub use align::{
 pub use ascii_artboard::SetAsciiArtboard;
 pub use bento::ApplyTransforms;
 pub use bookmark::SetBookmark;
+pub use color_palette::SetColorPalette;
 pub use comic_grid::{AssignComicPanelImages, SetComicGrid};
 pub use connect::{
     ConnectSockets, DisconnectSockets, DissolveReroute, MoveConnection, MoveConnectionSource,

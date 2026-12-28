@@ -294,6 +294,7 @@ impl Editor {
             Payload::CodeBlock(code) => self.code_bar(&code, theme, density, cx),
             Payload::Markdown(md) => self.markdown_bar(id, &md, theme, density, cx),
             Payload::Bookmark(bm) => self.bookmark_bar(&bm, theme, density, cx),
+            Payload::ColorPalette(pal) => self.color_palette_bar(id, &pal, cx),
             Payload::PluginObject(obj) => self.plugin_object_bar(id, &obj, theme, density, cx),
             Payload::Frame(frame) => self.frame_bar(id, &frame, theme, density, cx),
             Payload::AsciiArtboard(ascii) => self.ascii_bar(&ascii, theme, density, cx),
@@ -3322,6 +3323,101 @@ impl Editor {
             .density(density)
     }
 
+    fn color_palette_bar(
+        &self,
+        id: ObjectId,
+        pal: &duckx_core::ColorPalette,
+        cx: &mut Context<Self>,
+    ) -> ObjectBar {
+        let view = cx.entity();
+        let active_swatch = self
+            .color_palette_ui
+            .active_swatch
+            .and_then(|(oid, sid)| (oid == id).then_some(sid))
+            .and_then(|sid| pal.swatches.iter().find(|s| s.id == sid))
+            .or_else(|| pal.swatches.first());
+        let active_id = active_swatch.map(|s| s.id);
+        let active_color = active_swatch
+            .map(|s| s.color)
+            .unwrap_or(Rgba::new(0.5, 0.5, 0.5, 1.0));
+
+        let mut bar = ObjectBar::empty().id("canvas-color-palette-bar");
+        if active_id.is_some() {
+            bar = bar.section([self.toolbar_color(
+                "palette-swatch",
+                "Swatch Color",
+                TextChrome::PaletteSwatch,
+                active_color,
+                cx,
+            )]);
+        }
+        let mut actions: Vec<ObjectBarItem> = Vec::new();
+        if pal.swatches.len() < duckx_core::ColorPalette::MAX_SWATCHES {
+            actions.push(
+                ObjectBarItem::button("palette-add", "")
+                    .icon("plus")
+                    .tooltip("Add swatch")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                let mut next_active = None;
+                                this.edit_active_color_palette(cx, false, |pal| {
+                                    let idx = pal.swatches.len();
+                                    let col = Rgba::new(0.45, 0.72, 0.92, 1.0);
+                                    if let Some(new_id) =
+                                        pal.add_swatch(format!("Color {}", idx + 1), col)
+                                    {
+                                        next_active = Some((id, new_id));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if let Some(active) = next_active {
+                                    this.color_palette_ui.active_swatch = Some(active);
+                                }
+                            });
+                        }
+                    })
+                    .into(),
+            );
+        }
+        if let Some(sid) = active_id
+            && pal.swatches.len() > 1
+        {
+            actions.push(
+                ObjectBarItem::button("palette-remove", "")
+                    .icon("trash")
+                    .tooltip("Remove swatch")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                let mut next_active = None;
+                                this.edit_active_color_palette(cx, false, |pal| {
+                                    let removed = pal.remove_swatch(sid);
+                                    if removed {
+                                        next_active =
+                                            Some(pal.swatches.first().map(|s| (id, s.id)));
+                                    }
+                                    removed
+                                });
+                                if let Some(active) = next_active {
+                                    this.color_palette_ui.active_swatch = active;
+                                }
+                            });
+                        }
+                    })
+                    .into(),
+            );
+        }
+        if !actions.is_empty() {
+            bar = bar.section(actions);
+        }
+        bar
+    }
+
     fn bookmark_bar(
         &self,
         bm: &Bookmark,
@@ -5159,6 +5255,26 @@ impl Editor {
                     }
                     TextChrome::BookmarkStroke => {
                         this.edit_active_bookmark(cx, |bm| bm.stroke = core_rgba(color))
+                    }
+                    TextChrome::PaletteSwatch => {
+                        let rgba = core_rgba(color);
+                        if let Some(id) = (this.session.selection().len() == 1)
+                            .then(|| this.session.selection().iter().next())
+                            .flatten()
+                        {
+                            let target_sid = this
+                                .color_palette_ui
+                                .active_swatch
+                                .and_then(|(oid, sid)| (oid == id).then_some(sid));
+                            this.edit_active_color_palette(cx, true, |pal| {
+                                let sid = target_sid.or_else(|| pal.swatches.first().map(|s| s.id));
+                                if let Some(sid) = sid {
+                                    pal.update_swatch(sid, None, Some(rgba))
+                                } else {
+                                    false
+                                }
+                            });
+                        }
                     }
                     TextChrome::ComicFill => {
                         let rgba = core_rgba(color);

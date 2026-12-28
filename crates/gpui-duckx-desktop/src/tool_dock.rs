@@ -340,6 +340,7 @@ impl ToolDock {
         ToolItem::new("utility", "Utility", "tools").submenu(vec![
             SubmenuItem::action("frame", "Frame").icon("frame"),
             SubmenuItem::action("todo", "Todo List").icon("list-check"),
+            SubmenuItem::action("color_palette", "Color Palette").icon("palette"),
             SubmenuItem::action("scheduled_tasks", "Scheduled Tasks").icon("calendar"),
             SubmenuItem::action("ascii", "Ascii Artboard").icon("grid-dots"),
             SubmenuItem::action("comic_grid", "Comic Grid").icon("layout-collage"),

@@ -14,8 +14,8 @@ use crate::data::payload::{Draw, Image, Line, Payload, Text, VectorPath};
 use crate::data::spatial::SpatialIndex;
 use crate::data::state::ObjectState;
 use crate::data::{
-    AsciiArtboard, Bookmark, CodeBlock, ComicGrid, Frame, Markdown, NodeKind, NodePayload,
-    ScheduledTasks, TodoList,
+    AsciiArtboard, Bookmark, CodeBlock, ColorPalette, ComicGrid, Frame, Markdown, NodeKind,
+    NodePayload, ScheduledTasks, TodoList,
 };
 use crate::id::Arena;
 use crate::math::{Aabb, Transform2D, Vec2};
@@ -904,6 +904,23 @@ impl Document {
         parent: Option<ObjectId>,
     ) -> Result<ObjectId, DocumentError> {
         self.insert_object(name.into(), Payload::Bookmark(bookmark), transform, parent)
+    }
+
+    /// Inserts a Color Palette card.
+    pub fn add_color_palette(
+        &mut self,
+        name: impl Into<String>,
+        mut palette: ColorPalette,
+        transform: Transform2D,
+        parent: Option<ObjectId>,
+    ) -> Result<ObjectId, DocumentError> {
+        palette.recompute_size();
+        self.insert_object(
+            name.into(),
+            Payload::ColorPalette(palette),
+            transform,
+            parent,
+        )
     }
 
     /// Inserts a Python add-on `duckx.Object` canvas object.

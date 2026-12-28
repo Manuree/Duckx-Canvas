@@ -989,14 +989,6 @@ impl RenderOnce for Slider {
         } else {
             theme.slider.active_bg
         };
-        let is_bipolar = self.bipolar && min < 0.0 && max > 0.0;
-        let zero_ratio = if is_bipolar {
-            (-min / span).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let fill_left = zero_ratio.min(ratio);
-        let fill_width = (ratio - zero_ratio).abs();
         let gradient_def = self.track_gradient.as_ref().map(|cols| {
             let last = (cols.len() - 1).max(1) as f32;
             let stops = cols
@@ -1011,6 +1003,19 @@ impl RenderOnce for Slider {
         });
         let grad_radius = px(theme.frame.radius_min);
         let has_gradient = gradient_def.is_some();
+        // Color-spectrum rails stay fully saturated; the thumb marks the pick.
+        // Numeric rails still paint a min/max (or bipolar) progress fill.
+        let fill_geom = if has_gradient {
+            None
+        } else {
+            let is_bipolar = self.bipolar && min < 0.0 && max > 0.0;
+            let zero_ratio = if is_bipolar {
+                (-min / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            Some((zero_ratio.min(ratio), (ratio - zero_ratio).abs()))
+        };
         let thumb_size = sizes.slider_thumb;
         let rail_h = sizes.slider_rail;
         let hit_h = thumb_size.max(sizes.min_hit_target);
@@ -1120,20 +1125,18 @@ impl RenderOnce for Slider {
                             ),
                         )
                     })
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(relative(fill_left))
-                            .w(relative(fill_width))
-                            .rounded(px(theme.frame.radius_min))
-                            .bg(to_hsla(if has_gradient {
-                                theme.slider.thumb_bg.opacity(0.45)
-                            } else {
-                                fill_color
-                            })),
-                    ),
+                    .when_some(fill_geom, |d, (fill_left, fill_width)| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(relative(fill_left))
+                                .w(relative(fill_width))
+                                .rounded(px(theme.frame.radius_min))
+                                .bg(to_hsla(fill_color)),
+                        )
+                    }),
             )
             .child(
                 div()

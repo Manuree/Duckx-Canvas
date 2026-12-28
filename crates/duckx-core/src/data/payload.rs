@@ -1855,6 +1855,7 @@ pub enum Payload {
     CodeBlock(crate::data::CodeBlock),
     Markdown(crate::data::Markdown),
     Bookmark(crate::data::Bookmark),
+    ColorPalette(crate::data::ColorPalette),
     TodoList(crate::data::TodoList),
     ScheduledTasks(crate::data::ScheduledTasks),
     CopyFiles(crate::data::CopyFiles),
@@ -1881,6 +1882,7 @@ impl Payload {
             Payload::CodeBlock(code) => Vec2::new(code.width, code.height),
             Payload::Markdown(md) => Vec2::new(md.width, md.height),
             Payload::Bookmark(bm) => Vec2::new(bm.width, bm.height),
+            Payload::ColorPalette(pal) => Vec2::new(pal.width, pal.height),
             Payload::TodoList(todo) => Vec2::new(todo.width, todo.height),
             Payload::ScheduledTasks(grid) => Vec2::new(grid.width, grid.height),
             Payload::CopyFiles(cf) => Vec2::new(cf.width, cf.height),
@@ -1904,6 +1906,7 @@ impl Payload {
             | Payload::CodeBlock(_)
             | Payload::Markdown(_)
             | Payload::Bookmark(_)
+            | Payload::ColorPalette(_)
             | Payload::TodoList(_)
             | Payload::ScheduledTasks(_)
             | Payload::CopyFiles(_)
@@ -1942,6 +1945,7 @@ impl Payload {
             | Payload::CodeBlock(_)
             | Payload::Markdown(_)
             | Payload::Bookmark(_)
+            | Payload::ColorPalette(_)
             | Payload::TodoList(_)
             | Payload::ScheduledTasks(_)
             | Payload::CopyFiles(_)
@@ -1968,6 +1972,7 @@ impl Payload {
             | Payload::CodeBlock(_)
             | Payload::Markdown(_)
             | Payload::Bookmark(_)
+            | Payload::ColorPalette(_)
             | Payload::TodoList(_)
             | Payload::ScheduledTasks(_)
             | Payload::CopyFiles(_)
@@ -1985,7 +1990,7 @@ impl Payload {
     pub fn supports_resize(&self) -> bool {
         !matches!(
             self,
-            Payload::Bookmark(_) | Payload::Flow(_)
+            Payload::Bookmark(_) | Payload::ColorPalette(_) | Payload::Flow(_)
         ) && !matches!(self, Payload::Node(node) if node.kind() == super::NodeKind::Reroute)
     }
 
@@ -1999,7 +2004,11 @@ impl Payload {
     /// and groups (handle resize scales the members; there is no W/H field).
     pub fn dimension_axes(&self) -> Option<DimensionAxes> {
         match self {
-            Payload::Bookmark(_) | Payload::Line(_) | Payload::Group(_) | Payload::Flow(_) => None,
+            Payload::Bookmark(_)
+            | Payload::ColorPalette(_)
+            | Payload::Line(_)
+            | Payload::Group(_)
+            | Payload::Flow(_) => None,
             Payload::Node(node) if node.kind() == super::NodeKind::Reroute => None,
             Payload::Node(node) => Some(DimensionAxes {
                 width: true,
@@ -2049,6 +2058,7 @@ impl Payload {
             | Payload::CodeBlock(_)
             | Payload::Markdown(_)
             | Payload::Bookmark(_)
+            | Payload::ColorPalette(_)
             | Payload::TodoList(_)
             | Payload::ScheduledTasks(_)
             | Payload::CopyFiles(_)
@@ -2084,6 +2094,7 @@ impl Payload {
                 crate::data::Bookmark::MIN_WIDTH,
                 crate::data::Bookmark::MIN_HEIGHT,
             ),
+            Payload::ColorPalette(pal) => Vec2::new(pal.width, pal.height),
             Payload::TodoList(todo) => Vec2::new(todo.min_width(), todo.needed_height()),
             Payload::ScheduledTasks(grid) => Vec2::new(grid.min_width(), grid.needed_height()),
             Payload::CopyFiles(_) => Vec2::new(
@@ -2169,6 +2180,7 @@ impl Payload {
             | Payload::Svg(_)
             | Payload::Draw(_)
             | Payload::Line(_)
+            | Payload::ColorPalette(_)
             | Payload::Flow(_) => {}
         }
     }
@@ -2257,6 +2269,7 @@ impl Payload {
             | Payload::AnimatedImage(_)
             | Payload::Svg(_)
             | Payload::Group(_)
+            | Payload::ColorPalette(_)
             | Payload::Placeholder(_) => {}
         }
     }

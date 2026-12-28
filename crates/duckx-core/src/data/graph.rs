@@ -900,6 +900,10 @@ impl Document {
         let (obj, sock) = self.resolve_output_portal(id, socket)?;
         match self.object_payload(obj)? {
             Payload::Text(text) if sock == SocketKey::COLOR => Some(text.color),
+            Payload::ColorPalette(pal) => sock
+                .palette_color_index()
+                .and_then(|idx| pal.swatches.get(idx))
+                .map(|swatch| swatch.color),
             Payload::Node(node) => match &node.params {
                 NodeParams::Color {
                     r,

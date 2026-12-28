@@ -302,7 +302,7 @@ impl NodeEvalSnapshot {
                                         from_socket,
                                     });
                                 } else if let Some(val) =
-                                    extract_color_socket_json(doc, from_object)
+                                    extract_color_socket_json(doc, from_object, from_socket)
                                 {
                                     custom_inputs
                                         .insert(to_socket, CustomSocketValue::Json(val));
@@ -1141,7 +1141,7 @@ fn eval_custom_node_recursive(
                 }
             }
             SocketType::Color => {
-                if let Some(val) = extract_color_socket_json(doc, from_object) {
+                if let Some(val) = extract_color_socket_json(doc, from_object, from_socket) {
                     values.insert(to_socket, CustomSocketValue::Json(val));
                 }
             }
@@ -1179,7 +1179,14 @@ fn paint_socket_json(paint: &duckx_core::Paint) -> serde_json::Value {
     }
 }
 
-fn extract_color_socket_json(doc: &Document, object_id: ObjectId) -> Option<serde_json::Value> {
+fn extract_color_socket_json(
+    doc: &Document,
+    object_id: ObjectId,
+    from_socket: SocketKey,
+) -> Option<serde_json::Value> {
+    if let Some(c) = doc.eval_color_output(object_id, from_socket) {
+        return Some(serde_json::json!([c.r, c.g, c.b, c.a]));
+    }
     let payload = doc.object_payload(object_id)?;
     match payload {
         Payload::Node(n) => match &n.params {

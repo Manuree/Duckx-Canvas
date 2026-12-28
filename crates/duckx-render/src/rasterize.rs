@@ -221,6 +221,10 @@ pub enum RasterItemKind {
         mask_path: duckx_core::PathData,
         items: Vec<RasterItem>,
     },
+    ColorPalette {
+        palette: duckx_core::ColorPalette,
+        default_font_family: String,
+    },
 }
 
 /// One canvas item queued for CPU rasterization, ordered back-to-front.
@@ -293,6 +297,7 @@ enum PreparedKind {
         mask_path: duckx_core::PathData,
         items: Vec<PreparedItem>,
     },
+    Composite(Vec<PreparedItem>),
 }
 
 struct PreparedItem {
@@ -466,7 +471,7 @@ fn max_item_density(prepared: &[PreparedItem], mut target_scale: f32) -> f32 {
                     }
                 }
             }
-            PreparedKind::ClipGroup { items, .. } => {
+            PreparedKind::ClipGroup { items, .. } | PreparedKind::Composite(items) => {
                 target_scale = max_item_density(items, target_scale);
             }
             _ => {}
@@ -778,6 +783,9 @@ fn draw_prepared_items(
             }
             PreparedKind::ClipGroup { mask_path, items } => {
                 draw_clip_group(pixmap, ctx, mask_path, items, extra_fonts)?;
+            }
+            PreparedKind::Composite(items) => {
+                draw_prepared_items(pixmap, ctx, items, extra_fonts)?;
             }
         }
     }
@@ -1117,6 +1125,111 @@ fn prepare_item(item: &RasterItem) -> Result<(PreparedKind, Aabb), String> {
                 },
                 visible_bounds,
             ))
+        }
+        RasterItemKind::ColorPalette {
+            palette,
+            default_font_family,
+        } => {
+            let mut sub_items = Vec::with_capacity(2 + palette.swatches.len() * 2);
+            let mut bg = VectorPath::rectangle(
+                palette.width,
+                palette.height,
+                palette.corner_radius,
+            );
+            bg.fill = Some(duckx_core::Paint::solid(Rgba::new(0.98, 0.98, 0.99, 1.0)));
+            bg.stroke = duckx_core::Paint::solid(Rgba::new(0.0, 0.0, 0.0, 0.12));
+            bg.stroke_width = 1.0;
+            sub_items.push(RasterItem {
+                transform: item.transform,
+                kind: RasterItemKind::Path {
+                    path: bg,
+                    fallback_fill: Rgba::new(0.98, 0.98, 0.99, 1.0),
+                },
+            });
+
+            let (tx, ty, tw, th) = palette.title_rect();
+            let mut title = Text::new(palette.title.as_ref());
+            title.width = tw;
+            title.height = th;
+            title.font_size = palette.title_font_size;
+            title.line_height = palette.title_font_size * 1.25;
+            title.padding = 0.0;
+            title.color = Rgba::new(0.18, 0.20, 0.24, 1.0);
+            let base_pos = item.transform.translation;
+            let one = Vec2::new(1.0, 1.0);
+            sub_items.push(RasterItem {
+                transform: Transform2D {
+                    translation: Vec2::new(base_pos.x + tx, base_pos.y + ty),
+                    rotation: 0.0,
+                    scale: one,
+                },
+                kind: RasterItemKind::Text {
+                    text: title,
+                    default_font_family: default_font_family.clone(),
+                },
+            });
+
+            for (i, swatch) in palette.swatches.iter().enumerate() {
+                if let Some((sx, sy, sw, sh)) = palette.swatch_rect(i) {
+                    let mut rect = VectorPath::rectangle(sw, sh, palette.swatch_corner_radius);
+                    rect.fill = Some(duckx_core::Paint::solid(swatch.color));
+                    rect.stroke_width = 0.0;
+                    sub_items.push(RasterItem {
+                        transform: Transform2D {
+                            translation: Vec2::new(base_pos.x + sx, base_pos.y + sy),
+                            rotation: 0.0,
+                            scale: one,
+                        },
+                        kind: RasterItemKind::Path {
+                            path: rect,
+                            fallback_fill: swatch.color,
+                        },
+                    });
+
+                    let mut label = Text::new(swatch.name.as_ref());
+                    label.width = (sw - 8.0).max(16.0);
+                    label.height = palette.label_font_size * 1.4;
+                    label.font_size = palette.label_font_size;
+                    label.line_height = palette.label_font_size * 1.25;
+                    label.padding = 0.0;
+                    label.color = swatch.contrasting_text_color();
+                    sub_items.push(RasterItem {
+                        transform: Transform2D {
+                            translation: Vec2::new(
+                                base_pos.x + sx + 4.0,
+                                base_pos.y + sy + sh - palette.label_font_size - 6.0,
+                            ),
+                            rotation: 0.0,
+                            scale: one,
+                        },
+                        kind: RasterItemKind::Text {
+                            text: label,
+                            default_font_family: default_font_family.clone(),
+                        },
+                    });
+                }
+            }
+
+            let mut prepared_children = Vec::with_capacity(sub_items.len());
+            let mut acc_bounds: Option<Aabb> = None;
+            for child in sub_items {
+                let child_transform = child.transform;
+                let (kind, b) = prepare_item(&child)?;
+                acc_bounds = Some(match acc_bounds {
+                    Some(acc) => union_aabb(acc, b),
+                    None => b,
+                });
+                prepared_children.push(PreparedItem {
+                    transform: child_transform,
+                    kind,
+                    bounds: b,
+                });
+            }
+            let bounds = acc_bounds.unwrap_or(Aabb {
+                min: base_pos,
+                max: Vec2::new(base_pos.x + palette.width, base_pos.y + palette.height),
+            });
+            Ok((PreparedKind::Composite(prepared_children), bounds))
         }
     }
 }

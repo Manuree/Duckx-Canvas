@@ -291,3 +291,7 @@ Flows are smooth connectors drawn above every object. Each end attaches to an ob
 
 - `set_comic_panel_fill` (`{ key, leaf_id, fill? }`) sets an independent RGBA fill color (`{ r, g, b, a }`) on a single `comic_grid` panel leaf, or clears the override back to `comic_grid.fill` when `fill` is `null` or omitted.
 - `comic_grid` JSON payloads also accept an optional `fill` object on each `root` leaf node (`{ "type": "leaf", "id": ..., "fill": { "r", "g", "b", "a" } }`).
+
+### Color Palette Card (`kind: "color_palette"`)
+
+- Create with `add_object` (`kind: "color_palette"` or alias `"palette"`, optional `data: { "title": "...", "swatches": [{ "id": 1, "name": "...", "color": { "r", "g", "b", "a" } }] }`) and update via `patch_object`. Dimensions auto-fit the swatch count (`supports_resize() == false`). Inspect schema anytime with `duckx-cli schema --kind color_palette --json`.

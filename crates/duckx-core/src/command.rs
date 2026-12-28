@@ -258,7 +258,7 @@ pub struct WireTargetRef {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
     /// Generic creation for any payload kind (`"path"`, `"text"`, `"frame"`, `"markdown"`,
-    /// `"code_block"`, `"bookmark"`, `"todo_list"`, `"scheduled_tasks"`, `"copy_files"`,
+    /// `"code_block"`, `"bookmark"`, `"color_palette"`, `"todo_list"`, `"scheduled_tasks"`, `"copy_files"`,
     /// `"ascii_artboard"`, `"comic_grid"`, `"line"`, `"draw"`, `"group"`, `"node"`, `"node:<kind>"`).
     AddObject {
         name: String,
@@ -1390,6 +1390,7 @@ fn insert_payload_object(
         Payload::CodeBlock(v) => NewObject::CodeBlock(v),
         Payload::Markdown(v) => NewObject::Markdown(v),
         Payload::Bookmark(v) => NewObject::Bookmark(v),
+        Payload::ColorPalette(v) => NewObject::ColorPalette(v),
         Payload::TodoList(v) => NewObject::TodoList(v),
         Payload::ScheduledTasks(v) => NewObject::ScheduledTasks(v),
         Payload::CopyFiles(v) => NewObject::CopyFiles(v),

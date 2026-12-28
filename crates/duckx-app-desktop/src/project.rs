@@ -5,11 +5,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use duckx_core::{
-    Aabb, AsciiArtboard, AssetId, ComicGrid, CopyFiles, DocumentTheme, EditorMode, Flow, FlowSide,
-    ObjectId, Payload, Rgba, ScheduledTasks, Session, TextAlign, TodoList, Transform2D, Vec2,
-    VectorPath, Viewport, asset_bytes_decodable, assign_bar_lanes, column_tick_label,
-    current_local_timestamp, format_now_indicator_label, group_time_columns, inset_poly,
-    timestamp_to_timeline_x,
+    Aabb, AsciiArtboard, AssetId, ColorPalette, ComicGrid, CopyFiles, DocumentTheme, EditorMode,
+    Flow, FlowSide, ObjectId, Payload, Rgba, ScheduledTasks, Session, TextAlign, TodoList,
+    Transform2D, Vec2, VectorPath, Viewport, asset_bytes_decodable, assign_bar_lanes,
+    column_tick_label, current_local_timestamp, format_now_indicator_label, group_time_columns,
+    inset_poly, timestamp_to_timeline_x,
 };
 use gpui::{
     Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point, RenderImage,
@@ -17,14 +17,14 @@ use gpui::{
 };
 use gpui_duckx::{
     AsciiArtboardLayout, CanvasAsciiArtboard, CanvasComicGrid, CanvasComicPanel,
-    CanvasComicPanelImage, CanvasCopyFiles, CanvasDocument, CanvasDocumentKind, CanvasFillRule,
+    CanvasComicPanelImage, CanvasColorPalette, CanvasCopyFiles, CanvasDocument, CanvasDocumentKind, CanvasFillRule,
     CanvasFlow, CanvasGrid, CanvasHitMask, CanvasImageLoading, CanvasLabel, CanvasLabelVectorRun,
-    CanvasLine, CanvasOutline, CanvasOutlineContour, CanvasOutlinePoint, CanvasScheduledBar,
-    CanvasScheduledContextGroup, CanvasScheduledTask, CanvasScheduledTasks,
+    CanvasLine, CanvasOutline, CanvasOutlineContour, CanvasOutlinePoint, CanvasPaletteSwatch,
+    CanvasScheduledBar, CanvasScheduledContextGroup, CanvasScheduledTask, CanvasScheduledTasks,
     CanvasScheduledTickLabel, CanvasSelection, CanvasShape, CanvasStroke, CanvasStrokeAlign,
     CanvasStrokeCap, CanvasStrokeJoin, CanvasTextAlign, CanvasTextSpan, CanvasTodoList,
-    CanvasTodoTask, Color, CopyFilesLayout, MONO_FONT_FAMILY, ScheduledTasksLayout, TodoListLayout,
-    UI_FONT_FAMILY,
+    CanvasTodoTask, Color, ColorPaletteLayout, CopyFilesLayout, MONO_FONT_FAMILY,
+    ScheduledTasksLayout, TodoListLayout, UI_FONT_FAMILY,
 };
 
 use crate::clip_mask::{clip_mask_outlines, is_clip_mask_object, place_clipped_world_bake};
@@ -96,6 +96,7 @@ fn project_flow(
         hit_mask: None,
         document: None,
         todo: None,
+        color_palette: None,
         scheduled_tasks: None,
         ascii_artboard: None,
         comic_grid: None,
@@ -143,6 +144,11 @@ pub struct DocumentViewState<'a> {
     pub editing_todo_task_label: Option<(ObjectId, u64)>,
     pub editing_todo_task_detail: Option<(ObjectId, u64)>,
     pub dragging_todo_task: Option<(ObjectId, u64)>,
+    pub hovered_palette_swatch: Option<(ObjectId, u64)>,
+    pub hovered_palette_add: Option<ObjectId>,
+    pub copied_palette_swatch: Option<(ObjectId, u64)>,
+    pub editing_palette_title: Option<ObjectId>,
+    pub editing_palette_swatch_name: Option<(ObjectId, u64)>,
     pub editing_scheduled_title: Option<ObjectId>,
     pub editing_scheduled_task_name: Option<(ObjectId, u64)>,
     pub editing_scheduled_bar_name: Option<(ObjectId, u64, u64)>,
@@ -189,6 +195,11 @@ impl Default for DocumentViewState<'_> {
             editing_todo_task_label: None,
             editing_todo_task_detail: None,
             dragging_todo_task: None,
+            hovered_palette_swatch: None,
+            hovered_palette_add: None,
+            copied_palette_swatch: None,
+            editing_palette_title: None,
+            editing_palette_swatch_name: None,
             editing_scheduled_title: None,
             editing_scheduled_task_name: None,
             editing_scheduled_bar_name: None,
@@ -348,6 +359,7 @@ pub fn project_with_documents(
                         hit_mask: clip_hit.clone(),
                         document: None,
                         todo: None,
+                        color_palette: None,
                         scheduled_tasks: None,
                         ascii_artboard: None,
                         comic_grid: None,
@@ -963,6 +975,25 @@ pub fn project_with_documents(
                     None,
                 )
             }
+            Payload::ColorPalette(pal) => (
+                Color::TRANSPARENT,
+                pal.corner_radius * zoom,
+                Color::TRANSPARENT,
+                0.0,
+                false,
+                0.0,
+                0.0,
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
             Payload::TodoList(todo) => {
                 let tasks = todo
                     .tasks
@@ -1278,6 +1309,7 @@ pub fn project_with_documents(
             | Payload::CodeBlock(_)
             | Payload::Markdown(_)
             | Payload::Bookmark(_)
+            | Payload::ColorPalette(_)
             | Payload::PluginObject(_)
             | Payload::TodoList(_)
             | Payload::ScheduledTasks(_)
@@ -1347,6 +1379,50 @@ pub fn project_with_documents(
                 .as_ref()
                 .map_or(0, |img| crate::images::gpu_image_edge_pad(img))
         });
+        let color_palette = match &payload {
+            Payload::ColorPalette(pal) => {
+                let swatches = pal
+                    .swatches
+                    .iter()
+                    .map(|s| CanvasPaletteSwatch {
+                        id: s.id,
+                        name: SharedString::from(s.name.as_ref()),
+                        hex: SharedString::from(s.hex_string()),
+                        color: core_color(s.color),
+                        text_color: core_color(s.contrasting_text_color()),
+                    })
+                    .collect();
+                let hovered_swatch_id = docs
+                    .hovered_palette_swatch
+                    .and_then(|(oid, sid)| (oid == id).then_some(sid));
+                let copied_swatch_id = docs
+                    .copied_palette_swatch
+                    .and_then(|(oid, sid)| (oid == id).then_some(sid));
+                let editing_swatch_name = docs
+                    .editing_palette_swatch_name
+                    .and_then(|(oid, sid)| (oid == id).then_some(sid));
+                Some(CanvasColorPalette {
+                    title: SharedString::from(pal.title.as_ref()),
+                    swatches,
+                    zoom,
+                    padding: pal.padding,
+                    swatch_gap: pal.swatch_gap,
+                    swatch_width: pal.swatch_width,
+                    swatch_height: pal.swatch_height,
+                    header_height: pal.header_height,
+                    swatch_corner_radius: pal.swatch_corner_radius,
+                    title_font_size: pal.title_font_size,
+                    label_font_size: pal.label_font_size,
+                    hovered_swatch_id,
+                    copied_swatch_id,
+                    editing_title: docs.editing_palette_title == Some(id),
+                    editing_swatch_name,
+                    selected: session.selection().contains(id),
+                    hovered_add_button: docs.hovered_palette_add == Some(id),
+                })
+            }
+            _ => None,
+        };
         shapes.push(CanvasShape {
             id: object_key(id.index(), id.generation()).into(),
             origin: shape_origin,
@@ -1371,6 +1447,7 @@ pub fn project_with_documents(
             hit_mask,
             document,
             todo,
+            color_palette,
             scheduled_tasks,
             ascii_artboard,
             comic_grid,
@@ -1436,7 +1513,7 @@ pub fn project_with_documents(
             rotatable: group_frame
                 .map(|frame| frame.rotatable)
                 .unwrap_or_else(|| payload.supports_rotation()),
-            show_outline: !is_node && !matches!(payload, Payload::Flow(_)),
+            show_outline: !is_node && !matches!(payload, Payload::Flow(_) | Payload::ColorPalette(_)),
             line_endpoints,
         });
     }
@@ -2492,6 +2569,89 @@ pub fn document_filename_paint(theme: duckx_core::DocumentTheme, zoom: f32) -> T
         font_size: px((12.0 * zoom).max(1.0)),
         line_height: px((16.0 * zoom).max(1.0)),
         color: gpui_duckx::to_hsla(core_color(theme.text_color())),
+        weight: 500.0,
+        italic: false,
+        strikethrough: false,
+        align: gpui::TextAlign::Left,
+        padding_x: px(0.0),
+        padding_y: px(0.0),
+        spans: Vec::new(),
+    }
+}
+
+/// Computes stage-local [`ColorPaletteLayout`] for `id` from `session`.
+pub fn color_palette_layout_for(
+    session: &Session,
+    id: ObjectId,
+    pal: &ColorPalette,
+) -> Option<ColorPaletteLayout> {
+    let bounds = project_bounds(session, id)?;
+    let zoom = session.context().viewport().zoom();
+    let swatches = pal
+        .swatches
+        .iter()
+        .map(|s| CanvasPaletteSwatch {
+            id: s.id,
+            name: SharedString::from(s.name.as_ref()),
+            hex: SharedString::from(s.hex_string()),
+            color: core_color(s.color),
+            text_color: core_color(s.contrasting_text_color()),
+        })
+        .collect();
+    let view = CanvasColorPalette {
+        title: SharedString::from(pal.title.as_ref()),
+        swatches,
+        zoom,
+        padding: pal.padding,
+        swatch_gap: pal.swatch_gap,
+        swatch_width: pal.swatch_width,
+        swatch_height: pal.swatch_height,
+        header_height: pal.header_height,
+        swatch_corner_radius: pal.swatch_corner_radius,
+        title_font_size: pal.title_font_size,
+        label_font_size: pal.label_font_size,
+        hovered_swatch_id: None,
+        copied_swatch_id: None,
+        editing_title: false,
+        editing_swatch_name: None,
+        selected: false,
+        hovered_add_button: false,
+    };
+    Some(ColorPaletteLayout::compute(
+        f32::from(bounds.origin.x),
+        f32::from(bounds.origin.y),
+        f32::from(bounds.size.width),
+        f32::from(bounds.size.height),
+        &view,
+    ))
+}
+
+/// Screen-space typography for inline editing a [`ColorPalette`] header title.
+pub fn color_palette_title_paint(pal: &ColorPalette, zoom: f32, color: Color) -> TextPaint {
+    let zoom = zoom.max(0.05);
+    TextPaint {
+        font_family: SharedString::from(UI_FONT_FAMILY),
+        font_size: px((pal.title_font_size * zoom).max(1.0)),
+        line_height: px((pal.title_font_size * 1.25 * zoom).max(1.0)),
+        color: gpui_duckx::to_hsla(color),
+        weight: 600.0,
+        italic: false,
+        strikethrough: false,
+        align: gpui::TextAlign::Left,
+        padding_x: px(0.0),
+        padding_y: px(0.0),
+        spans: Vec::new(),
+    }
+}
+
+/// Screen-space typography for inline editing a [`ColorPalette`] swatch name.
+pub fn color_palette_swatch_label_paint(pal: &ColorPalette, zoom: f32, color: Color) -> TextPaint {
+    let zoom = zoom.max(0.05);
+    TextPaint {
+        font_family: SharedString::from(UI_FONT_FAMILY),
+        font_size: px((pal.label_font_size * zoom).max(1.0)),
+        line_height: px((pal.label_font_size * 1.25 * zoom).max(1.0)),
+        color: gpui_duckx::to_hsla(color),
         weight: 500.0,
         italic: false,
         strikethrough: false,

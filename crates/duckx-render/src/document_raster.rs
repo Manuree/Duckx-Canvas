@@ -49,6 +49,7 @@ pub fn is_exportable(payload: &Payload, include_cards_and_frames: bool) -> bool 
             payload,
             Payload::Frame(_)
                 | Payload::Bookmark(_)
+                | Payload::ColorPalette(_)
                 | Payload::CodeBlock(_)
                 | Payload::Markdown(_)
                 | Payload::TodoList(_)
@@ -417,6 +418,13 @@ fn card_or_frame_raster_item(
             text.color = md.text_color;
             Some(RasterItemKind::Text {
                 text,
+                default_font_family: default_font_family.to_string(),
+            })
+        }
+        Payload::ColorPalette(palette) => {
+            *has_text = true;
+            Some(RasterItemKind::ColorPalette {
+                palette: palette.clone(),
                 default_font_family: default_font_family.to_string(),
             })
         }

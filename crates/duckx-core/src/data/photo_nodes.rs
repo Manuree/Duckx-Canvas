@@ -15,6 +15,19 @@ fn clamp_finite(value: f32, min: f32, max: f32, default: f32) -> f32 {
     }
 }
 
+/// Wrap a hue into `[0, 360]`. An exact `360` stays `360` so a slider whose
+/// range ends at 360 does not snap back to 0 when dragged to the far end.
+fn wrap_hue_degrees(hue: f32, fallback: f32) -> f32 {
+    if !hue.is_finite() {
+        return fallback;
+    }
+    if hue == 360.0 {
+        360.0
+    } else {
+        hue.rem_euclid(360.0)
+    }
+}
+
 /// Active channel tab for [`ToneCurveParams`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CurveChannel {
@@ -1513,11 +1526,7 @@ impl BlackAndWhiteParams {
         self.purple = clamp_finite(self.purple, -200.0, 200.0, 0.0);
         self.magenta = clamp_finite(self.magenta, -200.0, 200.0, 0.0);
         self.tint_amount = clamp_finite(self.tint_amount, 0.0, 100.0, 0.0);
-        self.tint_hue = if self.tint_hue.is_finite() {
-            self.tint_hue.rem_euclid(360.0)
-        } else {
-            38.0
-        };
+        self.tint_hue = wrap_hue_degrees(self.tint_hue, 38.0);
         self.strength = clamp_finite(self.strength, 0.0, 100.0, 100.0);
     }
 
@@ -1627,5 +1636,31 @@ mod tests {
         p.straighten = 15.0;
         let (w, h) = p.output_dims(1000, 500);
         assert!(w < 500 && h < 500 && w == h);
+    }
+
+    #[test]
+    fn black_and_white_tint_hue_keeps_slider_max() {
+        let mut p = BlackAndWhiteParams {
+            tint_hue: 360.0,
+            ..BlackAndWhiteParams::default()
+        };
+        p.sanitize();
+        assert_eq!(p.tint_hue, 360.0);
+
+        p.tint_hue = 0.0;
+        p.sanitize();
+        assert_eq!(p.tint_hue, 0.0);
+
+        p.tint_hue = 361.0;
+        p.sanitize();
+        assert!((p.tint_hue - 1.0).abs() < 1e-5);
+
+        p.tint_hue = -10.0;
+        p.sanitize();
+        assert!((p.tint_hue - 350.0).abs() < 1e-5);
+
+        p.tint_hue = f32::NAN;
+        p.sanitize();
+        assert_eq!(p.tint_hue, 38.0);
     }
 }

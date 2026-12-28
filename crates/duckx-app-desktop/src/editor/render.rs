@@ -260,6 +260,17 @@ impl Render for Editor {
                 }
                 _ => None,
             },
+            hovered_palette_swatch: self.color_palette_ui.hovered,
+            hovered_palette_add: self.color_palette_ui.hovered_add,
+            copied_palette_swatch: self.color_palette_ui.copied,
+            editing_palette_title: self
+                .inline_edit
+                .target
+                .and_then(EditTarget::color_palette_title_id),
+            editing_palette_swatch_name: self
+                .inline_edit
+                .target
+                .and_then(EditTarget::color_palette_swatch_name_id),
             editing_scheduled_title: self
                 .inline_edit
                 .target
@@ -640,6 +651,7 @@ impl Render for Editor {
                                 }
                             }
                             this.update_socket_hover(screen, cx);
+                            this.update_color_palette_hover(pointer.position, cx);
                         }
                         if !placing
                             && has_placement_preview(this.session.context().tool())
@@ -880,6 +892,32 @@ impl Render for Editor {
                             .max(px(0.0));
                         Some((layout.title_bounds, paint))
                     }
+                    (EditTarget::ColorPaletteTitle(_), Payload::ColorPalette(pal)) => {
+                        let layout = color_palette_layout_for(&self.session, id, &pal)?;
+                        let mut paint = color_palette_title_paint(&pal, zoom, theme.text.primary);
+                        paint.padding_y = ((layout.title_bounds.size.height - paint.line_height)
+                            * 0.5)
+                            .max(px(0.0));
+                        Some((layout.title_bounds, paint))
+                    }
+                    (
+                        EditTarget::ColorPaletteSwatchName(_, swatch_id),
+                        Payload::ColorPalette(pal),
+                    ) => {
+                        let layout = color_palette_layout_for(&self.session, id, &pal)?;
+                        let swatch = pal.swatches.iter().find(|s| s.id == swatch_id)?;
+                        let slot = layout.swatches.iter().find(|s| s.swatch_id == swatch_id)?;
+                        let mut paint = color_palette_swatch_label_paint(
+                            &pal,
+                            zoom,
+                            ui_color(swatch.contrasting_text_color()),
+                        );
+                        paint.padding_x = px(4.0 * zoom);
+                        paint.padding_y = ((slot.label_bounds.size.height - paint.line_height)
+                            * 0.5)
+                            .max(px(0.0));
+                        Some((slot.label_bounds, paint))
+                    }
                     (EditTarget::TodoTaskLabel(_, task_id), Payload::TodoList(todo)) => {
                         let layout = todo_list_layout_for(&self.session, id, &todo)?;
                         let row = layout.tasks.iter().find(|r| r.task_id == task_id)?;
@@ -1055,6 +1093,12 @@ impl Render for Editor {
         }
         if let Some(presence_bar) = self.live_ai_presence_bar_layer(&theme, density, cx) {
             stage_layers.push(presence_bar);
+        }
+        if self.step_palette_swatch_sway() {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
+        if let Some(swatch_pill) = self.palette_swatch_drag_overlay(&theme) {
+            stage_layers.push(swatch_pill);
         }
         if let Some(layer) = stack_stage_layers(stage_layers) {
             workspace = workspace.stage_overlay(layer);

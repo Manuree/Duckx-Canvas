@@ -176,6 +176,41 @@ impl SocketKey {
     pub const OPACITY_5: Self = Self("opacity_5");
     pub const OPACITY_6: Self = Self("opacity_6");
     pub const OPACITY_7: Self = Self("opacity_7");
+    pub const COLOR_1: Self = Self("color_1");
+    pub const COLOR_2: Self = Self("color_2");
+    pub const COLOR_3: Self = Self("color_3");
+    pub const COLOR_4: Self = Self("color_4");
+    pub const COLOR_5: Self = Self("color_5");
+    pub const COLOR_6: Self = Self("color_6");
+    pub const COLOR_7: Self = Self("color_7");
+    pub const COLOR_8: Self = Self("color_8");
+    pub const COLOR_9: Self = Self("color_9");
+    pub const COLOR_10: Self = Self("color_10");
+    pub const COLOR_11: Self = Self("color_11");
+    pub const COLOR_12: Self = Self("color_12");
+    pub const COLOR_13: Self = Self("color_13");
+    pub const COLOR_14: Self = Self("color_14");
+    pub const COLOR_15: Self = Self("color_15");
+    pub const COLOR_16: Self = Self("color_16");
+
+    pub const PALETTE_COLORS: [SocketKey; 16] = [
+        Self::COLOR_1,
+        Self::COLOR_2,
+        Self::COLOR_3,
+        Self::COLOR_4,
+        Self::COLOR_5,
+        Self::COLOR_6,
+        Self::COLOR_7,
+        Self::COLOR_8,
+        Self::COLOR_9,
+        Self::COLOR_10,
+        Self::COLOR_11,
+        Self::COLOR_12,
+        Self::COLOR_13,
+        Self::COLOR_14,
+        Self::COLOR_15,
+        Self::COLOR_16,
+    ];
 
     pub const CUSTOM_CHANNELS: [SocketKey; MAX_CUSTOM_CHANNELS] = [
         Self::CUSTOM_0,
@@ -248,6 +283,28 @@ impl SocketKey {
             "custom_5" => Some(5),
             "custom_6" => Some(6),
             "custom_7" => Some(7),
+            _ => None,
+        }
+    }
+
+    pub fn palette_color_index(self) -> Option<usize> {
+        match self.0 {
+            "color_1" => Some(0),
+            "color_2" => Some(1),
+            "color_3" => Some(2),
+            "color_4" => Some(3),
+            "color_5" => Some(4),
+            "color_6" => Some(5),
+            "color_7" => Some(6),
+            "color_8" => Some(7),
+            "color_9" => Some(8),
+            "color_10" => Some(9),
+            "color_11" => Some(10),
+            "color_12" => Some(11),
+            "color_13" => Some(12),
+            "color_14" => Some(13),
+            "color_15" => Some(14),
+            "color_16" => Some(15),
             _ => None,
         }
     }
@@ -402,6 +459,22 @@ impl SocketKey {
             "opacity_5" => "Layer 6 Opacity",
             "opacity_6" => "Layer 7 Opacity",
             "opacity_7" => "Layer 8 Opacity",
+            "color_1" => "Color 1",
+            "color_2" => "Color 2",
+            "color_3" => "Color 3",
+            "color_4" => "Color 4",
+            "color_5" => "Color 5",
+            "color_6" => "Color 6",
+            "color_7" => "Color 7",
+            "color_8" => "Color 8",
+            "color_9" => "Color 9",
+            "color_10" => "Color 10",
+            "color_11" => "Color 11",
+            "color_12" => "Color 12",
+            "color_13" => "Color 13",
+            "color_14" => "Color 14",
+            "color_15" => "Color 15",
+            "color_16" => "Color 16",
             other => other,
         }
     }
@@ -552,6 +625,22 @@ impl SocketKey {
             "opacity_5" => Some(Self::OPACITY_5),
             "opacity_6" => Some(Self::OPACITY_6),
             "opacity_7" => Some(Self::OPACITY_7),
+            "color_1" => Some(Self::COLOR_1),
+            "color_2" => Some(Self::COLOR_2),
+            "color_3" => Some(Self::COLOR_3),
+            "color_4" => Some(Self::COLOR_4),
+            "color_5" => Some(Self::COLOR_5),
+            "color_6" => Some(Self::COLOR_6),
+            "color_7" => Some(Self::COLOR_7),
+            "color_8" => Some(Self::COLOR_8),
+            "color_9" => Some(Self::COLOR_9),
+            "color_10" => Some(Self::COLOR_10),
+            "color_11" => Some(Self::COLOR_11),
+            "color_12" => Some(Self::COLOR_12),
+            "color_13" => Some(Self::COLOR_13),
+            "color_14" => Some(Self::COLOR_14),
+            "color_15" => Some(Self::COLOR_15),
+            "color_16" => Some(Self::COLOR_16),
             _ => None,
         }
     }
@@ -1428,6 +1517,13 @@ pub fn socket_defs(payload: &Payload) -> Cow<'static, [SocketDef]> {
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
         | Payload::AsciiArtboard(_) => Cow::Borrowed(TEXT),
+        Payload::ColorPalette(pal) => {
+            let count = pal.swatches.len().min(SocketKey::PALETTE_COLORS.len());
+            let defs = (0..count)
+                .map(|i| s_out(SocketKey::PALETTE_COLORS[i], SocketType::Color))
+                .collect();
+            Cow::Owned(defs)
+        }
         Payload::Svg(_) => Cow::Borrowed(SVG_SOCKETS),
         Payload::Group(_) | Payload::PluginObject(_) => Cow::Borrowed(OBJECT_OUT),
         Payload::AnimatedImage(_) | Payload::Frame(_) | Payload::Flow(_) => Cow::Borrowed(&[]),

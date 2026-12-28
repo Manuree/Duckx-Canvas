@@ -684,6 +684,7 @@ impl Editor {
                     hit_mask: None,
                     document: None,
                     todo: None,
+                color_palette: None,
                     scheduled_tasks: None,
                     ascii_artboard: None,
                     comic_grid: None,
@@ -762,6 +763,7 @@ impl Editor {
                     hit_mask: None,
                     document: None,
                     todo: None,
+                color_palette: None,
                     scheduled_tasks: None,
                     ascii_artboard: None,
                     comic_grid: None,
@@ -922,6 +924,69 @@ impl Editor {
                 hit_mask: None,
                 document: None,
                 todo: None,
+                color_palette: None,
+                scheduled_tasks: None,
+                ascii_artboard: None,
+                comic_grid: None,
+                copy_files: None,
+                shadow: false,
+                flow: None,
+                clip_masks: Vec::new(),
+                loading: None,
+            });
+        }
+        if self.session.context().tool() == ToolKind::ColorPalette
+            && self.inline_edit.target.is_none()
+            && let Some(screen) = self.placement_cursor
+        {
+            let zoom = viewport.zoom();
+            let pal = ColorPalette::new();
+            let pal_size = Vec2::new(pal.width, pal.height);
+            let screen_w = pal_size.x * zoom;
+            let screen_h = pal_size.y * zoom;
+            let screen_origin = point(px(screen.x - screen_w * 0.5), px(screen.y - screen_h * 0.5));
+            let world_center = viewport.screen_to_world(screen);
+            let ghost_fill = Color {
+                a: fill.a * 0.25,
+                ..fill
+            };
+            let ghost_rect = VectorPath::rectangle(pal_size.x, pal_size.y, pal.corner_radius);
+            let ghost_outline = resolved_path_outline(
+                viewport,
+                Transform2D {
+                    translation: Vec2::new(
+                        world_center.x - pal_size.x * 0.5,
+                        world_center.y - pal_size.y * 0.5,
+                    ),
+                    ..Transform2D::IDENTITY
+                },
+                &ghost_rect,
+                pal_size,
+            );
+            shapes.push(CanvasShape {
+                id: "color-palette-draft".into(),
+                origin: screen_origin,
+                size: size(px(screen_w), px(screen_h)),
+                rotation_degrees: 0.0,
+                corner_radius: px(pal.corner_radius * zoom),
+                fill: ghost_fill,
+                stroke: fill,
+                stroke_width: px(1.5),
+                stroke_dashed: true,
+                dash_length: px(6.0),
+                dash_gap: px(4.0),
+                image: None,
+                image_frame_index: 0,
+                image_edge_pad: 0,
+                opacity: 1.0,
+                label: None,
+                outline: Some(ghost_outline),
+                strokes: Vec::new(),
+                line: None,
+                hit_mask: None,
+                document: None,
+                todo: None,
+                color_palette: None,
                 scheduled_tasks: None,
                 ascii_artboard: None,
                 comic_grid: None,

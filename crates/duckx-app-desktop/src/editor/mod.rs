@@ -52,6 +52,7 @@ mod python_executor;
 pub(crate) mod rasterize;
 mod rect_from_bounds;
 mod render;
+mod color_palette;
 mod scheduled_todo;
 mod snap;
 mod text_extract;
@@ -74,16 +75,17 @@ use std::time::{Duration, Instant};
 
 use duckx_core::{
     ALL_TIME_GRANULARITIES, Aabb, AddObject, AddObjectsBatch, ApplyPayloads, ApplyTransforms,
-    AsciiArtboard, AsciiBoxStyle, AssetId, BentoItem, BentoPattern, Bookmark, Cardinal, CodeBlock,
-    ComicGrid, CommittedEdit, CopyFiles, CopyFilesNodeStatus, DeleteObjectIds, DeleteObjects, Draw,
-    DrawStroke, DuplicateNodesWithWires, DuplicateObjects, EditorMode, Frame as CanvasFrame,
-    GroupNodes, GroupObjects, HandleKeys, Line, LineEndpoint, MakeClippingMask, Markdown,
-    MarkdownFormat, ModalKind, NewObject, NudgeSelection, ObjectId, OneShot, OpReject, OpResult,
-    PasteObjects, PathPoint, Payload, RecentDrawLineStyle, RecentFlowStyle, RecentStyles,
+    AsciiArtboard, AsciiBoxStyle, AssetId, BentoItem, BentoPattern, BlankBackground, Bookmark,
+    Cardinal, CodeBlock, ColorPalette, ComicGrid, CommittedEdit, CopyFiles, CopyFilesNodeStatus,
+    DeleteObjectIds, DeleteObjects, Draw, DrawStroke, DuplicateNodesWithWires, DuplicateObjects,
+    EditorMode, FLOW_HIT_TOLERANCE, Frame as CanvasFrame, GroupNodes, GroupObjects, HandleKeys,
+    Line, LineEndpoint, MakeClippingMask, Markdown, MarkdownFormat, ModalKind, NewObject,
+    NodeParams, NudgeSelection, ObjectId, OneShot, OpReject, OpResult, Paint, PasteObjects,
+    PathPoint, Payload, RecentDrawLineStyle, RecentFlowStyle, RecentStyles,
     ReleaseClippingMask,
     RenameObject, ReorderSelection, ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage,
     ResizeHandle, Rgba, ScheduledTasks, Session, SetAsciiArtboard, SetBookmark, SetCodeBlock,
-    SetCopyFiles, SetDraw, SetLine, SetMarkdown, SetObjectUrl, SetParents, SetPath,
+    SetCopyFiles, SetColorPalette, SetDraw, SetLine, SetMarkdown, SetObjectUrl, SetParents, SetPath,
     SetPathFromBase, SetScheduledTasks, SetText, SetTodoList, StackMove, StyleClipboard,
     StylePresetPayload, StylePresets, Text, TodoList, TodoTaskSeed, ToolKind, Transform2D,
     UngroupObjects, Vec2, VectorPath, apply_preset_to_payload, apply_style_from_payload,
@@ -105,7 +107,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, canvas, deferred, div, point, px, size,
 };
 use gpui_duckx::{
-    AsciiHitZone, AssetsPanel, AssetsTab, BookmarkEntry, Button, CanvasGesture, CanvasHandle,
+    ActiveColorDrop, AsciiHitZone, AssetsPanel, AssetsTab, BookmarkEntry, Button, CanvasGesture,
+    CanvasHandle,
     CanvasLabel, CanvasLine, CanvasLineEndpoint, CanvasOutline, CanvasPointer, CanvasShape,
     CanvasStroke, CanvasTextAlign, CanvasWorkspace, Color, ColorPicker, ContextMenu,
     ContextMenuIconAction, ContextMenuItem, CopyFilesHitZone, Density, DialogButton, DialogLevel, DocumentHeaderAction,
@@ -113,7 +116,7 @@ use gpui_duckx::{
     ModalGeometry, NewDocumentModal, NumberInput, OpenDocumentModal, PointerButton, ProcessManager,
     RecentDocumentEntry, ScaleHandle, ScheduledTasksHitZone, SettingsModal, Snackbar, SnackbarKind,
     SurfaceKind, Text as UiText, Theme, ThemeEditorEvent, TodoHitZone, UI_FONT_FAMILY,
-    chrome_layout, set_ui_theme, to_hsla, ui_theme,
+    chrome_layout, elevation_shadows, set_ui_theme, to_hsla, ui_theme,
 };
 
 use crate::clipboard::{self, ClipboardPasteAction};
@@ -128,7 +131,8 @@ use crate::images::{ImageGallery, image_label, is_image_path};
 use crate::platform_host::{GpuiClipboardHost, GpuiTextMeasurer};
 use crate::project::{
     DocumentViewState, ascii_artboard_layout_for, ascii_title_paint, attach_path_stroke_outline,
-    bookmark_paint, code_body_paint, copy_files_label_paint, copy_files_layout_for,
+    bookmark_paint, code_body_paint, color_palette_layout_for, color_palette_swatch_label_paint,
+    color_palette_title_paint, copy_files_label_paint, copy_files_layout_for,
     document_filename_paint, markdown_body_paint, path_outline, project_bounds,
     project_with_documents, resolved_path_outline, scheduled_tasks_layout_for,
     scheduled_tasks_small_paint, scheduled_tasks_title_paint, text_paint, todo_list_layout_for,
@@ -191,6 +195,8 @@ pub(crate) enum Drag {
     LineDraft(LineDraft),
     /// Reordering a task row inside a Todo List card.
     TodoTaskReorder(TodoTaskReorderDrag),
+    /// Dragging a color swatch from a Color Palette card onto canvas objects or color inputs.
+    PaletteSwatchColor(PaletteSwatchColorDrag),
     /// Moving or resizing a Gantt bar inside a Scheduled Tasks card.
     ScheduledBar(ScheduledBarDrag),
     /// Dragging the horizontal scrollbar thumb inside a Scheduled Tasks card.
@@ -304,6 +310,20 @@ pub(crate) struct TodoTaskReorderDrag {
     active: bool,
 }
 
+pub(crate) struct PaletteSwatchColorDrag {
+    pub(crate) palette_id: ObjectId,
+    pub(crate) swatch_id: u64,
+    pub(crate) color: Rgba,
+    pub(crate) name: std::sync::Arc<str>,
+    pub(crate) origin_screen: Vec2,
+    pub(crate) current_screen: Vec2,
+    pub(crate) last_sample_screen: Vec2,
+    pub(crate) angle_rad: f32,
+    pub(crate) angular_vel: f32,
+    pub(crate) last_step: Instant,
+    pub(crate) active: bool,
+}
+
 pub(crate) struct LineDraft {
     anchor_world: Vec2,
     current_world: Vec2,
@@ -379,6 +399,8 @@ pub(crate) enum EditTarget {
     TodoTitle(ObjectId),
     TodoTaskLabel(ObjectId, u64),
     TodoTaskDetail(ObjectId, u64),
+    ColorPaletteTitle(ObjectId),
+    ColorPaletteSwatchName(ObjectId, u64),
     ScheduledTasksTitle(ObjectId),
     ScheduledTaskName(ObjectId, u64),
     ScheduledBarName(ObjectId, u64, u64),
@@ -400,6 +422,8 @@ impl EditTarget {
             | Self::TodoTitle(id)
             | Self::TodoTaskLabel(id, _)
             | Self::TodoTaskDetail(id, _)
+            | Self::ColorPaletteTitle(id)
+            | Self::ColorPaletteSwatchName(id, _)
             | Self::ScheduledTasksTitle(id)
             | Self::ScheduledTaskName(id, _)
             | Self::ScheduledBarName(id, _, _)
@@ -420,6 +444,8 @@ impl EditTarget {
             | Self::TodoTitle(_)
             | Self::TodoTaskLabel(_, _)
             | Self::TodoTaskDetail(_, _)
+            | Self::ColorPaletteTitle(_)
+            | Self::ColorPaletteSwatchName(_, _)
             | Self::ScheduledTasksTitle(_)
             | Self::ScheduledTaskName(_, _)
             | Self::ScheduledBarName(_, _, _)
@@ -440,6 +466,8 @@ impl EditTarget {
             | Self::TodoTitle(_)
             | Self::TodoTaskLabel(_, _)
             | Self::TodoTaskDetail(_, _)
+            | Self::ColorPaletteTitle(_)
+            | Self::ColorPaletteSwatchName(_, _)
             | Self::ScheduledTasksTitle(_)
             | Self::ScheduledTaskName(_, _)
             | Self::ScheduledBarName(_, _, _)
@@ -453,6 +481,20 @@ impl EditTarget {
     fn todo_title_id(self) -> Option<ObjectId> {
         match self {
             Self::TodoTitle(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn color_palette_title_id(self) -> Option<ObjectId> {
+        match self {
+            Self::ColorPaletteTitle(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn color_palette_swatch_name_id(self) -> Option<(ObjectId, u64)> {
+        match self {
+            Self::ColorPaletteSwatchName(id, swatch_id) => Some((id, swatch_id)),
             _ => None,
         }
     }
@@ -752,6 +794,7 @@ pub(crate) enum TextChrome {
     BookmarkInk,
     BookmarkFill,
     BookmarkStroke,
+    PaletteSwatch,
     ComicFill,
     ComicStroke,
     FrameFill,
@@ -1206,6 +1249,7 @@ pub struct Editor {
     /// is released (shape/text) or Escape / tool switch (image after file dialog).
     continuous_place_armed: bool,
     scheduled: ScheduledUiState,
+    pub(crate) color_palette_ui: color_palette::ColorPaletteUiState,
     pub(crate) ascii: AsciiEditState,
     pub(crate) comic: ComicEditState,
     pub(crate) copy_files: CopyFilesRuntime,
@@ -1302,6 +1346,7 @@ impl Editor {
             placement_cursor: None,
             continuous_place_armed: false,
             scheduled: ScheduledUiState::default(),
+            color_palette_ui: color_palette::ColorPaletteUiState::default(),
             ascii: AsciiEditState::new(),
             comic: ComicEditState::default(),
             copy_files: CopyFilesRuntime::new(),
@@ -1558,6 +1603,7 @@ impl Editor {
         self.frame_sync.close_popovers();
         self.cancel_rectangle_from_bounds();
         self.scheduled.close_popovers();
+        self.color_palette_ui.close_popovers();
         self.ascii.close_popovers();
         self.comic.close_popovers();
         self.nodes.close_popovers();
@@ -1590,6 +1636,7 @@ impl Editor {
         self.chrome.open_doc_modal_open = false;
         self.inline_edit.clear_scrolls();
         self.scheduled.reset();
+        self.color_palette_ui.reset();
         self.ascii.reset();
         self.comic.clear();
         self.cancel_copy_files_modal_copy();
@@ -1662,6 +1709,7 @@ impl Editor {
         self.cancel_flips();
         self.cancel_crop();
         self.scheduled.close_popovers();
+        self.color_palette_ui.close_popovers();
         self.bento.close();
         self.cancel_rectangle_from_bounds();
         if self.cancel_gradient_gesture() {
@@ -1706,6 +1754,7 @@ impl Editor {
         self.cancel_flips();
         self.cancel_crop();
         self.scheduled.close_popovers();
+        self.color_palette_ui.close_popovers();
         self.bento.close();
         self.cancel_rectangle_from_bounds();
         if self.inline_edit.target.is_some() {

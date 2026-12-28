@@ -321,6 +321,7 @@ impl RecentStyles {
             | Payload::CodeBlock(_)
             | Payload::Markdown(_)
             | Payload::Bookmark(_)
+            | Payload::ColorPalette(_)
             | Payload::TodoList(_)
             | Payload::ScheduledTasks(_)
             | Payload::CopyFiles(_)
@@ -642,6 +643,7 @@ pub fn capture_preset_from_payload(
         | Payload::CodeBlock(_)
         | Payload::Markdown(_)
         | Payload::Bookmark(_)
+        | Payload::ColorPalette(_)
         | Payload::TodoList(_)
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
@@ -667,6 +669,7 @@ pub fn preset_family_for_payload(payload: &Payload) -> Option<StylePresetFamily>
         | Payload::CodeBlock(_)
         | Payload::Markdown(_)
         | Payload::Bookmark(_)
+        | Payload::ColorPalette(_)
         | Payload::TodoList(_)
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
@@ -935,6 +938,7 @@ pub fn copy_style_from(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
         }),
         Payload::Image(_)
         | Payload::AnimatedImage(_)
+        | Payload::ColorPalette(_)
         | Payload::TodoList(_)
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
@@ -1618,6 +1622,7 @@ pub fn style_signature(payload: &Payload, fallback_path_fill: Rgba) -> Option<St
         }),
         Payload::Image(_)
         | Payload::AnimatedImage(_)
+        | Payload::ColorPalette(_)
         | Payload::TodoList(_)
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)
@@ -1717,6 +1722,7 @@ pub fn primary_style_fill(payload: &Payload, fallback_path_fill: Rgba) -> Rgba {
         }
         Payload::Image(_)
         | Payload::AnimatedImage(_)
+        | Payload::ColorPalette(_)
         | Payload::TodoList(_)
         | Payload::ScheduledTasks(_)
         | Payload::CopyFiles(_)

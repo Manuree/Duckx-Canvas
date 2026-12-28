@@ -825,6 +825,12 @@ pub(crate) fn socket_display_label(doc: &Document, id: ObjectId, key: SocketKey)
             _ => {}
         }
     }
+    if let Some(Payload::ColorPalette(pal)) = doc.object_payload_ref(id)
+        && let Some(idx) = key.palette_color_index()
+        && let Some(swatch) = pal.swatches.get(idx)
+    {
+        return swatch.name.to_string();
+    }
     key.display_label().to_string()
 }
 
@@ -874,6 +880,12 @@ pub(crate) fn object_sockets_ui(doc: &Document, id: ObjectId) -> Vec<SocketDefUi
         }
         if let Some(tag) = def.handle_tag {
             ui = ui.handle_tag(tag.as_str());
+        }
+        if let Some(Payload::ColorPalette(pal)) = doc.object_payload_ref(id)
+            && let Some(idx) = def.key.palette_color_index()
+            && let Some(swatch) = pal.swatches.get(idx)
+        {
+            ui = ui.dot_color(crate::editor::ui_color(swatch.color));
         }
         defs.push(ui);
     }

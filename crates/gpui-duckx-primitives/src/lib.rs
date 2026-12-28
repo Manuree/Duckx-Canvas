@@ -33,9 +33,9 @@ pub use activatable_press::{
 };
 pub use button::{Button, ButtonLayout, ButtonSize, ButtonVariant};
 pub use color_picker::{
-    ColorPicker, FillPreview, PALETTE_NEUTRALS, PALETTE_PASTELS, PALETTE_VIVID, SwatchGrid,
-    paint_color_fill, paint_conic_gradient, paint_diamond_gradient, paint_freeform_gradient,
-    paint_linear_gradient, paint_radial_gradient,
+    ActiveColorDrop, ColorPicker, FillPreview, PALETTE_NEUTRALS, PALETTE_PASTELS, PALETTE_VIVID,
+    SwatchGrid, paint_color_fill, paint_conic_gradient, paint_diamond_gradient,
+    paint_freeform_gradient, paint_linear_gradient, paint_radial_gradient,
 };
 pub use color_wheel::ColorWheel;
 pub use combobox::{
