@@ -29,8 +29,9 @@ pub use config::{
 };
 pub use frame::{FrameRuleInputs, FrameSpec, FrameTier, FrameTokens, FrameViolation};
 pub use gradient::{
-    ColorFill, ConicGradient, DiamondGradient, FreeformGradient, FreeformPoint, GradientSpread,
-    GradientStop, LinearGradient, MAX_FREEFORM_POINTS, MAX_GRADIENT_STOPS, MIN_FREEFORM_POINTS,
+    ColorFill, ConicGradient, DEFAULT_FREEFORM_FALLOFF, DiamondGradient, FreeformGradient,
+    FreeformPoint, GradientSpread, GradientStop, LinearGradient, MAX_FREEFORM_FALLOFF,
+    MAX_FREEFORM_POINTS, MAX_GRADIENT_STOPS, MIN_FREEFORM_FALLOFF, MIN_FREEFORM_POINTS,
     MIN_GRADIENT_STOPS, RadialGradient, preset_gradients, preset_radial_gradients,
 };
 pub use io::{

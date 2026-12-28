@@ -75,8 +75,8 @@ pub use group::{
     Group, can_clip_members, clip_content_ids, clip_mask_id, collect_group_tree,
     expand_group_members, expand_to_path_ids, group_ancestors, group_chain, group_members,
     group_tight_aabb, is_clip_group, is_descendant_of_group, is_group, is_in_group_subtree,
-    outermost_group, promote_in_scope, promote_to_outer_groups, resolve_in_scope, select_in_scope,
-    union_tight_aabb,
+    is_vector_illustration_group, outermost_group, promote_in_scope, promote_to_outer_groups,
+    resolve_in_scope, select_in_scope, union_tight_aabb,
 };
 pub use math_nodes::{
     ClampMode, MapRangeInterpolation, MathOp, VectorMathOp, VectorSpace, eval_clamp,
@@ -111,8 +111,9 @@ pub use noise::{
 };
 pub use object::Object;
 pub use paint::{
-    ConicGradient, DiamondGradient, FreeformGradient, FreeformPoint, GradientSpread, GradientStop,
-    LinearGradient, MAX_FREEFORM_POINTS, MIN_FREEFORM_POINTS, Paint, RadialGradient,
+    ConicGradient, DEFAULT_FREEFORM_FALLOFF, DiamondGradient, FreeformGradient, FreeformPoint,
+    GradientSpread, GradientStop, LinearGradient, MAX_FREEFORM_FALLOFF, MAX_FREEFORM_POINTS,
+    MIN_FREEFORM_FALLOFF, MIN_FREEFORM_POINTS, Paint, RadialGradient,
 };
 pub use payload::{
     AnimatedImage, DimensionAxes, Draw, DrawStroke, Image, Line, PathPoint, Payload, PipState,

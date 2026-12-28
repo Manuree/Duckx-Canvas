@@ -825,24 +825,32 @@ pub fn export_document_objects_to_svg(
         });
     }
 
-    let mut items: Vec<(VectorPath, Transform2D)> = Vec::new();
+    let mut nodes: Vec<SvgExportNode> = Vec::new();
     let mut visited = HashSet::new();
     for id in resolved {
-        collect_svg_export_items(document, id, &mut visited, &mut items)?;
+        collect_svg_export_nodes(document, id, &mut visited, &mut nodes)?;
     }
 
-    if items.is_empty() {
+    if nodes.is_empty() {
         return Err("No SVG-exportable vector objects found".to_string());
     }
 
-    Ok(vector_paths_to_svg_with_options(&items, pad, background))
+    Ok(svg_export_nodes_to_svg(&nodes, pad, background))
 }
 
-fn collect_svg_export_items(
+enum SvgExportNode {
+    Path(VectorPath, Transform2D),
+    ClipGroup {
+        mask: (VectorPath, Transform2D),
+        children: Vec<SvgExportNode>,
+    },
+}
+
+fn collect_svg_export_nodes(
     document: &duckx_core::Document,
     id: duckx_core::ObjectId,
     visited: &mut std::collections::HashSet<duckx_core::ObjectId>,
-    out: &mut Vec<(VectorPath, Transform2D)>,
+    out: &mut Vec<SvgExportNode>,
 ) -> Result<(), String> {
     let Some(obj) = document.object(id) else {
         return Ok(());
@@ -853,7 +861,7 @@ fn collect_svg_export_items(
     };
     match payload {
         duckx_core::Payload::Path(path) => {
-            out.push((path.clone(), transform));
+            out.push(SvgExportNode::Path(path.clone(), transform));
         }
         duckx_core::Payload::Svg(svg) => {
             let Some(bytes) = document.asset_bytes(svg.asset) else {
@@ -862,21 +870,53 @@ fn collect_svg_export_items(
             let tint = (!svg.preserve_colors).then_some(svg.color);
             let imported = svg_to_vector_in_world(&bytes, svg.width, svg.height, transform, tint)?;
             for (_, vp, xf) in imported.items {
-                out.push((vp, xf));
+                out.push(SvgExportNode::Path(vp, xf));
             }
         }
         duckx_core::Payload::Line(line) => {
-            push_line_as_svg_paths(line, transform, out);
+            let mut tmp = Vec::new();
+            push_line_as_svg_paths(line, transform, &mut tmp);
+            for (vp, xf) in tmp {
+                out.push(SvgExportNode::Path(vp, xf));
+            }
         }
         duckx_core::Payload::Draw(draw) => {
-            push_draw_as_svg_paths(draw, transform, out);
+            let mut tmp = Vec::new();
+            push_draw_as_svg_paths(draw, transform, &mut tmp);
+            for (vp, xf) in tmp {
+                out.push(SvgExportNode::Path(vp, xf));
+            }
         }
         duckx_core::Payload::Group(_) => {
             if !visited.insert(id) {
                 return Ok(());
             }
+            if duckx_core::is_clip_group(document, id) {
+                let Some(mask_id) = duckx_core::clip_mask_id(document, id) else {
+                    return Ok(());
+                };
+                let Some(mask_obj) = document.object(mask_id) else {
+                    return Ok(());
+                };
+                let Some(duckx_core::Payload::Path(mask_path)) =
+                    document.object_payload_ref(mask_id)
+                else {
+                    return Ok(());
+                };
+                let mut children = Vec::new();
+                for member in duckx_core::clip_content_ids(document, id) {
+                    collect_svg_export_nodes(document, member, visited, &mut children)?;
+                }
+                if !children.is_empty() {
+                    out.push(SvgExportNode::ClipGroup {
+                        mask: (mask_path.clone(), mask_obj.transform()),
+                        children,
+                    });
+                }
+                return Ok(());
+            }
             for member in duckx_core::group_members(document, id) {
-                collect_svg_export_items(document, member, visited, out)?;
+                collect_svg_export_nodes(document, member, visited, out)?;
             }
         }
         _ => {}
@@ -1211,53 +1251,272 @@ fn resolve_svg_paint(
     }
 }
 
-fn vector_paths_to_svg_with_options(
-    items: &[(VectorPath, Transform2D)],
+fn svg_export_nodes_bounds(nodes: &[SvgExportNode]) -> Option<duckx_geom::Rect> {
+    let mut bounds: Option<duckx_geom::Rect> = None;
+    for node in nodes {
+        let nb = match node {
+            SvgExportNode::Path(path, transform) => {
+                let affine = transform.to_affine(path.size());
+                let world = path.resolved_geometry(transform.scale).transformed(affine);
+                let mut b = world.tight_bounds().or_else(|| world.control_bounds());
+                if let Some(ref mut rect) = b
+                    && path.stroke_align == StrokeAlign::Center
+                    && path.stroke_width > 0.0
+                    && path.stroke.is_visible()
+                {
+                    let inflate = f64::from(path.stroke_width * 0.5);
+                    *rect = rect.inflate(inflate, inflate);
+                }
+                if path.stroke_align != StrokeAlign::Center
+                    && path.stroke_width > 0.0
+                    && path.stroke.is_visible()
+                    && let Some(ws) = path
+                        .resolved_stroke_geometry(transform.scale)
+                        .map(|g| g.transformed(affine))
+                    && let Some(sb) = ws.tight_bounds().or_else(|| ws.control_bounds())
+                {
+                    b = Some(match b {
+                        Some(acc) => acc.union(sb),
+                        None => sb,
+                    });
+                }
+                b
+            }
+            SvgExportNode::ClipGroup {
+                mask: (mask_path, mask_tf),
+                children,
+            } => {
+                let mask_affine = mask_tf.to_affine(mask_path.size());
+                let mask_world = mask_path
+                    .resolved_geometry(mask_tf.scale)
+                    .transformed(mask_affine);
+                let mask_b = mask_world
+                    .tight_bounds()
+                    .or_else(|| mask_world.control_bounds());
+                match (mask_b, svg_export_nodes_bounds(children)) {
+                    (Some(m), Some(c)) => {
+                        let inter = m.intersect(c);
+                        if inter.width() > 0.0 && inter.height() > 0.0 {
+                            Some(inter)
+                        } else {
+                            Some(m)
+                        }
+                    }
+                    (Some(m), None) => Some(m),
+                    (None, cb) => cb,
+                }
+            }
+        };
+        if let Some(b) = nb {
+            bounds = Some(match bounds {
+                Some(acc) => acc.union(b),
+                None => b,
+            });
+        }
+    }
+    bounds
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_svg_export_nodes(
+    nodes: &[SvgExportNode],
+    shift: Affine,
+    w: f64,
+    h: f64,
+    defs: &mut String,
+    body: &mut String,
+    next_grad_id: &mut usize,
+    next_clip_id: &mut usize,
+    indent: &str,
+) {
+    for node in nodes {
+        match node {
+            SvgExportNode::ClipGroup {
+                mask: (mask_path, mask_tf),
+                children,
+            } => {
+                let mask_affine = mask_tf.to_affine(mask_path.size());
+                let shifted_mask = mask_path
+                    .resolved_geometry(mask_tf.scale)
+                    .transformed(shift * mask_affine);
+                let mask_d = shifted_mask.to_svg_d();
+                if mask_d.is_empty() {
+                    continue;
+                }
+                let clip_id = format!("clip-{}", *next_clip_id);
+                *next_clip_id += 1;
+                let clip_rule = match shifted_mask.fill_rule {
+                    FillRule::EvenOdd => "evenodd",
+                    FillRule::NonZero => "nonzero",
+                };
+                let _ = writeln!(
+                    defs,
+                    r#"    <clipPath id="{clip_id}"><path d="{mask_d}" clip-rule="{clip_rule}"/></clipPath>"#
+                );
+                let _ = writeln!(body, r#"{indent}<g clip-path="url(#{clip_id})">"#);
+                let inner_indent = format!("{indent}  ");
+                write_svg_export_nodes(
+                    children,
+                    shift,
+                    w,
+                    h,
+                    defs,
+                    body,
+                    next_grad_id,
+                    next_clip_id,
+                    &inner_indent,
+                );
+                let _ = writeln!(body, "{indent}</g>");
+            }
+            SvgExportNode::Path(style, transform) => {
+                let affine = transform.to_affine(style.size());
+                let (pw, ph) = paint_box_size(style.size());
+                let norm_to_svg = shift * affine * Affine::scale_non_uniform(pw, ph);
+                let shifted = style
+                    .resolved_geometry(transform.scale)
+                    .transformed(shift * affine);
+                let world_stroke = if style.stroke_align != StrokeAlign::Center
+                    && style.stroke_width > 0.0
+                    && style.stroke.is_visible()
+                {
+                    style
+                        .resolved_stroke_geometry(transform.scale)
+                        .map(|g| g.transformed(shift * affine))
+                } else {
+                    None
+                };
+                let d = shifted.to_svg_d();
+                if d.is_empty() && world_stroke.is_none() {
+                    continue;
+                }
+                let fill_bounds = shifted
+                    .tight_bounds()
+                    .or_else(|| shifted.control_bounds())
+                    .unwrap_or_else(|| duckx_geom::Rect::new(0.0, 0.0, w, h));
+                let fill_rule = match shifted.fill_rule {
+                    FillRule::EvenOdd => "evenodd",
+                    FillRule::NonZero => "nonzero",
+                };
+                let (fill_attr, fill_opacity) = match style.fill.as_ref() {
+                    Some(paint) => resolve_svg_paint(
+                        paint,
+                        norm_to_svg,
+                        fill_bounds,
+                        defs,
+                        next_grad_id,
+                    ),
+                    None => ("#4c8dff".to_string(), None),
+                };
+
+                if let Some(ws_shifted) = world_stroke {
+                    if !d.is_empty() && fill_attr != "none" {
+                        let _ = write!(
+                            body,
+                            r#"{indent}<path d="{d}" fill="{fill_attr}" fill-rule="{fill_rule}""#
+                        );
+                        if let Some(op) = fill_opacity
+                            && op < 0.999
+                        {
+                            let _ = write!(body, r#" fill-opacity="{op:.4}""#);
+                        }
+                        body.push_str("/>\n");
+                    }
+                    let stroke_d = ws_shifted.to_svg_d();
+                    if !stroke_d.is_empty() {
+                        let stroke_bounds = ws_shifted
+                            .tight_bounds()
+                            .or_else(|| ws_shifted.control_bounds())
+                            .unwrap_or(fill_bounds);
+                        let (stroke_attr, stroke_opacity) = resolve_svg_paint(
+                            &style.stroke,
+                            norm_to_svg,
+                            stroke_bounds,
+                            defs,
+                            next_grad_id,
+                        );
+                        if stroke_attr != "none" {
+                            let stroke_fill_rule = match ws_shifted.fill_rule {
+                                FillRule::EvenOdd => "evenodd",
+                                FillRule::NonZero => "nonzero",
+                            };
+                            let _ = write!(
+                                body,
+                                r#"{indent}<path d="{stroke_d}" fill="{stroke_attr}" fill-rule="{stroke_fill_rule}""#
+                            );
+                            if let Some(op) = stroke_opacity
+                                && op < 0.999
+                            {
+                                let _ = write!(body, r#" fill-opacity="{op:.4}""#);
+                            }
+                            body.push_str("/>\n");
+                        }
+                    }
+                    continue;
+                }
+
+                let _ = write!(
+                    body,
+                    r#"{indent}<path d="{d}" fill="{fill_attr}" fill-rule="{fill_rule}""#
+                );
+                if let Some(op) = fill_opacity
+                    && op < 0.999
+                {
+                    let _ = write!(body, r#" fill-opacity="{op:.4}""#);
+                }
+                if style.stroke_width > 0.0 && style.stroke.is_visible() {
+                    let stroke_bounds = fill_bounds.inflate(
+                        f64::from(style.stroke_width * 0.5),
+                        f64::from(style.stroke_width * 0.5),
+                    );
+                    let (stroke_attr, stroke_opacity) = resolve_svg_paint(
+                        &style.stroke,
+                        norm_to_svg,
+                        stroke_bounds,
+                        defs,
+                        next_grad_id,
+                    );
+                    if stroke_attr != "none" {
+                        let cap = match style.stroke_cap {
+                            StrokeCap::Butt => "butt",
+                            StrokeCap::Round => "round",
+                            StrokeCap::Square => "square",
+                        };
+                        let join = match style.stroke_join {
+                            StrokeJoin::Miter => "miter",
+                            StrokeJoin::Round => "round",
+                            StrokeJoin::Bevel => "bevel",
+                        };
+                        let _ = write!(
+                            body,
+                            r#" stroke="{stroke_attr}" stroke-width="{:.4}" stroke-linecap="{cap}" stroke-linejoin="{join}""#,
+                            style.stroke_width
+                        );
+                        if let Some(op) = stroke_opacity
+                            && op < 0.999
+                        {
+                            let _ = write!(body, r#" stroke-opacity="{op:.4}""#);
+                        }
+                        if style.border_dashed {
+                            let _ = write!(
+                                body,
+                                r#" stroke-dasharray="{:.4} {:.4}""#,
+                                style.border_dash_length, style.border_dash_gap
+                            );
+                        }
+                    }
+                }
+                body.push_str("/>\n");
+            }
+        }
+    }
+}
+
+fn svg_export_nodes_to_svg(
+    nodes: &[SvgExportNode],
     padding: f32,
     background: Option<Rgba>,
 ) -> SvgExportOutput {
-    let mut world_geoms: Vec<(PathData, Option<PathData>, Affine, &VectorPath)> =
-        Vec::with_capacity(items.len());
-    let mut bounds: Option<duckx_geom::Rect> = None;
-
-    for (path, transform) in items {
-        let affine = transform.to_affine(path.size());
-        let (pw, ph) = paint_box_size(path.size());
-        let norm_to_world = affine * Affine::scale_non_uniform(pw, ph);
-        let world = path.resolved_geometry(transform.scale).transformed(affine);
-        if let Some(mut b) = world.tight_bounds().or_else(|| world.control_bounds()) {
-            if path.stroke_align == StrokeAlign::Center
-                && path.stroke_width > 0.0
-                && path.stroke.is_visible()
-            {
-                let inflate = f64::from(path.stroke_width * 0.5);
-                b = b.inflate(inflate, inflate);
-            }
-            bounds = Some(match bounds {
-                Some(acc) => acc.union(b),
-                None => b,
-            });
-        }
-        let world_stroke = if path.stroke_align != StrokeAlign::Center
-            && path.stroke_width > 0.0
-            && path.stroke.is_visible()
-        {
-            path.resolved_stroke_geometry(transform.scale)
-                .map(|g| g.transformed(affine))
-        } else {
-            None
-        };
-        if let Some(ws) = &world_stroke
-            && let Some(b) = ws.tight_bounds().or_else(|| ws.control_bounds())
-        {
-            bounds = Some(match bounds {
-                Some(acc) => acc.union(b),
-                None => b,
-            });
-        }
-        world_geoms.push((world, world_stroke, norm_to_world, path));
-    }
-
+    let bounds = svg_export_nodes_bounds(nodes);
     let pad = f64::from(if padding.is_finite() {
         padding.max(0.0)
     } else {
@@ -1274,6 +1533,7 @@ fn vector_paths_to_svg_with_options(
 
     let mut defs = String::new();
     let mut next_grad_id: usize = 1;
+    let mut next_clip_id: usize = 1;
     let mut body = String::new();
 
     if let Some(bg) = background
@@ -1294,128 +1554,17 @@ fn vector_paths_to_svg_with_options(
         }
     }
 
-    for (world, world_stroke, norm_to_world, style) in world_geoms {
-        let shifted = world.transformed(shift);
-        let d = shifted.to_svg_d();
-        if d.is_empty() && world_stroke.is_none() {
-            continue;
-        }
-        let norm_to_svg = shift * norm_to_world;
-        let fill_bounds = shifted
-            .tight_bounds()
-            .or_else(|| shifted.control_bounds())
-            .unwrap_or_else(|| duckx_geom::Rect::new(0.0, 0.0, w, h));
-        let fill_rule = match shifted.fill_rule {
-            FillRule::EvenOdd => "evenodd",
-            FillRule::NonZero => "nonzero",
-        };
-        let (fill_attr, fill_opacity) = match style.fill.as_ref() {
-            Some(paint) => {
-                resolve_svg_paint(paint, norm_to_svg, fill_bounds, &mut defs, &mut next_grad_id)
-            }
-            None => ("#4c8dff".to_string(), None),
-        };
-
-        if let Some(ws) = world_stroke {
-            if !d.is_empty() && fill_attr != "none" {
-                let _ = write!(
-                    body,
-                    r#"  <path d="{d}" fill="{fill_attr}" fill-rule="{fill_rule}""#
-                );
-                if let Some(op) = fill_opacity
-                    && op < 0.999
-                {
-                    let _ = write!(body, r#" fill-opacity="{op:.4}""#);
-                }
-                body.push_str("/>\n");
-            }
-            let ws_shifted = ws.transformed(shift);
-            let stroke_d = ws_shifted.to_svg_d();
-            if !stroke_d.is_empty() {
-                let stroke_bounds = ws_shifted
-                    .tight_bounds()
-                    .or_else(|| ws_shifted.control_bounds())
-                    .unwrap_or(fill_bounds);
-                let (stroke_attr, stroke_opacity) = resolve_svg_paint(
-                    &style.stroke,
-                    norm_to_svg,
-                    stroke_bounds,
-                    &mut defs,
-                    &mut next_grad_id,
-                );
-                if stroke_attr != "none" {
-                    let stroke_fill_rule = match ws_shifted.fill_rule {
-                        FillRule::EvenOdd => "evenodd",
-                        FillRule::NonZero => "nonzero",
-                    };
-                    let _ = write!(
-                        body,
-                        r#"  <path d="{stroke_d}" fill="{stroke_attr}" fill-rule="{stroke_fill_rule}""#
-                    );
-                    if let Some(op) = stroke_opacity
-                        && op < 0.999
-                    {
-                        let _ = write!(body, r#" fill-opacity="{op:.4}""#);
-                    }
-                    body.push_str("/>\n");
-                }
-            }
-            continue;
-        }
-
-        let _ = write!(
-            body,
-            r#"  <path d="{d}" fill="{fill_attr}" fill-rule="{fill_rule}""#
-        );
-        if let Some(op) = fill_opacity
-            && op < 0.999
-        {
-            let _ = write!(body, r#" fill-opacity="{op:.4}""#);
-        }
-        if style.stroke_width > 0.0 && style.stroke.is_visible() {
-            let stroke_bounds = fill_bounds.inflate(
-                f64::from(style.stroke_width * 0.5),
-                f64::from(style.stroke_width * 0.5),
-            );
-            let (stroke_attr, stroke_opacity) = resolve_svg_paint(
-                &style.stroke,
-                norm_to_svg,
-                stroke_bounds,
-                &mut defs,
-                &mut next_grad_id,
-            );
-            if stroke_attr != "none" {
-                let cap = match style.stroke_cap {
-                    StrokeCap::Butt => "butt",
-                    StrokeCap::Round => "round",
-                    StrokeCap::Square => "square",
-                };
-                let join = match style.stroke_join {
-                    StrokeJoin::Miter => "miter",
-                    StrokeJoin::Round => "round",
-                    StrokeJoin::Bevel => "bevel",
-                };
-                let _ = write!(
-                    body,
-                    r#" stroke="{stroke_attr}" stroke-width="{:.4}" stroke-linecap="{cap}" stroke-linejoin="{join}""#,
-                    style.stroke_width
-                );
-                if let Some(op) = stroke_opacity
-                    && op < 0.999
-                {
-                    let _ = write!(body, r#" stroke-opacity="{op:.4}""#);
-                }
-                if style.border_dashed {
-                    let _ = write!(
-                        body,
-                        r#" stroke-dasharray="{:.4} {:.4}""#,
-                        style.border_dash_length, style.border_dash_gap
-                    );
-                }
-            }
-        }
-        body.push_str("/>\n");
-    }
+    write_svg_export_nodes(
+        nodes,
+        shift,
+        w,
+        h,
+        &mut defs,
+        &mut body,
+        &mut next_grad_id,
+        &mut next_clip_id,
+        "  ",
+    );
 
     let mut svg = String::new();
     let _ = writeln!(
@@ -1434,6 +1583,18 @@ fn vector_paths_to_svg_with_options(
         width: w as f32,
         height: h as f32,
     }
+}
+
+fn vector_paths_to_svg_with_options(
+    items: &[(VectorPath, Transform2D)],
+    padding: f32,
+    background: Option<Rgba>,
+) -> SvgExportOutput {
+    let nodes: Vec<SvgExportNode> = items
+        .iter()
+        .map(|(p, tf)| SvgExportNode::Path(p.clone(), *tf))
+        .collect();
+    svg_export_nodes_to_svg(&nodes, padding, background)
 }
 
 /// Exports the document as SVG in paint order: frames, flow curves, other objects, then pointer pins.
@@ -2116,5 +2277,55 @@ mod tests {
         let f_right = (30 * 200 + 191) * 4;
         assert!(bgra[f_left + 2] > 200, "freeform left via resvg");
         assert!(bgra[f_right] > 200, "freeform right via resvg");
+    }
+
+    #[test]
+    fn export_document_objects_to_svg_emits_clip_path_for_clip_group() {
+        use duckx_core::{AddObject, MakeClippingMask, NewObject, OpResult, Session};
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let mut big = VectorPath::rectangle(120.0, 120.0, 0.0);
+        big.fill = Some(Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0)));
+        big.stroke_width = 0.0;
+        let OpResult::Done(content) = session.exec(AddObject {
+            name: "BigRed".into(),
+            object: NewObject::Path(big),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add content");
+        };
+        let mut mask_shape = VectorPath::ellipse(80.0, 80.0);
+        mask_shape.fill = Some(Paint::Solid(Rgba::new(0.0, 1.0, 0.0, 1.0)));
+        mask_shape.stroke_width = 0.0;
+        let OpResult::Done(mask) = session.exec(AddObject {
+            name: "CircleMask".into(),
+            object: NewObject::Path(mask_shape),
+            transform: Transform2D {
+                translation: Vec2::new(20.0, 20.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add mask");
+        };
+        let OpResult::Done(clip) = session.exec(MakeClippingMask {
+            ids: vec![content, mask],
+        }) else {
+            panic!("make clip");
+        };
+
+        let out = export_document_objects_to_svg(session.document(), &[clip], 0.0, None)
+            .expect("svg export clip group");
+        assert!(out.svg.contains("<clipPath id=\"clip-1\">"), "{}", out.svg);
+        assert!(
+            out.svg.contains("clip-path=\"url(#clip-1)\""),
+            "{}",
+            out.svg
+        );
+        // Mask green fill must NOT be emitted as a painted shape outside <clipPath>.
+        assert!(!out.svg.contains("#00ff00"), "{}", out.svg);
+        assert!((out.width - 80.0).abs() < 0.5, "got width={}", out.width);
+        assert!((out.height - 80.0).abs() < 0.5, "got height={}", out.height);
     }
 }

@@ -406,6 +406,29 @@ fn expand_paths_into(
     }
 }
 
+/// Returns `true` when `group_id` is a `Group` with at least 2 direct children
+/// composed solely of vector illustration objects (`Path`, `Draw`, `Line`, `Svg`)
+/// or nested vector illustration groups.
+pub fn is_vector_illustration_group(document: &Document, group_id: ObjectId) -> bool {
+    if !matches!(document.object_payload_ref(group_id), Some(crate::data::Payload::Group(_))) {
+        return false;
+    }
+    let children = document.children(group_id);
+    if children.len() < 2 {
+        return false;
+    }
+    children.iter().all(|&cid| match document.object_payload_ref(cid) {
+        Some(
+            crate::data::Payload::Path(_)
+            | crate::data::Payload::Draw(_)
+            | crate::data::Payload::Line(_)
+            | crate::data::Payload::Svg(_),
+        ) => true,
+        Some(crate::data::Payload::Group(_)) => is_vector_illustration_group(document, cid),
+        _ => false,
+    })
+}
+
 /// Union of tight AABBs for `ids`. Returns `None` when empty or any id is missing bounds.
 pub fn union_tight_aabb(document: &Document, ids: &[ObjectId]) -> Option<Aabb> {
     let mut union: Option<Aabb> = None;
@@ -422,8 +445,15 @@ pub fn union_tight_aabb(document: &Document, ids: &[ObjectId]) -> Option<Aabb> {
     union
 }
 
-/// Tight bounds for a group (union of descendants) or any other object.
+/// Tight bounds for a group (visible mask bounds for a Clip Group, union of descendants
+/// for a regular group) or any other object.
 pub fn group_tight_aabb(document: &Document, id: ObjectId) -> Option<Aabb> {
+    if is_clip_group(document, id)
+        && let Some(mask_id) = clip_mask_id(document, id)
+        && let Some(mask_aabb) = document.object_tight_aabb(mask_id)
+    {
+        return Some(mask_aabb);
+    }
     if is_group(document, id) {
         let members = group_members(document, id);
         if members.is_empty() {

@@ -1335,6 +1335,7 @@ enum StyleValue {
     },
     FreeformGradient {
         points: Vec<([i32; 2], [i32; 4], i32)>,
+        falloff: i32,
         transform: Option<[i32; 6]>,
     },
     F32(i32),
@@ -1415,6 +1416,7 @@ fn q_paint(paint: &Paint) -> StyleValue {
                     )
                 })
                 .collect(),
+            falloff: q_f32(g.falloff),
             transform: g.transform.map(|t| t.map(q_f32)),
         },
     }

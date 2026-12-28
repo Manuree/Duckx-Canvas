@@ -1789,6 +1789,7 @@ impl Editor {
         }
         self.nodes.pump_scheduled = true;
         cx.spawn_in(window, async move |this, async_cx| {
+            let mut last_heartbeat = Instant::now();
             loop {
                 async_cx
                     .background_executor()
@@ -1807,7 +1808,13 @@ impl Editor {
                                 .sinks
                                 .values()
                                 .any(SinkRuntimeState::has_active_job);
-                        cx.notify();
+                        let has_events = this.nodes.engine.has_pending_events();
+                        let heartbeat_due =
+                            last_heartbeat.elapsed() >= Duration::from_millis(120);
+                        if has_events || !active || heartbeat_due {
+                            cx.notify();
+                            last_heartbeat = Instant::now();
+                        }
                         if !active {
                             this.nodes.pump_scheduled = false;
                         }

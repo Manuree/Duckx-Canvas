@@ -15,9 +15,7 @@ use duckx_core::{
 };
 
 use crate::decode::DecodedImage;
-use crate::masked_image::{
-    BakedMaskedImage, Coverage, FitMode, MaskShape, MaskedImageOptions, rasterize_masked_image,
-};
+use crate::masked_image::BakedMaskedImage;
 use crate::multichannel::decode_image_bytes;
 use crate::rasterize::{
     ComicRasterSource, RasterCompositeOptions, RasterFormat, RasterItem, RasterItemKind,
@@ -297,24 +295,6 @@ pub fn clipped_image_raster_item(
             opacity: duckx_core::Image::clamp_opacity(image.opacity),
         },
     }
-}
-
-fn resolve_decoded_image(
-    document: &Document,
-    asset: AssetId,
-    decoded_lookup: &dyn Fn(AssetId) -> Option<DecodedImage>,
-    local_cache: &mut HashMap<AssetId, DecodedImage>,
-) -> Option<DecodedImage> {
-    if let Some(hit) = local_cache.get(&asset) {
-        return Some(hit.clone());
-    }
-    if let Some(hit) = decoded_lookup(asset) {
-        return Some(hit);
-    }
-    let bytes = document.asset_bytes(asset)?;
-    let decoded = decode_image_bytes(&bytes).ok()?;
-    local_cache.insert(asset, decoded.clone());
-    Some(decoded)
 }
 
 fn card_or_frame_raster_item(
@@ -608,112 +588,6 @@ fn raster_item_kind_for_payload(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_clip_content_member(
-    document: &Document,
-    member_id: ObjectId,
-    mask_affine: duckx_geom::Affine,
-    mask_geom: &duckx_core::PathData,
-    fallback_fill: Rgba,
-    default_font_family: &str,
-    decoded_lookup: &dyn Fn(AssetId) -> Option<DecodedImage>,
-    local_cache: &mut HashMap<AssetId, DecodedImage>,
-    items: &mut Vec<RasterItem>,
-    has_text: &mut bool,
-    visited: &mut HashSet<ObjectId>,
-) -> Result<(), String> {
-    let Some(content_obj) = document.object(member_id) else {
-        return Ok(());
-    };
-    let Some(payload) = document.object_payload(member_id) else {
-        return Ok(());
-    };
-    if let Payload::Group(_) = &payload {
-        if !visited.insert(member_id) {
-            return Ok(());
-        }
-        if is_clip_group(document, member_id) {
-            push_clip_group_raster_items(
-                document,
-                member_id,
-                fallback_fill,
-                default_font_family,
-                decoded_lookup,
-                local_cache,
-                items,
-                has_text,
-            )?;
-            return Ok(());
-        }
-        for child_id in group_members(document, member_id) {
-            push_clip_content_member(
-                document,
-                child_id,
-                mask_affine,
-                mask_geom,
-                fallback_fill,
-                default_font_family,
-                decoded_lookup,
-                local_cache,
-                items,
-                has_text,
-                visited,
-            )?;
-        }
-        return Ok(());
-    }
-    if let Payload::Image(image) = &payload {
-        let Some(decoded) =
-            resolve_decoded_image(document, image.asset, decoded_lookup, local_cache)
-        else {
-            return Err("Rasterize failed: could not decode clipped image".into());
-        };
-        let image_size = Vec2::new(image.width, image.height);
-        let image_affine = content_obj.transform().to_affine(image_size);
-        let mask_to_local = image_affine.inverse() * mask_affine;
-        let mask = MaskShape::Path(mask_geom.clone());
-        let Some(baked) = rasterize_masked_image(&MaskedImageOptions {
-            source_rgba: &decoded.rgba,
-            src_w: decoded.width,
-            src_h: decoded.height,
-            mask: &mask,
-            fit: FitMode::Stretch,
-            coverage: Coverage::AntiAliased,
-            content_offset: (0.0, 0.0),
-            content_scale: 1.0,
-            rotation_radians: content_obj.transform().rotation,
-            pivot: (image.width * 0.5, image.height * 0.5),
-            max_dim: 4096.0,
-            mask_to_local: Some(mask_to_local),
-            content_bounds: Some((0.0, 0.0, image.width, image.height)),
-        }) else {
-            return Err("Rasterize failed: could not bake clipped image".into());
-        };
-        items.push(clipped_image_raster_item(
-            content_obj.transform(),
-            image,
-            &baked,
-        ));
-        return Ok(());
-    }
-    if let Some(kind) = raster_item_kind_for_payload(
-        document,
-        &payload,
-        fallback_fill,
-        default_font_family,
-        decoded_lookup,
-        local_cache,
-        has_text,
-        false,
-    )? {
-        items.push(RasterItem {
-            transform: content_obj.transform(),
-            kind,
-        });
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
 fn push_clip_group_raster_items(
     document: &Document,
     group_id: ObjectId,
@@ -735,25 +609,72 @@ fn push_clip_group_raster_items(
     };
     let mask_size = mask_path.size();
     let mask_affine = mask_obj.transform().to_affine(mask_size);
-    let mask_geom = mask_path
+    let world_mask = mask_path
         .resolved_geometry(mask_obj.transform().scale)
-        .into_owned();
+        .transformed(mask_affine);
     let mut visited = HashSet::from([group_id]);
+    let mut child_items = Vec::new();
 
     for content_id in clip_content_ids(document, group_id) {
-        push_clip_content_member(
+        let Some(content_obj) = document.object(content_id) else {
+            continue;
+        };
+        let Some(payload) = document.object_payload(content_id) else {
+            continue;
+        };
+        if matches!(&payload, Payload::Group(group) if group.clip) {
+            push_clip_group_raster_items(
+                document,
+                content_id,
+                fallback_fill,
+                default_font_family,
+                decoded_lookup,
+                local_cache,
+                &mut child_items,
+                has_text,
+            )?;
+            continue;
+        }
+        if matches!(&payload, Payload::Group(_)) {
+            push_group_raster_items(
+                document,
+                content_id,
+                fallback_fill,
+                default_font_family,
+                decoded_lookup,
+                local_cache,
+                &mut child_items,
+                has_text,
+                &mut visited,
+                false,
+            )?;
+            continue;
+        }
+        if let Some(kind) = raster_item_kind_for_payload(
             document,
-            content_id,
-            mask_affine,
-            &mask_geom,
+            &payload,
             fallback_fill,
             default_font_family,
             decoded_lookup,
             local_cache,
-            items,
             has_text,
-            &mut visited,
-        )?;
+            false,
+        )? {
+            child_items.push(RasterItem {
+                transform: content_obj.transform(),
+                kind,
+            });
+        }
+    }
+
+    if !child_items.is_empty() {
+        items.push(RasterItem {
+            transform: Transform2D::IDENTITY,
+            kind: RasterItemKind::ClipGroup {
+                mask_path: world_mask,
+                items: child_items,
+            },
+        });
     }
     Ok(())
 }
@@ -1019,13 +940,15 @@ fn append_internal_flow_ids(document: &Document, resolved: &mut Vec<ObjectId>) {
     }
 }
 
-/// Resolves `ids` (or all top-level exportable objects when `ids` is empty) and
-/// composites them synchronously into encoded image bytes.
-pub fn rasterize_document_objects(
+/// Collects [`RasterItem`]s for `rasterize_document_objects` so callers (such as the
+/// Live AI Bridge) can snapshot on the UI thread and run [`rasterize_items_with_options`]
+/// on a background thread without blocking UI frames.
+pub fn collect_document_raster_items_for_export(
     document: &Document,
     target_ids: &[ObjectId],
     options: &DocumentRasterOptions<'_>,
-) -> Result<RasterOutput, String> {
+    decoded_lookup: impl Fn(AssetId) -> Option<DecodedImage>,
+) -> Result<CollectedRasterItems, String> {
     let raw_ids: Vec<ObjectId> = if target_ids.is_empty() {
         document.stack_order()
     } else {
@@ -1049,11 +972,22 @@ pub fn rasterize_document_objects(
         options.fallback_fill,
         options.default_font_family,
         options.include_cards_and_frames,
-        |_| None,
+        decoded_lookup,
     )?;
     if collected.items.is_empty() {
         return Err("No rasterizable items produced".to_string());
     }
+    Ok(collected)
+}
+
+/// Resolves `ids` (or all top-level exportable objects when `ids` is empty) and
+/// composites them synchronously into encoded image bytes.
+pub fn rasterize_document_objects(
+    document: &Document,
+    target_ids: &[ObjectId],
+    options: &DocumentRasterOptions<'_>,
+) -> Result<RasterOutput, String> {
+    let collected = collect_document_raster_items_for_export(document, target_ids, options, |_| None)?;
     let fonts = if collected.has_text {
         options.extra_fonts
     } else {
@@ -1559,5 +1493,71 @@ mod tests {
             .any(|p| p[2] > 200 && p[0] < 80 && p[1] < 80);
         assert!(has_red_flow, "internal red flow should be rendered in group export");
         assert!(!has_blue_flow, "external blue flow should not be rendered in group export");
+    }
+
+    #[test]
+    fn clip_group_clips_vector_path_content_in_raster_export() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let mut big = VectorPath::rectangle(120.0, 120.0, 0.0);
+        big.fill = Some(duckx_core::Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0)));
+        big.stroke_width = 0.0;
+        let OpResult::Done(content) = session.exec(AddObject {
+            name: "BigRed".into(),
+            object: NewObject::Path(big),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add content");
+        };
+        let mut circle = VectorPath::ellipse(80.0, 80.0);
+        circle.fill = None;
+        circle.stroke_width = 0.0;
+        let OpResult::Done(mask) = session.exec(AddObject {
+            name: "CircleMask".into(),
+            object: NewObject::Path(circle),
+            transform: Transform2D {
+                translation: Vec2::new(20.0, 20.0),
+                ..Transform2D::IDENTITY
+            },
+            parent: None,
+        }) else {
+            panic!("add mask");
+        };
+        let OpResult::Done(clip) = session.exec(MakeClippingMask {
+            ids: vec![content, mask],
+        }) else {
+            panic!("make clip");
+        };
+
+        let out = rasterize_document_objects(
+            session.document(),
+            &[clip],
+            &DocumentRasterOptions {
+                scale: Some(1.0),
+                padding: 0.0,
+                background: Some(Rgba::new(1.0, 1.0, 1.0, 1.0)),
+                ..DocumentRasterOptions::default()
+            },
+        )
+        .expect("rasterize clip group");
+        assert!(
+            out.pixel_width <= 84 && out.pixel_height <= 84,
+            "bounds should match mask 80x80, got {}x{}",
+            out.pixel_width,
+            out.pixel_height
+        );
+        let img = image::load_from_memory(&out.encoded_bytes)
+            .unwrap()
+            .to_rgba8();
+        let center = img.get_pixel(img.width() / 2, img.height() / 2).0;
+        let corner = img.get_pixel(1, 1).0;
+        assert!(
+            center[0] > 200 && center[1] < 40 && center[2] < 40,
+            "center inside circle mask should be red, got {center:?}"
+        );
+        assert!(
+            corner[0] > 240 && corner[1] > 240 && corner[2] > 240,
+            "corner outside circle mask should remain white, got {corner:?}"
+        );
     }
 }

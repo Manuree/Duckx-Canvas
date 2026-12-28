@@ -79,32 +79,47 @@ pub fn send_live_request(
     }
 }
 
-/// CLI handler for `duckx-cli live <list|ping|context|flush> [--target <id|file>] [--text] [--json]`.
+/// CLI handler for
+/// `duckx-cli live <list|ping|context|flush|undo|redo|checkpoint|rollback|list-checkpoints|save> [...] [--target <id|file>] [--text] [--json]`.
 pub(crate) fn cmd_live(args: &[String]) -> Result<String, CliError> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { &[] } else { &args[1..] };
 
     let mut target: Option<String> = None;
+    let mut positional: Option<String> = None;
+    let mut out_path: Option<String> = None;
     let mut as_json = false;
     let mut as_text = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
-            "--target" | "-t" => {
+            "--target" | "-t" | "--live-target" => {
                 i += 1;
                 let v = rest
                     .get(i)
                     .ok_or_else(|| CliError::usage("Missing value after `--target`"))?;
                 target = Some(v.clone());
             }
+            "--out" | "-o" => {
+                i += 1;
+                let v = rest
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--out`"))?;
+                out_path = Some(v.clone());
+            }
             "--text" => as_text = true,
             "--json" => as_json = true,
+            "--help" | "-h" => {
+                return Ok(crate::subcommand_usage("live")
+                    .expect("live usage")
+                    .to_string());
+            }
             arg if arg.starts_with('-') => {
                 return Err(CliError::usage(format!("Unknown flag `{arg}` for `live`")));
             }
             arg => {
-                if target.is_none() {
-                    target = Some(arg.to_string());
+                if positional.is_none() {
+                    positional = Some(arg.to_string());
                 } else {
                     return Err(CliError::usage(format!(
                         "Unexpected extra argument `{arg}` for `live`"
@@ -114,6 +129,8 @@ pub(crate) fn cmd_live(args: &[String]) -> Result<String, CliError> {
         }
         i += 1;
     }
+
+    let inst_target = || target.as_deref().or(positional.as_deref());
 
     match sub {
         "list" => {
@@ -150,7 +167,7 @@ pub(crate) fn cmd_live(args: &[String]) -> Result<String, CliError> {
             }
         }
         "ping" => {
-            let inst = resolve_live_instance(target.as_deref()).map_err(CliError::not_found)?;
+            let inst = resolve_live_instance(inst_target()).map_err(CliError::not_found)?;
             let data = send_live_request(&inst, LiveRequest::Ping)?;
             if as_json {
                 serde_json::to_string_pretty(&data).map_err(|e| CliError::parse(e.to_string()))
@@ -163,7 +180,7 @@ pub(crate) fn cmd_live(args: &[String]) -> Result<String, CliError> {
             }
         }
         "context" => {
-            let inst = resolve_live_instance(target.as_deref()).map_err(CliError::not_found)?;
+            let inst = resolve_live_instance(inst_target()).map_err(CliError::not_found)?;
             if as_text && !as_json {
                 let data = send_live_request(
                     &inst,
@@ -194,7 +211,7 @@ pub(crate) fn cmd_live(args: &[String]) -> Result<String, CliError> {
             }
         }
         "flush" => {
-            let inst = resolve_live_instance(target.as_deref()).map_err(CliError::not_found)?;
+            let inst = resolve_live_instance(inst_target()).map_err(CliError::not_found)?;
             let data = send_live_request(&inst, LiveRequest::Flush)?;
             if as_json {
                 serde_json::to_string_pretty(&data).map_err(|e| CliError::parse(e.to_string()))
@@ -202,8 +219,60 @@ pub(crate) fn cmd_live(args: &[String]) -> Result<String, CliError> {
                 Ok(format!("flushed playback on {}", inst.instance_id))
             }
         }
+        "undo" | "redo" | "list-checkpoints" | "list_checkpoints" => {
+            let inst = resolve_live_instance(inst_target()).map_err(CliError::not_found)?;
+            let action = if sub == "list-checkpoints" {
+                "list_checkpoints"
+            } else {
+                sub
+            };
+            let data = send_live_request(
+                &inst,
+                LiveRequest::Tx {
+                    action: action.to_string(),
+                    tag: None,
+                },
+            )?;
+            if as_json {
+                serde_json::to_string_pretty(&data).map_err(|e| CliError::parse(e.to_string()))
+            } else {
+                Ok(format!("{action} on {}: {data}", inst.instance_id))
+            }
+        }
+        "checkpoint" | "rollback" => {
+            let tag = positional
+                .clone()
+                .ok_or_else(|| CliError::usage(format!("Missing <tag> for `live {sub}`")))?;
+            let inst = resolve_live_instance(target.as_deref()).map_err(CliError::not_found)?;
+            let data = send_live_request(
+                &inst,
+                LiveRequest::Tx {
+                    action: sub.to_string(),
+                    tag: Some(tag.clone()),
+                },
+            )?;
+            if as_json {
+                serde_json::to_string_pretty(&data).map_err(|e| CliError::parse(e.to_string()))
+            } else {
+                Ok(format!("{sub} `{tag}` on {}: {data}", inst.instance_id))
+            }
+        }
+        "save" => {
+            let inst = resolve_live_instance(target.as_deref()).map_err(CliError::not_found)?;
+            let path = out_path.or(positional);
+            let data = send_live_request(&inst, LiveRequest::Save { path })?;
+            if as_json {
+                serde_json::to_string_pretty(&data).map_err(|e| CliError::parse(e.to_string()))
+            } else {
+                let saved = data
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(saved)");
+                Ok(format!("saved {} to {saved}", inst.instance_id))
+            }
+        }
         other => Err(CliError::usage(format!(
-            "Unknown `live` subcommand `{other}` (expected list, ping, context, flush)"
+            "Unknown `live` subcommand `{other}` (expected list, ping, context, flush, undo, redo, checkpoint, rollback, list-checkpoints, save)"
         ))),
     }
 }

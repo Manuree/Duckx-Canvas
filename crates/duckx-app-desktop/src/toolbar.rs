@@ -5526,7 +5526,7 @@ pub(crate) fn core_paint_to_ui_fill(paint: &duckx_core::Paint) -> ColorFill {
                         .with_spread(p.spread)
                 })
                 .collect();
-            ColorFill::FreeformGradient(UiFreeformGradient::new(points))
+            ColorFill::FreeformGradient(UiFreeformGradient::new(points).with_falloff(g.falloff))
         }
     }
 }
@@ -5650,6 +5650,7 @@ pub(crate) fn ui_fill_to_core_paint(
             duckx_core::Paint::Freeform(
                 duckx_core::FreeformGradient {
                     points,
+                    falloff: g.falloff,
                     transform: prev
                         .and_then(duckx_core::Paint::as_freeform)
                         .and_then(|p| p.transform),

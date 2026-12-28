@@ -484,6 +484,9 @@ impl Editor {
 
         // 3. Connected socket chips on non-node canvas objects (e.g. source-only Image objects).
         for (obj_id, _) in doc.iter_objects() {
+            if !self.themes.show_node_wires {
+                break;
+            }
             if !in_isolation_scope(obj_id) {
                 continue;
             }

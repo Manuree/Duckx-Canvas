@@ -1104,10 +1104,28 @@ impl FreeformPoint {
     }
 }
 
+pub const DEFAULT_FREEFORM_FALLOFF: f32 = 2.0;
+pub const MIN_FREEFORM_FALLOFF: f32 = 0.5;
+pub const MAX_FREEFORM_FALLOFF: f32 = 6.0;
+
+fn default_freeform_falloff() -> f32 {
+    DEFAULT_FREEFORM_FALLOFF
+}
+
+fn is_default_freeform_falloff(v: &f32) -> bool {
+    (*v - DEFAULT_FREEFORM_FALLOFF).abs() <= 1e-6
+}
+
 /// Scatter-point freeform gradient blended with smooth inverse-distance weighting.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FreeformGradient {
     pub points: Vec<FreeformPoint>,
+    /// IDW falloff exponent (`0.5..=6.0`, default `2.0`). Lower values blend more broadly.
+    #[serde(
+        default = "default_freeform_falloff",
+        skip_serializing_if = "is_default_freeform_falloff"
+    )]
+    pub falloff: f32,
 }
 
 impl FreeformGradient {
@@ -1124,7 +1142,20 @@ impl FreeformGradient {
             let first = pts[0];
             pts.push(FreeformPoint::new([0.75, 0.75], first.color));
         }
-        Self { points: pts }
+        Self {
+            points: pts,
+            falloff: DEFAULT_FREEFORM_FALLOFF,
+        }
+    }
+
+    pub fn with_falloff(&self, falloff: f32) -> Self {
+        let mut next = self.clone();
+        next.falloff = if falloff.is_finite() {
+            falloff.clamp(MIN_FREEFORM_FALLOFF, MAX_FREEFORM_FALLOFF)
+        } else {
+            DEFAULT_FREEFORM_FALLOFF
+        };
+        next
     }
 
     pub fn default_four_corner() -> Self {
@@ -1174,6 +1205,13 @@ impl FreeformGradient {
         if self.points.is_empty() {
             return Color::TRANSPARENT;
         }
+        let falloff = f64::from(
+            if self.falloff.is_finite() {
+                self.falloff.clamp(MIN_FREEFORM_FALLOFF, MAX_FREEFORM_FALLOFF)
+            } else {
+                DEFAULT_FREEFORM_FALLOFF
+            },
+        );
         let mut sum_w = 0.0_f64;
         let mut sum_r = 0.0_f64;
         let mut sum_g = 0.0_f64;
@@ -1185,7 +1223,11 @@ impl FreeformGradient {
             let s = f64::from(pt.spread.clamp(0.1, 4.0));
             let d2 = (dx * dx + dy * dy) / (s * s);
             let t = d2 + 1e-4;
-            let w = 1.0 / (t * t);
+            let w = if (falloff - 2.0).abs() <= 1e-6 {
+                1.0 / (t * t)
+            } else {
+                t.powf(-falloff)
+            };
             let a = f64::from(pt.color.a.clamp(0.0, 1.0));
             sum_w += w;
             sum_r += w * f64::from(pt.color.r) * a;
@@ -1727,5 +1769,19 @@ mod tests {
         let (ff3, _) = ff2.remove_point(idx);
         assert_eq!(ff3.points.len(), 4);
         assert!(ColorFill::FreeformGradient(ff3).is_freeform());
+
+        // Falloff clamps to valid range and is preserved across point edits.
+        let soft = FreeformGradient::new(vec![
+            FreeformPoint::new([0.1, 0.5], Color::hex(0xff0000)),
+            FreeformPoint::new([0.9, 0.5], Color::hex(0x0000ff)),
+        ])
+        .with_falloff(0.8);
+        assert!((soft.falloff - 0.8).abs() < 1e-5);
+        assert!((soft.with_falloff(99.0).falloff - MAX_FREEFORM_FALLOFF).abs() < 1e-5);
+        assert!((soft.with_falloff(0.01).falloff - MIN_FREEFORM_FALLOFF).abs() < 1e-5);
+        let (soft_added, _) = soft.add_point_auto();
+        assert!((soft_added.falloff - 0.8).abs() < 1e-5);
+        let sharp = soft.with_falloff(4.5);
+        assert!(soft.eval_at(0.25, 0.5).b > sharp.eval_at(0.25, 0.5).b);
     }
 }

@@ -15,14 +15,14 @@ impl Editor {
             .small()
             .selected(show_wires)
             .tooltip(if show_wires {
-                "Node wires shown"
+                "Node wires & sockets shown"
             } else {
-                "Node wires hidden"
+                "Node wires & sockets hidden"
             })
             .tooltip_description(if show_wires {
-                "Hide node system wires"
+                "Hide node system wires and sockets"
             } else {
-                "Show node system wires"
+                "Show node system wires and sockets"
             })
             .on_click(move |_, cx| {
                 view.update(cx, |this, cx| {

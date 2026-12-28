@@ -28,11 +28,13 @@ pub use gpui_duckx_theme as theme;
 pub use gpui_duckx_theme::scale::layout as chrome_layout;
 pub use gpui_duckx_theme::{
     ACCENT_PALETTE, AppConfig, Appearance, CatalogIssue, Color, ColorFill, ColorParseError,
-    ConicGradient, ControlSizes, DEFAULT_CAMERA_SMOOTHNESS, Density, DiamondGradient, Elevation,
+    ConicGradient, ControlSizes, DEFAULT_CAMERA_SMOOTHNESS, DEFAULT_FREEFORM_FALLOFF, Density,
+    DiamondGradient, Elevation,
     FrameRuleInputs, FrameSpec, FrameTier, FrameTokens,
     FrameViolation, FreeformGradient, FreeformPoint, GradientSpread, GradientStop, GridStyle,
     LinearGradient, LoadWarning,
-    MAX_FREEFORM_POINTS, MAX_GRADIENT_STOPS, MIN_FREEFORM_POINTS, MIN_GRADIENT_STOPS,
+    MAX_FREEFORM_FALLOFF, MAX_FREEFORM_POINTS, MAX_GRADIENT_STOPS, MIN_FREEFORM_FALLOFF,
+    MIN_FREEFORM_POINTS, MIN_GRADIENT_STOPS,
     MONO_FONT_FAMILY, Motion, MotionDuration,
     MotionPreference, NodeTokens, RadialGradient, ShadowSpec, SocketColors, SocketStackTokens,
     TOKENS, TextSize, Theme, ThemeCatalog, ThemeEntry, ThemeLoad, ThemeOverride, ThemeOverrides,

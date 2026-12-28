@@ -1313,6 +1313,29 @@ pub trait CustomNodeExecutor: Send + Sync {
     }
 }
 
+/// Opaque cloneable handle to a [`NodeEvalEngine`]'s intermediate node LRU cache.
+///
+/// Allows background Live Bridge `RenderNode` evaluations to reuse warm intermediate
+/// buffers produced by interactive desktop node processing.
+#[derive(Clone)]
+pub struct SharedNodeCache(Arc<Mutex<NodeImageCache>>);
+
+#[derive(Clone)]
+struct NodeEventTx {
+    tx: mpsc::Sender<NodeEvalEvent>,
+    ready: Arc<AtomicBool>,
+}
+
+impl NodeEventTx {
+    fn send(&self, event: NodeEvalEvent) -> Result<(), mpsc::SendError<NodeEvalEvent>> {
+        let res = self.tx.send(event);
+        if res.is_ok() {
+            self.ready.store(true, Ordering::Release);
+        }
+        res
+    }
+}
+
 /// Persistent worker pool and per-node LRU cache for async graph evaluation.
 pub struct NodeEvalEngine {
     next_job_id: u64,
@@ -1320,7 +1343,8 @@ pub struct NodeEvalEngine {
     shared: Arc<(Mutex<QueueState>, Condvar)>,
     cache: Arc<Mutex<NodeImageCache>>,
     custom_executor: Arc<Mutex<Option<Arc<dyn CustomNodeExecutor>>>>,
-    tx: mpsc::Sender<NodeEvalEvent>,
+    tx: NodeEventTx,
+    events_ready: Arc<AtomicBool>,
     rx: Receiver<NodeEvalEvent>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -1334,16 +1358,31 @@ impl Default for NodeEvalEngine {
 impl NodeEvalEngine {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
+        let events_ready = Arc::new(AtomicBool::new(false));
         Self {
             next_job_id: 0,
             active_cancels: HashMap::new(),
             shared: Arc::new((Mutex::new(QueueState::default()), Condvar::new())),
             cache: Arc::new(Mutex::new(NodeImageCache::default())),
             custom_executor: Arc::new(Mutex::new(None)),
-            tx,
+            tx: NodeEventTx {
+                tx,
+                ready: Arc::clone(&events_ready),
+            },
+            events_ready,
             rx,
             workers: Vec::new(),
         }
+    }
+
+    /// Returns a cloneable handle to the engine's intermediate node image cache.
+    pub fn shared_cache(&self) -> SharedNodeCache {
+        SharedNodeCache(Arc::clone(&self.cache))
+    }
+
+    /// Lock-free hint indicating at least one worker event is waiting to be drained by [`Self::poll`].
+    pub fn has_pending_events(&self) -> bool {
+        self.events_ready.load(Ordering::Acquire)
     }
 
     /// Registers or clears the executor used to evaluate [`NodeParams::Custom`] nodes.
@@ -1492,6 +1531,7 @@ impl NodeEvalEngine {
 
     /// Drains all pending worker events. Safe to call every UI frame.
     pub fn poll(&mut self) -> Vec<NodeEvalEvent> {
+        self.events_ready.store(false, Ordering::Release);
         let mut out = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
             match &ev {
@@ -1546,7 +1586,7 @@ fn worker_loop(
     shared: &Arc<(Mutex<QueueState>, Condvar)>,
     cache: &Arc<Mutex<NodeImageCache>>,
     custom_executor: &Arc<Mutex<Option<Arc<dyn CustomNodeExecutor>>>>,
-    tx: &mpsc::Sender<NodeEvalEvent>,
+    tx: &NodeEventTx,
 ) {
     let (lock, cvar) = &**shared;
     loop {
@@ -1634,20 +1674,19 @@ fn worker_loop(
     }
 }
 
-/// Evaluates `snapshot` synchronously on the current thread for CLI / Python / batch tools.
-///
-/// Writes `snapshot.save_path` atomically when present and returns the resulting sink [`DecodedImage`].
-pub fn eval_snapshot_blocking(
+/// Evaluates `snapshot` synchronously on the current thread while reusing a shared
+/// [`SharedNodeCache`] (e.g. from the desktop app's [`NodeEvalEngine::shared_cache`]).
+pub fn eval_snapshot_blocking_with_cache(
     snapshot: &NodeEvalSnapshot,
+    cache: &SharedNodeCache,
     custom_executor: Option<&dyn CustomNodeExecutor>,
 ) -> Result<DecodedImage, String> {
-    let cache = Arc::new(Mutex::new(NodeImageCache::default()));
     let cancel = AtomicBool::new(false);
     let Some((image, _, _, _, _, _, _)) = execute_snapshot_with_epoch_retry(
         snapshot,
         NodeJobLane::FullSave,
         &cancel,
-        &cache,
+        &cache.0,
         custom_executor,
         None,
     )
@@ -1656,6 +1695,17 @@ pub fn eval_snapshot_blocking(
         return Err("Evaluation was cancelled".to_string());
     };
     Ok(image)
+}
+
+/// Evaluates `snapshot` synchronously on the current thread for CLI / Python / batch tools.
+///
+/// Writes `snapshot.save_path` atomically when present and returns the resulting sink [`DecodedImage`].
+pub fn eval_snapshot_blocking(
+    snapshot: &NodeEvalSnapshot,
+    custom_executor: Option<&dyn CustomNodeExecutor>,
+) -> Result<DecodedImage, String> {
+    let cache = SharedNodeCache(Arc::new(Mutex::new(NodeImageCache::default())));
+    eval_snapshot_blocking_with_cache(snapshot, &cache, custom_executor)
 }
 
 /// Runs `execute_snapshot_inner` and retries once if a `CustomNodeExecutor`'s
@@ -1667,7 +1717,7 @@ fn execute_snapshot_with_epoch_retry(
     cancel: &AtomicBool,
     cache: &Arc<Mutex<NodeImageCache>>,
     custom_executor: Option<&dyn CustomNodeExecutor>,
-    progress: Option<(&mpsc::Sender<NodeEvalEvent>, u64)>,
+    progress: Option<(&NodeEventTx, u64)>,
 ) -> Result<Option<JobOutput>, EvalFailure> {
     let epoch_before = custom_executor.map(|e| e.runtime_epoch()).unwrap_or(0);
     match execute_snapshot_inner(snapshot, lane, cancel, cache, custom_executor, progress) {
@@ -1807,7 +1857,7 @@ fn execute_snapshot_inner(
     cancel: &AtomicBool,
     cache: &Arc<Mutex<NodeImageCache>>,
     custom_executor: Option<&dyn CustomNodeExecutor>,
-    progress: Option<(&mpsc::Sender<NodeEvalEvent>, u64)>,
+    progress: Option<(&NodeEventTx, u64)>,
 ) -> Result<Option<JobOutput>, EvalFailure> {
     let total_steps = (snap.nodes_topo.len() + snap.source_images.len()).max(1) as f32;
     let mut step = 0usize;
@@ -1830,6 +1880,8 @@ fn execute_snapshot_inner(
     let mut buffer_scales: HashMap<(ObjectId, SocketKey), f32> =
         HashMap::with_capacity(snap.source_images.len() + snap.nodes_topo.len());
 
+    let mut decoded_sources: Vec<(ObjectId, AssetId, Arc<DecodedImage>, (u32, u32))> =
+        Vec::with_capacity(snap.source_images.len());
     for (&obj_id, (asset_id, src)) in &snap.source_images {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
@@ -1853,11 +1905,86 @@ fn execute_snapshot_inner(
         };
         let src_dims = (decoded.width.max(1), decoded.height.max(1));
         full_sizes.insert((obj_id, SocketKey::IMAGE), src_dims);
+        decoded_sources.push((obj_id, *asset_id, decoded, src_dims));
+    }
 
-        let (tw, th) = match snap.resolution {
-            EvalResolution::Full => src_dims,
-            EvalResolution::Preview(res) => res.target_dimensions(src_dims.0, src_dims.1),
-        };
+    // Compute a single uniform graph-wide pixel scale so multi-source compositions,
+    // `Transform { x, y }`, and `Filters { radius }` stay registered in preview mode.
+    let graph_pixel_scale = match snap.resolution {
+        EvalResolution::Full => 1.0,
+        EvalResolution::Preview(PreviewResolution::Percent(percent)) => {
+            (percent as f32 / 100.0).clamp(0.01, 1.0)
+        }
+        EvalResolution::Preview(PreviewResolution::LongEdge(max_edge)) => {
+            let mut max_native_edge = 0u32;
+            let mut est_full: HashMap<ObjectId, (u32, u32)> = HashMap::new();
+            for &(obj_id, _, _, dims) in &decoded_sources {
+                est_full.insert(obj_id, dims);
+                max_native_edge = max_native_edge.max(dims.0.max(dims.1));
+            }
+            for node in &snap.nodes_topo {
+                if let Some((w, h)) = node.params.blank_pixel_size() {
+                    est_full.insert(node.id, (w, h));
+                    max_native_edge = max_native_edge.max(w.max(h));
+                }
+                if let Some(bake) = &node.raster {
+                    est_full.insert(node.id, (bake.full_width, bake.full_height));
+                    max_native_edge = max_native_edge.max(bake.full_width.max(bake.full_height));
+                }
+                match &node.params {
+                    NodeParams::ResizeImage { width, height, .. } => {
+                        est_full.insert(node.id, (*width, *height));
+                        max_native_edge = max_native_edge.max((*width).max(*height));
+                    }
+                    NodeParams::Noise(noise) if node.image_wires.is_empty() => {
+                        est_full.insert(node.id, (noise.width, noise.height));
+                        max_native_edge = max_native_edge.max(noise.width.max(noise.height));
+                    }
+                    NodeParams::Tile {
+                        size_mode,
+                        columns,
+                        rows,
+                        ..
+                    } => {
+                        if let Some(wire) = node
+                            .image_wires
+                            .iter()
+                            .find(|w| w.to_socket == SocketKey::IMAGE)
+                            && let Some(&(src_w, src_h)) = est_full.get(&wire.from_object)
+                            && let Ok((tw, th)) = duckx_core::tile_output_size(
+                                src_w, src_h, *columns, *rows, *size_mode,
+                            )
+                        {
+                            est_full.insert(node.id, (tw, th));
+                            max_native_edge = max_native_edge.max(tw.max(th));
+                        }
+                    }
+                    _ => {
+                        if let Some(dims) = node
+                            .image_wires
+                            .iter()
+                            .find(|w| w.to_socket == SocketKey::IMAGE)
+                            .or_else(|| node.image_wires.first())
+                            .and_then(|w| est_full.get(&w.from_object).copied())
+                        {
+                            est_full.insert(node.id, dims);
+                        }
+                    }
+                }
+            }
+            if max_native_edge > 0 {
+                (max_edge.max(1) as f32 / max_native_edge as f32).clamp(0.0001, 1.0)
+            } else {
+                1.0
+            }
+        }
+    };
+
+    for (obj_id, asset_id, decoded, src_dims) in decoded_sources {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let (tw, th) = scale_dims_uniform(src_dims.0, src_dims.1, graph_pixel_scale);
         let (final_img, fp) = if (tw, th) == src_dims {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             asset_id.hash(&mut h);
@@ -1865,7 +1992,7 @@ fn execute_snapshot_inner(
             (decoded, h.finish())
         } else {
             let key = CacheKey::Source {
-                asset: *asset_id,
+                asset: asset_id,
                 width: tw,
                 height: th,
             };
@@ -1937,7 +2064,7 @@ fn execute_snapshot_inner(
         let input_fp = input_fp_hasher.finish();
         let effective_params = resolve_node_params(node);
         let params_fp = hash_params_for_node(&effective_params, node);
-        let rgb_size = scale_dims(RGB_NATIVE_SIZE, RGB_NATIVE_SIZE, snap.resolution);
+        let rgb_size = scale_dims_uniform(RGB_NATIVE_SIZE, RGB_NATIVE_SIZE, graph_pixel_scale);
         let is_fill_node = matches!(effective_params, NodeParams::Color { .. })
             || (matches!(effective_params, NodeParams::ColorRamp(_))
                 && !images.contains_key(&SocketKey::FACTOR))
@@ -1946,13 +2073,15 @@ fn execute_snapshot_inner(
         let fill_native = is_fill_node
             .then(|| resolve_fill_native_size(node.id, snap, &full_sizes));
         let color_size = fill_native
-            .map(|(w, h)| scale_dims(w, h, snap.resolution))
-            .unwrap_or_else(|| scale_dims(COLOR_DEFAULT_SIZE, COLOR_DEFAULT_SIZE, snap.resolution));
+            .map(|(w, h)| scale_dims_uniform(w, h, graph_pixel_scale))
+            .unwrap_or_else(|| {
+                scale_dims_uniform(COLOR_DEFAULT_SIZE, COLOR_DEFAULT_SIZE, graph_pixel_scale)
+            });
         let blank_native = effective_params.blank_pixel_size();
         let blank_size = blank_native
-            .map(|(w, h)| scale_dims(w, h, snap.resolution))
+            .map(|(w, h)| scale_dims_uniform(w, h, graph_pixel_scale))
             .unwrap_or((1, 1));
-        let pixel_scale = buffer_pixel_scale(snap.resolution);
+        let pixel_scale = graph_pixel_scale;
         let buffer_scale = input_buffer_scale(&wires, &buffer_scales)
             .or_else(|| blank_native.map(|native| dims_ratio(blank_size, native)))
             .or_else(|| fill_native.map(|native| dims_ratio(color_size, native)))
@@ -1970,12 +2099,12 @@ fn execute_snapshot_inner(
                 .map(|bake| (bake.full_width, bake.full_height)),
         );
         let resize_to = matches!(effective_params, NodeParams::ResizeImage { .. })
-            .then(|| scale_dims(native.0, native.1, snap.resolution));
+            .then(|| scale_dims_uniform(native.0, native.1, graph_pixel_scale));
         let tile_full_src = matches!(effective_params, NodeParams::Tile { .. })
             .then(|| wired_full_size(&wires, SocketKey::IMAGE, &full_sizes, &images))
             .flatten();
         let tile_target = matches!(effective_params, NodeParams::Tile { .. })
-            .then(|| scale_dims(native.0, native.1, snap.resolution));
+            .then(|| scale_dims_uniform(native.0, native.1, graph_pixel_scale));
         let noise_full = match &effective_params {
             NodeParams::Noise(_) => {
                 wired_full_size(&wires, SocketKey::IMAGE, &full_sizes, &images)
@@ -2098,7 +2227,8 @@ fn execute_snapshot_inner(
                 let Some(bake) = node.raster.as_ref() else {
                     return Err(EvalFailure::at(node.id, "No object connected"));
                 };
-                let (tw, th) = scale_dims(bake.full_width, bake.full_height, snap.resolution);
+                let (tw, th) =
+                    scale_dims_uniform(bake.full_width, bake.full_height, graph_pixel_scale);
                 let key = CacheKey::Node {
                     node_id: node.id,
                     input_fp,
@@ -2736,18 +2866,6 @@ fn resolve_node_params(node: &EvalNodeSpec) -> NodeParams {
     params
 }
 
-fn buffer_pixel_scale(resolution: EvalResolution) -> f32 {
-    match resolution {
-        EvalResolution::Full => 1.0,
-        EvalResolution::Preview(PreviewResolution::Percent(percent)) => {
-            (percent as f32 / 100.0).clamp(0.01, 1.0)
-        }
-        // Long-edge preview scales each source differently, so offsets stay
-        // in the pixels of the buffer the node actually receives.
-        EvalResolution::Preview(PreviewResolution::LongEdge(_)) => 1.0,
-    }
-}
-
 /// Long-edge ratio of a scaled buffer to its full-resolution size, at most `1.0`.
 fn dims_ratio(scaled: (u32, u32), full: (u32, u32)) -> f32 {
     let full_edge = full.0.max(full.1).max(1) as f32;
@@ -2767,13 +2885,17 @@ fn input_buffer_scale(
     scales.get(&(pick.from_object, pick.from_socket)).copied()
 }
 
-fn scale_dims(w: u32, h: u32, resolution: EvalResolution) -> (u32, u32) {
+fn scale_dims_uniform(w: u32, h: u32, scale: f32) -> (u32, u32) {
     let w = w.max(1);
     let h = h.max(1);
-    match resolution {
-        EvalResolution::Full => (w, h),
-        EvalResolution::Preview(res) => res.target_dimensions(w, h),
+    if !scale.is_finite() || scale >= 1.0 - 1e-6 {
+        return (w, h);
     }
+    let s = scale.clamp(0.0001, 1.0);
+    (
+        (w as f32 * s).round().max(1.0) as u32,
+        (h as f32 * s).round().max(1.0) as u32,
+    )
 }
 
 fn dim_from_scalar(v: f32) -> u32 {
@@ -3527,6 +3649,92 @@ mod tests {
             panic!("expected Finished");
         };
         assert_eq!((image.width, image.height), (128, 72));
+    }
+
+    #[test]
+    fn long_edge_preview_scales_multi_source_and_transform_uniformly() {
+        let mut doc = Document::new();
+        let bg_bytes = solid_png(400, 200, [0, 0, 255, 255]);
+        let fg_bytes = solid_png(100, 200, [255, 0, 0, 255]);
+        let bg = doc
+            .add_image("BG", 400.0, 200.0, &bg_bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+        let fg = doc
+            .add_image("FG", 100.0, 200.0, &fg_bytes, Transform2D::IDENTITY, None)
+            .unwrap();
+        let xf = doc
+            .add_node(
+                "XF",
+                NodePayload::from_params(
+                    NodeParams::Transform {
+                        x: 150.0,
+                        y: 0.0,
+                        rotation: 0.0,
+                        scale: 1.0,
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let comp = doc
+            .add_node(
+                "Comp",
+                NodePayload::new(NodeKind::BlendingEffect),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(fg, SocketKey::IMAGE, xf, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(bg, SocketKey::IMAGE, comp, SocketKey::IMAGE_A)
+            .unwrap();
+        doc.connect(xf, SocketKey::IMAGE, comp, SocketKey::IMAGE_B)
+            .unwrap();
+        doc.connect(comp, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let snap_full =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None).unwrap();
+        let full = eval_snapshot_blocking(&snap_full, None).unwrap();
+        assert_eq!((full.width, full.height), (400, 200));
+
+        let snap_prev = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Preview(PreviewResolution::LongEdge(100)),
+            None,
+            |_| None,
+        )
+        .unwrap();
+        let prev = eval_snapshot_blocking(&snap_prev, None).unwrap();
+        assert_eq!((prev.width, prev.height), (100, 50));
+
+        let px = |img: &DecodedImage, x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * img.width + x) * 4) as usize;
+            [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
+        };
+        // Full-res: red FG spans x=[150..250], so center (200, 100) is red and edges are blue.
+        assert!(px(&full, 200, 100)[0] > 200 && px(&full, 200, 100)[2] < 40);
+        assert!(px(&full, 40, 100)[2] > 200);
+        assert!(px(&full, 360, 100)[2] > 200);
+        // LongEdge(100) preview (0.25x): red FG must STILL sit at center (50, 25), NOT pushed off canvas.
+        let center = px(&prev, 50, 25);
+        assert!(
+            center[0] > 200 && center[2] < 40,
+            "preview center should be red FG, got {center:?}"
+        );
+        assert!(px(&prev, 10, 25)[2] > 200);
+        assert!(px(&prev, 90, 25)[2] > 200);
     }
 
     #[test]

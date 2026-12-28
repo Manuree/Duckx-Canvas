@@ -1228,13 +1228,18 @@ pub(crate) struct FilePathPoint {
     kind: AnchorKind,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Serialize)]
 pub(crate) struct FileRgba {
     r: f32,
     g: f32,
     b: f32,
     a: f32,
+}
+
+impl<'de> Deserialize<'de> for FileRgba {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Rgba::deserialize(deserializer).map(FileRgba::from)
+    }
 }
 
 fn default_one_f32() -> f32 {
@@ -1243,6 +1248,14 @@ fn default_one_f32() -> f32 {
 
 fn is_one_f32(v: &f32) -> bool {
     (*v - 1.0).abs() <= 1e-6
+}
+
+fn default_freeform_falloff_f32() -> f32 {
+    crate::DEFAULT_FREEFORM_FALLOFF
+}
+
+fn is_default_freeform_falloff_f32(v: &f32) -> bool {
+    (*v - crate::DEFAULT_FREEFORM_FALLOFF).abs() <= 1e-6
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1309,6 +1322,11 @@ pub(crate) enum FileGradient {
     },
     Freeform {
         points: Vec<FileFreeformPoint>,
+        #[serde(
+            default = "default_freeform_falloff_f32",
+            skip_serializing_if = "is_default_freeform_falloff_f32"
+        )]
+        falloff: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transform: Option<[f32; 6]>,
     },
@@ -2663,6 +2681,7 @@ impl From<crate::Paint> for FilePaint {
                             spread: p.spread,
                         })
                         .collect(),
+                    falloff: g.falloff,
                     transform: g.transform,
                 })
             }
@@ -2752,7 +2771,11 @@ impl From<FilePaint> for crate::Paint {
                 transform,
             })
             .sanitized(),
-            FilePaint::Gradient(FileGradient::Freeform { points, transform }) => {
+            FilePaint::Gradient(FileGradient::Freeform {
+                points,
+                falloff,
+                transform,
+            }) => {
                 Self::Freeform(crate::FreeformGradient {
                     points: points
                         .into_iter()
@@ -2761,6 +2784,7 @@ impl From<FilePaint> for crate::Paint {
                                 .with_spread(p.spread)
                         })
                         .collect(),
+                    falloff,
                     transform,
                 })
                 .sanitized()

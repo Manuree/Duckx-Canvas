@@ -152,7 +152,7 @@ fn observation_for_id(doc: &Document, id: ObjectId) -> Option<(ObjectObservation
         name: obj.name().to_string(),
         kind,
         parent_key,
-        bounds: doc.world_aabb(id),
+        bounds: doc.object_tight_aabb(id).or_else(|| doc.world_aabb(id)),
         generation: obj.generation(),
         brief: payload_brief(payload),
     };
@@ -416,7 +416,10 @@ fn parent_bounds_for(
     snap.objects
         .get(pk)
         .and_then(|p| p.bounds)
-        .or_else(|| doc.object_by_key(pk).and_then(|pid| doc.world_aabb(pid)))
+        .or_else(|| {
+            doc.object_by_key(pk)
+                .and_then(|pid| doc.object_tight_aabb(pid).or_else(|| doc.world_aabb(pid)))
+        })
 }
 
 fn format_snapshot_body(
@@ -596,8 +599,8 @@ pub fn format_live_context_text(ctx: &LiveContextSnapshot) -> String {
     let vp = &ctx.viewport;
     let mut lines = vec![
         format!(
-            "live {} {:?} epoch={} dirty={} tool={} mode={}",
-            ctx.instance_id, ctx.title, ctx.epoch, ctx.dirty, ctx.tool, ctx.mode
+            "live {} {:?} epoch={} dirty={} objects={} tool={} mode={}",
+            ctx.instance_id, ctx.title, ctx.epoch, ctx.dirty, ctx.object_count, ctx.tool, ctx.mode
         ),
         format!(
             "viewport: [{},{}]..[{},{}] center=[{},{}] zoom={:.2} screen={}x{}",
@@ -833,6 +836,7 @@ mod tests {
             title: "board.duckx".into(),
             epoch: 9,
             dirty: true,
+            object_count: 1,
             tool: "select".into(),
             mode: "Idle".into(),
             viewport: LiveViewportSnapshot {
@@ -851,7 +855,10 @@ mod tests {
             following_ai: true,
         };
         let text = format_live_context_text(&ctx);
-        assert!(text.contains("live duckx-1-abcd \"board.duckx\" epoch=9 dirty=true"), "{text}");
+        assert!(
+            text.contains("live duckx-1-abcd \"board.duckx\" epoch=9 dirty=true objects=1"),
+            "{text}"
+        );
         assert!(text.contains("zoom=1.25 screen=1280x720"), "{text}");
         assert!(text.contains("selection(1):"), "{text}");
         assert!(text.contains("k1 \"Card\" (frame) [0,0]..[300,200] 300x200"), "{text}");

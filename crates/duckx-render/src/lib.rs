@@ -48,8 +48,9 @@ pub use decode::{
 };
 pub use document_raster::{
     CollectedRasterItems, DocumentRasterOptions, clipped_image_raster_item,
-    collect_document_raster_items, discover_bundled_fonts_in, is_exportable, is_rasterizable,
-    rasterize_document_objects, rasterize_output_name, resolve_export_ids, resolve_rasterize_ids,
+    collect_document_raster_items, collect_document_raster_items_for_export,
+    discover_bundled_fonts_in, is_exportable, is_rasterizable, rasterize_document_objects,
+    rasterize_output_name, resolve_export_ids, resolve_rasterize_ids,
 };
 pub use duckx_core::MAX_RASTER_EDGE;
 pub use fill_stroke::{
@@ -72,8 +73,9 @@ pub use multichannel::{
 pub use node_eval::{
     CustomNodeEvalInput, CustomNodeExecutor, CustomSocketValue, EvalNodeSpec, EvalResolution,
     NodeEvalEngine,
-    NodeEvalEvent, NodeEvalSnapshot, NodeJobLane, NodeJobPriority, SourceImageInput,
-    encode_decoded_asset, eval_custom_node_blocking, eval_snapshot_blocking,
+    NodeEvalEvent, NodeEvalSnapshot, NodeJobLane, NodeJobPriority, SharedNodeCache,
+    SourceImageInput, encode_decoded_asset, eval_custom_node_blocking, eval_snapshot_blocking,
+    eval_snapshot_blocking_with_cache,
 };
 pub use photo_ops::{LinearRgbaBuffer, NodeScopeTelemetry};
 pub use rasterize::{

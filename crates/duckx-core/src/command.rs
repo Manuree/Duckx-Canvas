@@ -6,7 +6,7 @@
 //! alias via `"as": "alias"` and later commands may reference `"$alias"` (or
 //! `"$alias[0]"` for multi-object results).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use duckx_geom::{AnchorRef, FillRule, StrokeAlign};
@@ -23,7 +23,8 @@ use crate::ops::{
     AddFlow, AddObject, AlignKind, AlignObjectIds, AlignPathPoints, AlignTarget, ApplyPayloads,
     ApplyTransforms, ConnectSockets, DeleteObjectIds, DeletePathPoints, DisconnectSockets,
     DissolveReroute, DistributeKind, DistributeObjectIds, DistributePathPoints, DuplicateNodesWithWires,
-    DuplicateObjectIds, GroupNodes, GroupObjects, ImportSharedNodes, MakeClippingMask,
+    DuplicateObjectIds, GroupNodes, GroupObjects, GroupObjectsNamed, ImportSharedNodes,
+    MakeClippingMask, MakeClippingMaskNamed,
     MakeCompoundPath, MergePathPoints, NewObject, NudgeObjectIds, OpResult, OutlineStroke,
     PastePathSubpaths, PathfinderApply, PathfinderOp, PlaceNodeOnWire, ReleaseClippingMask,
     ReleaseCompoundPath, RemoveBlendLayer, RenameObject, ReorderBlendLayer, ReorderObjectIds,
@@ -274,6 +275,33 @@ pub enum Command {
         scale_x: f32,
         #[serde(default = "default_one")]
         scale_y: f32,
+        #[serde(default)]
+        parent_key: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    /// Creates a `VectorPath` directly from an SVG path `d` string (cubics, quadratics, arcs,
+    /// multiple subpaths). Local coordinates are shifted to origin `(0, 0)` while `translation`
+    /// is adjusted so world placement is exact.
+    AddPath {
+        name: String,
+        d: String,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(default)]
+        fill_rule: FillRule,
+        #[serde(default)]
+        corner_radius: f32,
+        #[serde(default)]
+        fill: Option<Paint>,
+        #[serde(default)]
+        stroke: Option<Paint>,
+        #[serde(default)]
+        stroke_width: f32,
+        #[serde(default)]
+        stroke_align: StrokeAlign,
         #[serde(default)]
         parent_key: Option<String>,
         #[serde(rename = "as", default)]
@@ -592,6 +620,8 @@ pub enum Command {
     },
     GroupByKeys {
         keys: Vec<String>,
+        #[serde(default)]
+        name: Option<String>,
         #[serde(rename = "as", default)]
         as_ref: Option<String>,
     },
@@ -602,6 +632,8 @@ pub enum Command {
     },
     MakeClippingMask {
         keys: Vec<String>,
+        #[serde(default)]
+        name: Option<String>,
         #[serde(rename = "as", default)]
         as_ref: Option<String>,
     },
@@ -1084,6 +1116,28 @@ fn bind_alias(
     }
 }
 
+/// Converts batch `"as"` alias bindings into a JSON object mapping each alias to either
+/// a single key string or an array of key strings (for multi-object commands).
+pub fn batch_aliases_to_json(
+    aliases: &BTreeMap<String, Vec<String>>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    for (alias, keys) in aliases {
+        let value = if keys.len() == 1 {
+            serde_json::Value::String(keys[0].clone())
+        } else {
+            serde_json::Value::Array(
+                keys.iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            )
+        };
+        map.insert(alias.clone(), value);
+    }
+    map
+}
+
 fn resolve_parent(
     session: &Session,
     parent_key: Option<&str>,
@@ -1092,11 +1146,23 @@ fn resolve_parent(
     match parent_key {
         Some(pk) => {
             let resolved = resolve_key(pk, aliases)?;
-            session
-                .document()
-                .object_by_key(&resolved)
-                .ok_or_else(|| format!("missing parent key `{resolved}`"))
-                .map(Some)
+            if let Some(id) = session.document().object_by_key(&resolved) {
+                return Ok(Some(id));
+            }
+            if !pk.starts_with('$') {
+                let matches = crate::schema::resolve_object_reference(session.document(), &resolved);
+                match matches.as_slice() {
+                    [id] => return Ok(Some(*id)),
+                    [] => {}
+                    _ => {
+                        return Err(format!(
+                            "ambiguous parent reference `{resolved}` matched {} objects; disambiguate with `<Parent>/<Name>` or `Name#<key>`",
+                            matches.len()
+                        ));
+                    }
+                }
+            }
+            Err(format!("missing parent key `{resolved}`"))
         }
         None => Ok(None),
     }
@@ -1108,10 +1174,29 @@ fn require_object(
     aliases: &HashMap<String, Vec<String>>,
 ) -> Result<ObjectId, String> {
     let key = resolve_key(raw_key, aliases)?;
-    session
-        .document()
-        .object_by_key(&key)
-        .ok_or_else(|| format!("missing object key `{key}`"))
+    if key.trim().is_empty() {
+        return Err(
+            "empty object key (if passing $alias on Windows PowerShell, quote with single quotes or use a JSON file)"
+                .to_string(),
+        );
+    }
+    if let Some(id) = session.document().object_by_key(&key) {
+        return Ok(id);
+    }
+    if !raw_key.starts_with('$') {
+        let matches = crate::schema::resolve_object_reference(session.document(), &key);
+        match matches.as_slice() {
+            [id] => return Ok(*id),
+            [] => {}
+            _ => {
+                return Err(format!(
+                    "ambiguous object reference `{key}` matched {} objects; disambiguate with `<Parent>/<Name>` or `Name#<key>`",
+                    matches.len()
+                ));
+            }
+        }
+    }
+    Err(format!("missing object key `{key}`"))
 }
 
 fn require_objects(
@@ -1232,12 +1317,22 @@ fn insert_payload_object(
     session: &mut Session,
     name: String,
     payload: Payload,
-    transform: Transform2D,
+    mut transform: Transform2D,
     parent: Option<ObjectId>,
 ) -> Result<ObjectId, String> {
     let mut post_patch: Option<Payload> = None;
     let new_obj = match payload {
-        Payload::Path(v) => NewObject::Path(v),
+        Payload::Path(mut v) => {
+            let shift = v.shift_to_origin();
+            if shift.x.abs() > 1e-4 || shift.y.abs() > 1e-4 {
+                let delta = transform.map_vector(shift);
+                transform.translation = Vec2::new(
+                    transform.translation.x + delta.x,
+                    transform.translation.y + delta.y,
+                );
+            }
+            NewObject::Path(v)
+        }
         Payload::Image(img) => {
             let bytes = session
                 .document()
@@ -1392,12 +1487,31 @@ impl Session {
         commands: Vec<Command>,
         fs_policy: &FsPolicy,
     ) -> Result<Vec<CommandResult>, String> {
+        self.dispatch_batch_with_policy_and_aliases(commands, fs_policy)
+            .map(|(results, _)| results)
+    }
+
+    /// Executes a batch of [`Command`]s under an explicit [`FsPolicy`], returning both results
+    /// and the sorted map of `"as"` alias bindings created during execution.
+    pub fn dispatch_batch_with_policy_and_aliases(
+        &mut self,
+        commands: Vec<Command>,
+        fs_policy: &FsPolicy,
+    ) -> Result<(Vec<CommandResult>, BTreeMap<String, Vec<String>>), String> {
         let mut aliases = HashMap::new();
         let mut results = Vec::with_capacity(commands.len());
-        for cmd in commands {
-            results.push(self.dispatch_command_with_aliases(cmd, &mut aliases, fs_policy)?);
+        for (idx, cmd) in commands.into_iter().enumerate() {
+            let cmd_label = serde_json::to_value(&cmd)
+                .ok()
+                .and_then(|v| v.get("cmd").and_then(|c| c.as_str()).map(str::to_string))
+                .unwrap_or_else(|| "unknown".to_string());
+            let res = self
+                .dispatch_command_with_aliases(cmd, &mut aliases, fs_policy)
+                .map_err(|err| format!("command[{idx}] ({cmd_label}): {err}"))?;
+            results.push(res);
         }
-        Ok(results)
+        let sorted = aliases.into_iter().collect();
+        Ok((results, sorted))
     }
 
     /// Executes a batch inside a single undo transaction; rolls back cleanly on any error.
@@ -1416,13 +1530,25 @@ impl Session {
         label: Option<String>,
         fs_policy: &FsPolicy,
     ) -> Result<Vec<CommandResult>, String> {
+        self.dispatch_batch_atomic_with_policy_and_aliases(commands, label, fs_policy)
+            .map(|(results, _)| results)
+    }
+
+    /// Executes an atomic batch under an explicit [`FsPolicy`], returning both results
+    /// and the sorted map of `"as"` alias bindings created during execution.
+    pub fn dispatch_batch_atomic_with_policy_and_aliases(
+        &mut self,
+        commands: Vec<Command>,
+        label: Option<String>,
+        fs_policy: &FsPolicy,
+    ) -> Result<(Vec<CommandResult>, BTreeMap<String, Vec<String>>), String> {
         let started_tx = self.begin_transaction(label);
-        match self.dispatch_batch_with_policy(commands, fs_policy) {
-            Ok(results) => {
+        match self.dispatch_batch_with_policy_and_aliases(commands, fs_policy) {
+            Ok(out) => {
                 if started_tx {
                     let _ = self.commit_transaction();
                 }
-                Ok(results)
+                Ok(out)
             }
             Err(err) => {
                 if started_tx {
@@ -1468,6 +1594,51 @@ impl Session {
                     scale: Vec2::new(scale_x, scale_y),
                 };
                 let id = insert_payload_object(self, name, payload, transform, parent)?;
+                let res = CommandResult::ObjectCreated {
+                    key: key_for_id(self, id),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
+            }
+            Command::AddPath {
+                name,
+                d,
+                x,
+                y,
+                fill_rule,
+                corner_radius,
+                fill,
+                stroke,
+                stroke_width,
+                stroke_align,
+                parent_key,
+                as_ref,
+            } => {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err("path x and y must be finite".to_string());
+                }
+                let parent = resolve_parent(self, parent_key.as_deref(), aliases)?;
+                let geom = duckx_geom::PathData::from_svg_d(&d, fill_rule)?;
+                let mut path = VectorPath::from_geometry(geom);
+                let shift = path.shift_to_origin();
+                path.corner_radius = if corner_radius.is_finite() {
+                    corner_radius.max(0.0)
+                } else {
+                    0.0
+                };
+                apply_path_style(&mut path, fill, stroke, stroke_width, stroke_align);
+                let id = match self.exec(AddObject {
+                    name,
+                    object: NewObject::Path(path),
+                    transform: Transform2D {
+                        translation: Vec2::new(x + shift.x, y + shift.y),
+                        ..Transform2D::IDENTITY
+                    },
+                    parent,
+                }) {
+                    OpResult::Done(id) => id,
+                    OpResult::Rejected(r) => return Err(format!("add_path rejected: {r:?}")),
+                };
                 let res = CommandResult::ObjectCreated {
                     key: key_for_id(self, id),
                 };
@@ -2209,9 +2380,18 @@ impl Session {
                 bind_alias(aliases, as_ref, &res);
                 Ok(res)
             }
-            Command::GroupByKeys { keys, as_ref } => {
+            Command::GroupByKeys { keys, name, as_ref } => {
                 let ids = require_objects(self, &keys, aliases)?;
-                let group_id = match self.exec(GroupObjects { ids }) {
+                let custom_name = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let group_res = match custom_name {
+                    Some(name) => self.exec(GroupObjectsNamed { ids, name }),
+                    None => self.exec(GroupObjects { ids }),
+                };
+                let group_id = match group_res {
                     OpResult::Done(id) => id,
                     OpResult::Rejected(r) => return Err(format!("group rejected: {r:?}")),
                 };
@@ -2233,9 +2413,18 @@ impl Session {
                 bind_alias(aliases, as_ref, &res);
                 Ok(res)
             }
-            Command::MakeClippingMask { keys, as_ref } => {
+            Command::MakeClippingMask { keys, name, as_ref } => {
                 let ids = require_objects(self, &keys, aliases)?;
-                let group_id = match self.exec(MakeClippingMask { ids }) {
+                let custom_name = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let mask_res = match custom_name {
+                    Some(name) => self.exec(MakeClippingMaskNamed { ids, name }),
+                    None => self.exec(MakeClippingMask { ids }),
+                };
+                let group_id = match mask_res {
                     OpResult::Done(id) => id,
                     OpResult::Rejected(r) => {
                         return Err(format!("make_clipping_mask rejected: {r:?}"));
@@ -4083,5 +4272,199 @@ mod tests {
             panic!("expected path");
         };
         assert_eq!(poly.fill, Some(Paint::Solid(Rgba::new(0.5, 0.5, 0.5, 1.0))));
+    }
+
+    #[test]
+    fn add_path_svg_d_normalizes_origin_and_supports_named_group() {
+        let mut session = Session::new(Vec2::new(1280.0, 720.0));
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "cmd": "add_path",
+                "name": "CurveShape",
+                "d": "M 100 200 C 120 180 160 180 180 200 L 180 240 L 100 240 Z",
+                "x": 50.0,
+                "y": 60.0,
+                "fill_rule": "nonzero",
+                "fill": { "r": 1.0, "g": 0.4, "b": 0.2, "a": 1.0 },
+                "as": "p1"
+            },
+            {
+                "cmd": "add_object",
+                "name": "OffsetPath",
+                "kind": "path",
+                "x": 50.0,
+                "y": 60.0,
+                "data": {
+                    "subpaths": [{
+                        "closed": true,
+                        "points": [
+                            { "anchor": [100.0, 200.0] },
+                            { "anchor": [140.0, 200.0] },
+                            { "anchor": [140.0, 220.0] },
+                            { "anchor": [100.0, 220.0] }
+                        ]
+                    }]
+                },
+                "as": "p2"
+            },
+            {
+                "cmd": "group_by_keys",
+                "name": "Dino Mascot",
+                "keys": ["$p1", "$p2"],
+                "as": "grp"
+            }
+        ]))
+        .expect("parse batch");
+
+        let results = session
+            .dispatch_batch_atomic(batch, Some("test".to_string()))
+            .expect("exec batch");
+        assert_eq!(results.len(), 3);
+
+        let CommandResult::ObjectCreated { key: p1_key } = &results[0] else {
+            panic!("expected ObjectCreated for p1");
+        };
+        let CommandResult::ObjectCreated { key: p2_key } = &results[1] else {
+            panic!("expected ObjectCreated for p2");
+        };
+        let CommandResult::ObjectCreated { key: grp_key } = &results[2] else {
+            panic!("expected ObjectCreated for grp");
+        };
+
+        let p1_id = session.document().object_by_key(p1_key).unwrap();
+        let Payload::Path(p1) = session.document().object_payload(p1_id).unwrap() else {
+            panic!("expected path");
+        };
+        assert_eq!(p1.geometry.fill_rule, FillRule::NonZero);
+        let p1_local = p1.bounds();
+        assert!(p1_local.min.x.abs() < 1e-3 && p1_local.min.y.abs() < 1e-3);
+        let p1_world = session.document().world_aabb(p1_id).unwrap();
+        assert!(
+            (p1_world.min.x - 150.0).abs() < 1e-2,
+            "p1_world.min.x={}",
+            p1_world.min.x
+        );
+        assert!(
+            p1_world.min.y >= 240.0 && p1_world.min.y < 260.0,
+            "p1_world={p1_world:?} p1_local={p1_local:?}"
+        );
+
+        let p2_id = session.document().object_by_key(p2_key).unwrap();
+        let Payload::Path(p2) = session.document().object_payload(p2_id).unwrap() else {
+            panic!("expected path");
+        };
+        let p2_local = p2.bounds();
+        assert!(p2_local.min.x.abs() < 1e-3 && p2_local.min.y.abs() < 1e-3);
+        let p2_world = session.document().world_aabb(p2_id).unwrap();
+        assert!((p2_world.min.x - 150.0).abs() < 1e-2);
+        assert!((p2_world.min.y - 260.0).abs() < 1e-2);
+        assert!((p2_world.width() - 40.0).abs() < 1e-2);
+        assert!((p2_world.height() - 20.0).abs() < 1e-2);
+
+        let grp_id = session.document().object_by_key(grp_key).unwrap();
+        assert_eq!(session.document().object(grp_id).unwrap().name(), "Dino Mascot");
+
+        // Omitting `name` still defaults to "Group".
+        let default_grp: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_rect", "name": "A", "width": 10.0, "height": 10.0, "as": "a" },
+            { "cmd": "add_rect", "name": "B", "width": 10.0, "height": 10.0, "as": "b" },
+            { "cmd": "group_by_keys", "keys": ["$a", "$b"], "as": "g" }
+        ]))
+        .unwrap();
+        let def_res = session.dispatch_batch(default_grp).unwrap();
+        let CommandResult::ObjectCreated { key: def_key } = &def_res[2] else {
+            panic!("expected ObjectCreated for default group");
+        };
+        let def_id = session.document().object_by_key(def_key).unwrap();
+        assert_eq!(session.document().object(def_id).unwrap().name(), "Group");
+    }
+
+    #[test]
+    fn batch_commands_resolve_ref_selectors_and_return_aliases() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let setup: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_rect", "name": "Body", "width": 40.0, "height": 40.0, "as": "body" },
+            { "cmd": "add_rect", "name": "Eye", "width": 10.0, "height": 10.0, "as": "eye" },
+            { "cmd": "group_by_keys", "name": "Mascot", "keys": ["$body", "$eye"], "as": "mascot" }
+        ]))
+        .unwrap();
+        let (results, aliases) = session
+            .dispatch_batch_atomic_with_policy_and_aliases(
+                setup,
+                Some("setup".to_string()),
+                &FsPolicy::Unrestricted,
+            )
+            .unwrap();
+        let CommandResult::ObjectCreated { key: body_key } = &results[0] else {
+            panic!("expected body key");
+        };
+        assert_eq!(aliases.get("body"), Some(&vec![body_key.clone()]));
+        let aliases_json = batch_aliases_to_json(&aliases);
+        assert_eq!(aliases_json.get("body").and_then(|v| v.as_str()), Some(body_key.as_str()));
+
+        // Resolve via `Group/Child`, unique `Name`, and `Name#key`.
+        let patch_by_ref: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "patch_object", "key": "Mascot/Body", "patch": { "fill": "#ff0000" } },
+            { "cmd": "move_by_key", "key": "Eye", "x": 12.0, "y": 14.0 },
+            { "cmd": "rename_by_key", "key": format!("Body#{body_key}"), "name": "BodyRenamed" }
+        ]))
+        .unwrap();
+        session.dispatch_batch(patch_by_ref).unwrap();
+
+        let body_id = session.document().object_by_key(body_key).unwrap();
+        assert_eq!(session.document().object(body_id).unwrap().name(), "BodyRenamed");
+        let Payload::Path(body_path) = session.document().object_payload(body_id).unwrap() else {
+            panic!("expected path");
+        };
+        assert_eq!(
+            body_path.fill,
+            Some(Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0)))
+        );
+
+        // Duplicate root names must error as ambiguous instead of picking arbitrarily.
+        let dup: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_rect", "name": "Dup", "width": 8.0, "height": 8.0 },
+            { "cmd": "add_rect", "name": "Dup", "width": 8.0, "height": 8.0 },
+            { "cmd": "move_by_key", "key": "Dup", "x": 50.0, "y": 50.0 }
+        ]))
+        .unwrap();
+        let err = session.dispatch_batch(dup).unwrap_err();
+        assert!(err.contains("ambiguous"), "expected ambiguous error, got: {err}");
+        assert!(
+            err.starts_with("command[2] (move_by_key):"),
+            "expected indexed command prefix, got: {err}"
+        );
+    }
+
+    #[test]
+    fn named_clip_group_uses_mask_bounds_and_empty_key_error_is_explicit() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let setup: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_rect", "name": "BigContent", "x": 0.0, "y": 0.0, "width": 200.0, "height": 180.0, "as": "big" },
+            { "cmd": "add_rect", "name": "Mask", "x": 20.0, "y": 30.0, "width": 60.0, "height": 50.0, "as": "mask" },
+            { "cmd": "make_clipping_mask", "name": "MaskedBody", "keys": ["$big", "$mask"], "as": "clip" }
+        ]))
+        .unwrap();
+        let results = session.dispatch_batch(setup).unwrap();
+        let CommandResult::ObjectCreated { key: clip_key } = &results[2] else {
+            panic!("expected clip group key");
+        };
+        let clip_id = session.document().object_by_key(clip_key).unwrap();
+        assert_eq!(session.document().object(clip_id).unwrap().name(), "MaskedBody");
+        let aabb = group_tight_aabb(session.document(), clip_id).unwrap();
+        assert!((aabb.min.x - 20.0).abs() < 0.01);
+        assert!((aabb.min.y - 30.0).abs() < 0.01);
+        assert!((aabb.max.x - 80.0).abs() < 0.01);
+        assert!((aabb.max.y - 80.0).abs() < 0.01);
+
+        let bad: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "move_by_key", "key": "", "x": 10.0, "y": 10.0 }
+        ]))
+        .unwrap();
+        let err = session.dispatch_batch(bad).unwrap_err();
+        assert!(
+            err.starts_with("command[0] (move_by_key):") && err.contains("empty object key"),
+            "expected explicit empty key error, got: {err}"
+        );
     }
 }

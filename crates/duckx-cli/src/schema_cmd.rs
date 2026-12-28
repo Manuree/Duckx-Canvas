@@ -38,8 +38,25 @@ fn command_catalog() -> Vec<CommandDoc> {
             ],
         },
         CommandDoc {
+            cmd: "add_path",
+            summary: "Create a VectorPath directly from an SVG path `d` string (cubics, quadratics, arcs, multiple subpaths). Local coordinates are shifted to (0, 0) and translation is adjusted so world bounds are exact. `fill` and `stroke` accept any Paint (solid, linear, radial, conic, diamond, freeform).",
+            required: &["name", "d"],
+            optional: &[
+                "x",
+                "y",
+                "fill_rule",
+                "corner_radius",
+                "fill",
+                "stroke",
+                "stroke_width",
+                "stroke_align",
+                "parent_key",
+                "as",
+            ],
+        },
+        CommandDoc {
             cmd: "add_rect",
-            summary: "Create a rectangle VectorPath. `fill` and `stroke` accept a Paint: solid `{r,g,b,a}`, linear `{\"kind\":\"linear\",\"start\":[x,y],\"end\":[x,y],\"stops\":[...]}`, or radial `{\"kind\":\"radial\",\"center\":[x,y],\"radius\":r,\"stops\":[...]}`.",
+            summary: "Create a rectangle VectorPath. `fill` and `stroke` accept any Paint: solid `{r,g,b,a}`, linear, radial, conic, diamond, or freeform gradient (see `schema --kind path`).",
             required: &["name", "width", "height"],
             optional: &[
                 "x",
@@ -55,7 +72,7 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "add_ellipse",
-            summary: "Create an ellipse VectorPath. `fill` and `stroke` accept a Paint: solid `{r,g,b,a}`, linear `{\"kind\":\"linear\",\"start\":[x,y],\"end\":[x,y],\"stops\":[...]}`, or radial `{\"kind\":\"radial\",\"center\":[x,y],\"radius\":r,\"stops\":[...]}`.",
+            summary: "Create an ellipse VectorPath. `fill` and `stroke` accept any Paint: solid `{r,g,b,a}`, linear, radial, conic, diamond, or freeform gradient (see `schema --kind path`).",
             required: &["name", "width", "height"],
             optional: &[
                 "x",
@@ -70,7 +87,7 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "add_polygon",
-            summary: "Create a regular polygon VectorPath. `fill` and `stroke` accept a Paint: solid `{r,g,b,a}`, linear `{\"kind\":\"linear\",\"start\":[x,y],\"end\":[x,y],\"stops\":[...]}`, or radial `{\"kind\":\"radial\",\"center\":[x,y],\"radius\":r,\"stops\":[...]}`.",
+            summary: "Create a regular polygon VectorPath. `fill` and `stroke` accept any Paint: solid `{r,g,b,a}`, linear, radial, conic, diamond, or freeform gradient (see `schema --kind path`).",
             required: &["name", "sides", "width", "height"],
             optional: &[
                 "x",
@@ -213,7 +230,7 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "patch_object",
-            summary: "Partially merge-patch an existing object's payload or node params/output. On `path` objects, `fill` and `stroke` accept solid, linear, or radial Paint JSON.",
+            summary: "Partially merge-patch an existing object's payload or node params/output. On `path` objects, `fill` and `stroke` accept any Paint (solid `{r,g,b,a}` or `#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`, linear, radial, conic, diamond, freeform).",
             required: &["key", "patch"],
             optional: &[],
         },
@@ -267,9 +284,9 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "group_by_keys",
-            summary: "Group objects into a persistent Group.",
+            summary: "Group objects into a persistent Group (optional custom `name`, defaults to \"Group\").",
             required: &["keys"],
-            optional: &["as"],
+            optional: &["name", "as"],
         },
         CommandDoc {
             cmd: "ungroup_by_key",
@@ -279,9 +296,9 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "make_clipping_mask",
-            summary: "Create a Clip Group using the front-most path as mask.",
+            summary: "Create a Clip Group using the front-most path as mask (optional custom `name`, defaults to \"Group\").",
             required: &["keys"],
-            optional: &["as"],
+            optional: &["name", "as"],
         },
         CommandDoc {
             cmd: "release_clipping_mask",
@@ -576,7 +593,10 @@ pub(crate) fn cmd_sockets(args: &[String]) -> Result<String, CliError> {
     let mut file: Option<PathBuf> = None;
     let mut key: Option<String> = None;
     let mut name: Option<String> = None;
+    let mut ref_selector: Option<String> = None;
     let mut kind: Option<String> = None;
+    let mut live = false;
+    let mut live_target: Option<String> = None;
     let mut as_json = false;
 
     let mut i = 0;
@@ -596,12 +616,28 @@ pub(crate) fn cmd_sockets(args: &[String]) -> Result<String, CliError> {
                     .ok_or_else(|| CliError::usage("Missing value after `--name`"))?;
                 name = Some(v.clone());
             }
+            "--ref" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--ref`"))?;
+                ref_selector = Some(v.clone());
+            }
             "--kind" => {
                 i += 1;
                 let v = args
                     .get(i)
                     .ok_or_else(|| CliError::usage("Missing value after `--kind`"))?;
                 kind = Some(v.clone());
+            }
+            "--live" => live = true,
+            "--live-target" | "--target" | "-t" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--live-target`"))?;
+                live_target = Some(v.clone());
+                live = true;
             }
             "--json" => as_json = true,
             arg if arg.starts_with('-') => {
@@ -622,20 +658,94 @@ pub(crate) fn cmd_sockets(args: &[String]) -> Result<String, CliError> {
         i += 1;
     }
 
-    let sockets = if let Some(kind_str) = kind {
-        if file.is_some() || key.is_some() || name.is_some() {
+    if live {
+        if kind.is_some() {
             return Err(CliError::usage(
-                "`sockets --kind` cannot be combined with <file.duckx>, `--key`, or `--name`",
+                "`sockets --kind` cannot be combined with `--live`",
+            ));
+        }
+        let target_hint = live_target.or_else(|| file.as_ref().map(|p| p.display().to_string()));
+        let inst = duckx_core::live::resolve_live_instance(target_hint.as_deref())
+            .map_err(CliError::not_found)?;
+        let keys = key.into_iter().collect();
+        let data = crate::live_client::send_live_request(
+            &inst,
+            duckx_core::live::LiveRequest::Inspect {
+                mode: "sockets".to_string(),
+                ref_selector,
+                tree: false,
+                keys,
+                kind: None,
+                name,
+                parent: None,
+                in_rect: None,
+                full: false,
+                sockets: true,
+                text: false,
+                width: None,
+                height: None,
+            },
+        )?;
+        let raw_sockets = data
+            .get("sockets")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+        if as_json {
+            return serde_json::to_string_pretty(&raw_sockets)
+                .map_err(|e| CliError::parse(e.to_string()));
+        }
+        let Some(arr) = raw_sockets.as_array() else {
+            return Ok("No sockets\n".to_string());
+        };
+        if arr.is_empty() {
+            return Ok("No sockets\n".to_string());
+        }
+        let mut out = String::new();
+        for s in arr {
+            let sk = s.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let dir = s.get("dir").and_then(|v| v.as_str()).unwrap_or("");
+            let ty = s.get("ty").and_then(|v| v.as_str()).unwrap_or("");
+            let tag = s
+                .get("handle_tag")
+                .and_then(|v| v.as_str())
+                .map(|t| format!(": {t}"))
+                .unwrap_or_default();
+            let multi = s.get("multi").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mask = s.get("mask").and_then(|v| v.as_bool()).unwrap_or(false);
+            out.push_str(&format!(
+                "  {} ({}, {}{}{}{})\n",
+                sk,
+                dir,
+                ty,
+                tag,
+                if multi { ", multi" } else { "" },
+                if mask { ", mask" } else { "" }
+            ));
+        }
+        return Ok(out);
+    }
+
+    let sockets = if let Some(kind_str) = kind {
+        if file.is_some() || key.is_some() || name.is_some() || ref_selector.is_some() {
+            return Err(CliError::usage(
+                "`sockets --kind` cannot be combined with <file.duckx>, `--ref`, `--key`, or `--name`",
             ));
         }
         let payload = resolve_kind_payload(&kind_str)?;
         socket_infos_for_payload(&payload)
     } else {
         let path = file.ok_or_else(|| {
-            CliError::usage("Provide either `--kind <kind>` or `<file.duckx> --key <key>`")
+            CliError::usage(
+                "Provide `--kind <kind>`, `<file.duckx> --key <key>`, or `--live --ref <selector>`",
+            )
         })?;
         let loaded = load_package_from_path(&path)?;
-        let id = if let Some(k) = &key {
+        let id = if let Some(sel) = &ref_selector {
+            duckx_core::resolve_object_reference(&loaded.document, sel)
+                .into_iter()
+                .next()
+                .ok_or_else(|| CliError::not_found(format!("Object matching `{sel}` not found")))?
+        } else if let Some(k) = &key {
             loaded
                 .document
                 .object_by_key(k)
@@ -649,7 +759,7 @@ pub(crate) fn cmd_sockets(args: &[String]) -> Result<String, CliError> {
                 .ok_or_else(|| CliError::not_found(format!("Object named `{n}` not found")))?
         } else {
             return Err(CliError::usage(
-                "Missing `--key <key>` or `--name <name>` for `sockets <file.duckx>`",
+                "Missing `--ref`, `--key <key>`, or `--name <name>` for `sockets <file.duckx>`",
             ));
         };
         inspect_object(&loaded.document, id, false)
@@ -685,6 +795,7 @@ pub(crate) fn cmd_sockets(args: &[String]) -> Result<String, CliError> {
 
 pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
     let mut kind: Option<String> = None;
+    let mut cmd: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -695,14 +806,26 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
                     .ok_or_else(|| CliError::usage("Missing value after `--kind`"))?;
                 kind = Some(v.clone());
             }
+            "--cmd" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("Missing value after `--cmd`"))?;
+                cmd = Some(v.clone());
+            }
             "--json" => {}
+            "--help" | "-h" => {
+                return Ok(crate::subcommand_usage("schema")
+                    .expect("schema usage")
+                    .to_string());
+            }
             arg if arg.starts_with('-') => {
                 return Err(CliError::usage(format!(
                     "Unknown flag `{arg}` for `schema`"
                 )));
             }
             arg => {
-                if kind.is_none() {
+                if kind.is_none() && cmd.is_none() {
                     kind = Some(arg.to_string());
                 } else {
                     return Err(CliError::usage(
@@ -712,6 +835,29 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
             }
         }
         i += 1;
+    }
+
+    if kind.is_some() && cmd.is_some() {
+        return Err(CliError::usage(
+            "`--kind` and `--cmd` are mutually exclusive for `schema`",
+        ));
+    }
+
+    if let Some(cmd_name) = cmd {
+        let needle = cmd_name.trim();
+        let entry = command_catalog()
+            .into_iter()
+            .find(|doc| doc.cmd.eq_ignore_ascii_case(needle))
+            .ok_or_else(|| CliError::not_found(format!("Unknown command `{needle}`")))?;
+        let value = serde_json::json!({
+            "cmd": entry.cmd,
+            "summary": entry.summary,
+            "required": entry.required,
+            "optional": entry.optional,
+            "batch_ref_syntax": "Use `\"as\": \"alias\"` on any creation/group/duplicate/pathfinder command and reference `\"$alias\"` or `\"$alias[0]\"` in subsequent commands. `exec` returns bound aliases in `aliases` (when non-empty). Commands taking object keys also accept unique `ref` selectors (`\"Parent/Child\"`, unique `\"Name\"`, or `\"Name#key\"`).",
+            "color_format": "Rgba accepts `{ \"r\", \"g\", \"b\", \"a\" }` (0..=1) or CSS hex strings (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`).",
+        });
+        return serde_json::to_string_pretty(&value).map_err(|e| CliError::parse(e.to_string()));
     }
 
     if let Some(kind_str) = kind {
@@ -791,12 +937,21 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
             if let Some(sub) = node.kind().subcategory() {
                 map.insert("subcategory".to_string(), serde_json::json!(sub.as_str()));
             }
+            if node.kind() == NodeKind::PhotoMask {
+                map.insert(
+                    "notes".to_string(),
+                    serde_json::json!(
+                        "linear_gradient polarity: `start` -> `end` evaluates from 1.0 (white) to 0.0 (black). Set `invert: true` to ramp from 0.0 to 1.0 (e.g., when blending A -> B in `mix`)."
+                    ),
+                );
+            }
         }
         if canonical == "path" {
             value.as_object_mut().expect("schema object").insert(
                 "paint_formats".to_string(),
                 serde_json::json!({
                     "solid": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 },
+                    "solid_hex": "#RGB | #RGBA | #RRGGBB | #RRGGBBAA (accepted anywhere Rgba is deserialized)",
                     "linear": {
                         "kind": "linear",
                         "start": [0.0, 0.5],
@@ -846,6 +1001,7 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
                     },
                     "freeform": {
                         "kind": "freeform",
+                        "falloff": "f32 IDW exponent 0.5..=6.0 (optional, default 2.0; lower = smoother)",
                         "points": [
                             { "pos": [0.2, 0.2], "color": { "r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0 }, "spread": "f32 (optional, default 1.0)" },
                             { "pos": [0.8, 0.8], "color": { "r": 0.0, "g": 0.0, "b": 1.0, "a": 1.0 } }
@@ -898,7 +1054,8 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
         .collect();
     let value = serde_json::json!({
         "payload_kinds": supported_payload_kinds(),
-        "batch_ref_syntax": "Use `\"as\": \"alias\"` on any creation/group/duplicate/pathfinder command and reference `\"$alias\"` or `\"$alias[0]\"` in subsequent commands.",
+        "batch_ref_syntax": "Use `\"as\": \"alias\"` on any creation/group/duplicate/pathfinder command and reference `\"$alias\"` or `\"$alias[0]\"` in subsequent commands. `exec` returns bound aliases in `aliases` (when non-empty). Commands taking object keys also accept unique `ref` selectors (`\"Parent/Child\"`, unique `\"Name\"`, or `\"Name#key\"`).",
+        "color_format": "Rgba accepts `{ \"r\", \"g\", \"b\", \"a\" }` (0..=1) or CSS hex strings (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`).",
         "commands": command_catalog(),
         "nodes": node_catalog(),
         "blend_modes": blend_modes,

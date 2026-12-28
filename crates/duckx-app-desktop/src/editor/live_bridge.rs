@@ -1072,6 +1072,11 @@ fn rgba_to_ui(r: Rgba) -> Color {
     super::ui_color(r)
 }
 
+enum LiveHandleResult {
+    Ready(LiveResponse),
+    Background(Box<dyn FnOnce() -> LiveResponse + Send + 'static>),
+}
+
 impl Editor {
     /// Starts the async GPUI receiver draining incoming loopback live-bridge requests.
     pub(crate) fn start_live_bridge(&mut self, cx: &mut Context<Self>) {
@@ -1080,11 +1085,20 @@ impl Editor {
         };
         cx.spawn(async move |this, cx| {
             while let Some(inbound) = rx.next().await {
-                let response =
-                    this.update(cx, |this, cx| this.handle_live_request(inbound.request, cx));
-                match response {
-                    Ok(resp) => {
+                let outcome =
+                    this.update(cx, |this, cx| this.handle_live_request_async(inbound.request, cx));
+                match outcome {
+                    Ok(LiveHandleResult::Ready(resp)) => {
                         let _ = inbound.reply.send(resp);
+                    }
+                    Ok(LiveHandleResult::Background(work)) => {
+                        let reply = inbound.reply;
+                        cx.background_executor()
+                            .spawn(async move {
+                                let resp = work();
+                                let _ = reply.send(resp);
+                            })
+                            .detach();
                     }
                     Err(_) => {
                         let _ = inbound.reply.send(LiveResponse::err(
@@ -1197,6 +1211,7 @@ impl Editor {
             title: self.live_document_title(),
             epoch: self.session.epoch(),
             dirty: self.session.is_dirty(),
+            object_count: doc.object_count(),
             tool: self.session.context().tool().as_id().to_string(),
             mode: format!("{:?}", self.session.context().mode()),
             viewport: LiveViewportSnapshot {
@@ -1219,6 +1234,44 @@ impl Editor {
             .and_then(|n| n.to_str())
             .unwrap_or("Untitled")
             .to_string()
+    }
+
+    fn handle_live_request_async(
+        &mut self,
+        request: LiveRequest,
+        cx: &mut Context<Self>,
+    ) -> LiveHandleResult {
+        match request {
+            LiveRequest::RenderNode {
+                sink,
+                format,
+                max_edge,
+                include_preview,
+            } => self.prepare_live_render_node(
+                sink.as_deref(),
+                format.as_deref(),
+                max_edge,
+                include_preview,
+            ),
+            LiveRequest::Export {
+                ref_selector,
+                frame,
+                keys,
+                format,
+                scale,
+                padding,
+                background,
+            } => self.prepare_live_export(
+                ref_selector.as_deref(),
+                frame.as_deref(),
+                &keys,
+                format.as_deref(),
+                scale,
+                padding,
+                background,
+            ),
+            other => LiveHandleResult::Ready(self.handle_live_request(other, cx)),
+        }
     }
 
     fn handle_live_request(
@@ -1424,12 +1477,16 @@ impl Editor {
                 let effective_atomic = atomic || strict;
                 let results = if effective_atomic {
                     self.session
-                        .dispatch_batch_atomic_with_policy(commands.clone(), tx_label, &policy)
+                        .dispatch_batch_atomic_with_policy_and_aliases(
+                            commands.clone(),
+                            tx_label,
+                            &policy,
+                        )
                 } else {
                     self.session
-                        .dispatch_batch_with_policy(commands.clone(), &policy)
+                        .dispatch_batch_with_policy_and_aliases(commands.clone(), &policy)
                 };
-                let results = match results {
+                let (results, aliases) = match results {
                     Ok(r) => r,
                     Err(e) => return LiveResponse::err("exec", e),
                 };
@@ -1449,7 +1506,11 @@ impl Editor {
                     match res {
                         CommandResult::ObjectCreated { key } => {
                             if let Some(id) = self.session.document().object_by_key(key)
-                                && let Some(a) = self.session.document().world_aabb(id)
+                                && let Some(a) = self
+                                    .session
+                                    .document()
+                                    .object_tight_aabb(id)
+                                    .or_else(|| self.session.document().world_aabb(id))
                             {
                                 created_bounds.insert(key.clone(), json!(aabb_array(a)));
                             }
@@ -1457,7 +1518,11 @@ impl Editor {
                         CommandResult::ObjectsCreated { keys } => {
                             for key in keys {
                                 if let Some(id) = self.session.document().object_by_key(key)
-                                    && let Some(a) = self.session.document().world_aabb(id)
+                                    && let Some(a) = self
+                                        .session
+                                        .document()
+                                        .object_tight_aabb(id)
+                                        .or_else(|| self.session.document().world_aabb(id))
                                 {
                                     created_bounds.insert(key.clone(), json!(aabb_array(a)));
                                 }
@@ -1539,6 +1604,10 @@ impl Editor {
                     "file_path": self.doc_io.path.as_ref().map(|p| p.display().to_string()),
                     "observation": observation,
                 });
+                if !aliases.is_empty() {
+                    payload["aliases"] =
+                        serde_json::Value::Object(duckx_core::batch_aliases_to_json(&aliases));
+                }
                 if let Some(crit) = critique {
                     payload["critique"] = serde_json::Value::String(crit);
                 }
@@ -1613,7 +1682,369 @@ impl Editor {
                     Err(e) => LiveResponse::err("io", format!("Failed to save: {e}")),
                 }
             }
+            LiveRequest::Export { .. } | LiveRequest::RenderNode { .. } => {
+                unreachable!("Export and RenderNode are dispatched via handle_live_request_async")
+            }
         }
+    }
+
+    fn discover_live_fonts() -> Vec<duckx_render::RasterTextFont> {
+        let mut font_dirs = vec![PathBuf::from("assets/fonts")];
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            font_dirs.push(dir.join("assets").join("fonts"));
+            font_dirs.push(dir.join("..").join("assets").join("fonts"));
+            font_dirs.push(dir.join("..").join("..").join("assets").join("fonts"));
+        }
+        let mut extra_fonts = Vec::new();
+        for dir in font_dirs {
+            if dir.is_dir() {
+                extra_fonts.extend(duckx_render::discover_bundled_fonts_in(&dir));
+            }
+        }
+        extra_fonts
+    }
+
+    fn prepare_live_render_node(
+        &self,
+        sink: Option<&str>,
+        format: Option<&str>,
+        max_edge: Option<u32>,
+        include_preview: bool,
+    ) -> LiveHandleResult {
+        let doc = self.session.document();
+        let sink_id = if let Some(sel) = sink.map(str::trim).filter(|s| !s.is_empty()) {
+            let refs = resolve_object_reference(doc, sel);
+            let preferred = refs
+                .iter()
+                .copied()
+                .find(|&id| {
+                    matches!(
+                        doc.object_payload_ref(id),
+                        Some(Payload::Node(n)) if n.kind() == duckx_core::NodeKind::ImageOutput
+                    )
+                })
+                .or_else(|| refs.first().copied())
+                .or_else(|| doc.object_by_key(sel))
+                .or_else(|| doc.objects_by_name(sel).into_iter().next());
+            let Some(id) = preferred else {
+                return LiveHandleResult::Ready(LiveResponse::err(
+                    "not_found",
+                    format!("No sink node matching `{sel}`"),
+                ));
+            };
+            id
+        } else {
+            let found = doc.stack_order().into_iter().find(|&id| {
+                matches!(
+                    doc.object_payload_ref(id),
+                    Some(Payload::Node(n)) if n.kind() == duckx_core::NodeKind::ImageOutput
+                )
+            });
+            let Some(id) = found else {
+                return LiveHandleResult::Ready(LiveResponse::err(
+                    "not_found",
+                    "No ImageOutput sink node found in document",
+                ));
+            };
+            id
+        };
+
+        let sink_format = match doc.object_payload(sink_id) {
+            Some(Payload::Node(node)) => match &node.params {
+                duckx_core::NodeParams::ImageOutput(settings) => settings.format,
+                _ => {
+                    return LiveHandleResult::Ready(LiveResponse::err(
+                        "usage",
+                        "Selected node is not a valid ImageOutput sink",
+                    ));
+                }
+            },
+            _ => {
+                return LiveHandleResult::Ready(LiveResponse::err(
+                    "usage",
+                    "Selected object is not a valid ImageOutput sink",
+                ));
+            }
+        };
+
+        let target_format = match format.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match duckx_core::OutputImageFormat::parse(raw) {
+                Some(fmt) => fmt,
+                None => {
+                    return LiveHandleResult::Ready(LiveResponse::err(
+                        "usage",
+                        format!(
+                            "Unsupported render-node format `{raw}` (expected png, jpeg, tiff, exr, webp, bmp, tga, qoi, hdr, or pnm)"
+                        ),
+                    ));
+                }
+            },
+            None => sink_format,
+        };
+
+        let resolution = match max_edge {
+            Some(px) => duckx_render::EvalResolution::Preview(
+                duckx_core::PreviewResolution::LongEdge(px.clamp(64, 16384)),
+            ),
+            None => duckx_render::EvalResolution::Full,
+        };
+
+        let sink_key = doc
+            .object(sink_id)
+            .map(|o| o.key().to_string())
+            .unwrap_or_default();
+        let epoch = self.session.epoch();
+        let extra_fonts = Self::discover_live_fonts();
+        let images = &self.images;
+        let Some(snapshot) = duckx_render::NodeEvalSnapshot::capture_with_fonts(
+            doc,
+            sink_id,
+            resolution,
+            None,
+            |asset| images.decoded(asset).cloned(),
+            &extra_fonts,
+        ) else {
+            return LiveHandleResult::Ready(LiveResponse::err(
+                "render",
+                "Selected node is not a valid ImageOutput sink",
+            ));
+        };
+
+        let shared_cache = self.nodes.engine.shared_cache();
+        let py_worker = std::sync::Arc::clone(&self.ai.python_worker);
+        LiveHandleResult::Background(Box::new(move || {
+            let py_exec = crate::editor::python_executor::PythonNodeExecutor::new(py_worker);
+            let decoded = match duckx_render::eval_snapshot_blocking_with_cache(
+                &snapshot,
+                &shared_cache,
+                Some(&py_exec),
+            ) {
+                Ok(img) => img,
+                Err(e) => return LiveResponse::err("render", e),
+            };
+            let encoded = match duckx_render::encode_image(
+                &decoded,
+                target_format,
+                &duckx_render::ImageEncodeOptions::default(),
+            ) {
+                Ok(b) => b,
+                Err(e) => return LiveResponse::err("render", e),
+            };
+
+            let mut payload = json!({
+                "ok": true,
+                "sink": sink_key,
+                "format": target_format.as_str(),
+                "mime": target_format.mime_type(),
+                "width": decoded.width,
+                "height": decoded.height,
+                "channels": decoded.channel_count(),
+                "has_alpha": decoded.has_transparency(),
+                "custom_channels": decoded.extra_channel_names(),
+                "bytes": encoded.len(),
+                "data_base64": duckx_core::encode_base64(&encoded),
+                "epoch": epoch,
+            });
+            if include_preview && !target_format.is_web_previewable() {
+                match duckx_render::encode_png(&decoded) {
+                    Ok(png) => {
+                        payload["preview_png_base64"] =
+                            serde_json::Value::String(duckx_core::encode_base64(&png));
+                    }
+                    Err(e) => return LiveResponse::err("render", e),
+                }
+            }
+            LiveResponse::ok(payload)
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_live_export(
+        &self,
+        ref_selector: Option<&str>,
+        frame: Option<&str>,
+        keys: &[String],
+        format: Option<&str>,
+        scale: Option<f32>,
+        padding: f32,
+        background: Option<[f32; 4]>,
+    ) -> LiveHandleResult {
+        if ref_selector.is_some() && (frame.is_some() || !keys.is_empty()) {
+            return LiveHandleResult::Ready(LiveResponse::err(
+                "usage",
+                "`ref_selector` cannot be combined with `frame` or `keys`",
+            ));
+        }
+        if frame.is_some() && !keys.is_empty() {
+            return LiveHandleResult::Ready(LiveResponse::err(
+                "usage",
+                "`frame` and `keys` are mutually exclusive",
+            ));
+        }
+        if !padding.is_finite() || padding < 0.0 {
+            return LiveHandleResult::Ready(LiveResponse::err(
+                "usage",
+                "`padding` must be finite and >= 0",
+            ));
+        }
+        if let Some(s) = scale
+            && (!s.is_finite() || s <= 0.0)
+        {
+            return LiveHandleResult::Ready(LiveResponse::err(
+                "usage",
+                "`scale` must be finite and > 0",
+            ));
+        }
+
+        let doc = self.session.document();
+        let mut target_ids: Vec<ObjectId> = Vec::new();
+        if let Some(sel) = ref_selector {
+            let ids = resolve_object_reference(doc, sel);
+            if ids.is_empty() {
+                return LiveHandleResult::Ready(LiveResponse::err(
+                    "not_found",
+                    format!("No object matching `{sel}`"),
+                ));
+            }
+            target_ids.extend(ids);
+        } else if let Some(sel) = frame {
+            if let Some(id) = doc
+                .object_by_key(sel)
+                .filter(|&id| duckx_core::is_frame(doc, id))
+            {
+                target_ids.push(id);
+            } else {
+                let matches: Vec<ObjectId> = doc
+                    .objects_by_name(sel)
+                    .into_iter()
+                    .filter(|&id| duckx_core::is_frame(doc, id))
+                    .collect();
+                match matches.len() {
+                    1 => target_ids.push(matches[0]),
+                    0 => {
+                        return LiveHandleResult::Ready(LiveResponse::err(
+                            "not_found",
+                            format!("Frame `{sel}` not found"),
+                        ));
+                    }
+                    n => {
+                        return LiveHandleResult::Ready(LiveResponse::err(
+                            "usage",
+                            format!("Frame name `{sel}` is ambiguous ({n} matches); pass its key"),
+                        ));
+                    }
+                }
+            }
+        } else {
+            for key in keys {
+                let Some(id) = doc.object_by_key(key) else {
+                    return LiveHandleResult::Ready(LiveResponse::err(
+                        "not_found",
+                        format!("Object key `{key}` not found"),
+                    ));
+                };
+                target_ids.push(id);
+            }
+        }
+
+        let bg = background.map(|[r, g, b, a]| Rgba::new(r, g, b, a));
+        let fmt_raw = format
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        let epoch = self.session.epoch();
+
+        if fmt_raw == "svg" {
+            return LiveHandleResult::Ready(
+                match duckx_render::export_document_objects_to_svg(doc, &target_ids, padding, bg) {
+                    Ok(output) => {
+                        let bytes = output.svg.as_bytes();
+                        LiveResponse::ok(json!({
+                            "ok": true,
+                            "format": "svg",
+                            "mime": "image/svg+xml",
+                            "width": output.width.round().max(1.0) as u32,
+                            "height": output.height.round().max(1.0) as u32,
+                            "bytes": bytes.len(),
+                            "data_base64": duckx_core::encode_base64(bytes),
+                            "epoch": epoch,
+                        }))
+                    }
+                    Err(e) => LiveResponse::err("render", e),
+                },
+            );
+        }
+
+        let (canonical_fmt, raster_fmt, mime) = match fmt_raw.as_str() {
+            "png" => ("png", duckx_render::RasterFormat::Png, "image/png"),
+            "jpg" | "jpeg" => ("jpeg", duckx_render::RasterFormat::Jpeg, "image/jpeg"),
+            "webp" => ("webp", duckx_render::RasterFormat::WebP, "image/webp"),
+            "bmp" => ("bmp", duckx_render::RasterFormat::Bmp, "image/bmp"),
+            "tga" => ("tga", duckx_render::RasterFormat::Tga, "image/tga"),
+            "qoi" => ("qoi", duckx_render::RasterFormat::Qoi, "image/qoi"),
+            "tif" | "tiff" => ("tiff", duckx_render::RasterFormat::Tiff, "image/tiff"),
+            other => {
+                return LiveHandleResult::Ready(LiveResponse::err(
+                    "usage",
+                    format!(
+                        "Unsupported export format `{other}` (expected png, jpeg, webp, bmp, tga, qoi, tiff, svg)"
+                    ),
+                ));
+            }
+        };
+
+        let opts = duckx_render::DocumentRasterOptions {
+            format: raster_fmt,
+            extra_fonts: &[],
+            scale,
+            padding,
+            background: bg,
+            include_cards_and_frames: true,
+            ..duckx_render::DocumentRasterOptions::default()
+        };
+        let images = &self.images;
+        let collected = match duckx_render::collect_document_raster_items_for_export(
+            doc,
+            &target_ids,
+            &opts,
+            |asset| images.decoded(asset).cloned(),
+        ) {
+            Ok(c) => c,
+            Err(e) => return LiveHandleResult::Ready(LiveResponse::err("render", e)),
+        };
+        let extra_fonts = if collected.has_text {
+            Self::discover_live_fonts()
+        } else {
+            Vec::new()
+        };
+        let composite = duckx_render::RasterCompositeOptions {
+            scale,
+            padding,
+            background: bg,
+        };
+        LiveHandleResult::Background(Box::new(move || {
+            match duckx_render::rasterize_items_with_options(
+                &collected.items,
+                raster_fmt,
+                &extra_fonts,
+                &composite,
+            ) {
+                Ok(output) => LiveResponse::ok(json!({
+                    "ok": true,
+                    "format": canonical_fmt,
+                    "mime": mime,
+                    "width": output.pixel_width,
+                    "height": output.pixel_height,
+                    "bytes": output.encoded_bytes.len(),
+                    "data_base64": duckx_core::encode_base64(&output.encoded_bytes),
+                    "epoch": epoch,
+                })),
+                Err(e) => LiveResponse::err("render", e),
+            }
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1843,9 +2274,17 @@ impl Editor {
                 let mut matched_ids = Vec::new();
                 for (id, obj) in doc.iter_objects() {
                     if let Some(k) = kind {
-                        let ok = doc
-                            .object_payload_ref(id)
-                            .is_some_and(|p| duckx_core::payload_kind(p) == k);
+                        let kf = k.trim();
+                        let ok = if let Some(nk) = kf.strip_prefix("node:") {
+                            matches!(
+                                doc.object_payload_ref(id),
+                                Some(Payload::Node(n)) if n.kind().as_str().eq_ignore_ascii_case(nk)
+                            )
+                        } else {
+                            let canonical = duckx_core::canonical_kind_name(kf);
+                            doc.object_payload_ref(id)
+                                .is_some_and(|p| duckx_core::payload_kind(p) == canonical)
+                        };
                         if !ok {
                             continue;
                         }
@@ -1856,10 +2295,13 @@ impl Editor {
                         continue;
                     }
                     if let Some(p_key) = parent {
-                        let matches = obj
-                            .parent()
-                            .and_then(|pid| doc.object(pid))
-                            .is_some_and(|po| po.key() == p_key);
+                        let matches = if matches!(p_key, "root" | "none") {
+                            obj.parent().is_none()
+                        } else {
+                            obj.parent()
+                                .and_then(|pid| doc.object(pid))
+                                .is_some_and(|po| po.key() == p_key)
+                        };
                         if !matches {
                             continue;
                         }
@@ -1896,7 +2338,29 @@ impl Editor {
                 }
             }
             "flows" => {
-                let flows = inspect_flows(doc);
+                let flows = if let Some(sel) = ref_selector {
+                    let roots = resolve_object_reference(doc, sel);
+                    if roots.is_empty() {
+                        return LiveResponse::err("not_found", format!("No object matching `{sel}`"));
+                    }
+                    let subtree_keys: HashSet<String> = collect_subtree_ids(doc, &roots)
+                        .into_iter()
+                        .filter_map(|id| doc.object(id).map(|o| o.key().to_string()))
+                        .collect();
+                    let touches = |end: &duckx_core::FlowEndInspect| {
+                        matches!(
+                            end,
+                            duckx_core::FlowEndInspect::Object { key, .. }
+                                if subtree_keys.contains(key)
+                        )
+                    };
+                    inspect_flows(doc)
+                        .into_iter()
+                        .filter(|f| touches(&f.from) || touches(&f.to))
+                        .collect()
+                } else {
+                    inspect_flows(doc)
+                };
                 if text {
                     LiveResponse::ok(json!({ "text": flows_text(&flows) }))
                 } else {
@@ -1905,6 +2369,33 @@ impl Editor {
                         Err(e) => LiveResponse::err("serialize", e.to_string()),
                     }
                 }
+            }
+            "sockets" => {
+                let target_id = if let Some(sel) = ref_selector {
+                    resolve_object_reference(doc, sel).into_iter().next()
+                } else if let Some(key) = keys.first() {
+                    doc.object_by_key(key)
+                } else if let Some(n) = name {
+                    doc.objects_by_name(n).into_iter().next()
+                } else {
+                    return LiveResponse::err(
+                        "usage",
+                        "Provide `ref_selector`, `keys`, or `name` for live `sockets` inspect",
+                    );
+                };
+                let Some(id) = target_id else {
+                    return LiveResponse::err("not_found", "No matching object found");
+                };
+                let Some(info) = duckx_core::inspect_object(doc, id, false) else {
+                    return LiveResponse::err("not_found", "Object payload missing");
+                };
+                LiveResponse::ok(json!({
+                    "ok": true,
+                    "key": info.key,
+                    "name": info.name,
+                    "kind": info.kind,
+                    "sockets": info.sockets,
+                }))
             }
             other => LiveResponse::err(
                 "unsupported",

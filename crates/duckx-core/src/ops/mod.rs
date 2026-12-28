@@ -63,8 +63,9 @@ pub use frame::{
     MergeFrameFrom, SetFrameSource, SetParents, append_frame_snapshot, merge_frame_into_document,
 };
 pub use group::{
-    EnsureGroupInterface, GroupNodes, GroupObjects, MakeClippingMask, ReleaseClippingMask,
-    UngroupObjects,
+    EnsureGroupInterface, GroupNodes, GroupObjects, GroupObjectsNamed, MakeClippingMask,
+    MakeClippingMaskNamed,
+    ReleaseClippingMask, UngroupObjects,
 };
 pub(crate) use history::ObjectDelta;
 pub use history::{CommittedEdit, History};

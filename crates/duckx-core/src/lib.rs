@@ -67,6 +67,7 @@ pub use clipboard::{ClipboardBundle, ClipboardConnection, ClipboardObject};
 pub use command::{
     AlignKindParam, AlignTargetParam, Command, CommandResult, CrossAlign, DistributeKindParam,
     FsPolicy, ParentChange, PathfinderOpParam, RelativePlacement, StackDirection, StackMoveParam,
+    batch_aliases_to_json,
 };
 pub use context::{Context, EditorMode, Selection, ToolKind, Viewport};
 pub use data::{
@@ -86,10 +87,13 @@ pub use data::{
     FreeformPoint, GradientSpread,
     GradientStop, Group, GroupPort,
     GroupPortNumberConfig, GroupPortValue, HandleTag, Image, ImageInputSource, LensEffects, Line,
+    DEFAULT_FREEFORM_FALLOFF,
     LinearGradient, LogicOp,
     MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS, MAX_COLOR_RAMP_STOPS, MAX_COMPARE_EPSILON,
-    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MAX_FREEFORM_POINTS, MAX_RASTER_EDGE,
-    MIN_COLOR_RAMP_STOPS, MIN_COMPARE_EPSILON, MIN_FREEFORM_POINTS, MapRangeInterpolation, Markdown,
+    MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, MAX_FREEFORM_FALLOFF, MAX_FREEFORM_POINTS,
+    MAX_RASTER_EDGE,
+    MIN_COLOR_RAMP_STOPS, MIN_COMPARE_EPSILON, MIN_FREEFORM_FALLOFF, MIN_FREEFORM_POINTS,
+    MapRangeInterpolation, Markdown,
     MarkdownFormat, MathOp,
     NodeCategory, ClampMode,
     NodeGroupData, NodeKind, NodeParams, NodePayload, NodeSubcategory, NoiseColorMode,
@@ -176,8 +180,9 @@ pub use ops::{
     DistributePathPoints, DuplicateNodeWithWires, DuplicateNodesWithWires, DuplicateObjectIds,
     DuplicateObjects,
     EnsureGroupInterface, FrameImport, FrameMember, FrameSnapshot, FrameSyncMode, FrameWire,
-    GroupNodes, GroupObjects, HandleKeys, History, ImportFrames, ImportSharedNodes, LineEndpoint,
-    MakeClippingMask, MakeCompoundPath, MergeFrameFrom, MergePathPoints, ModalKind, MoveConnection,
+    GroupNodes, GroupObjects, GroupObjectsNamed, HandleKeys, History, ImportFrames,
+    ImportSharedNodes, LineEndpoint,
+    MakeClippingMask, MakeClippingMaskNamed, MakeCompoundPath, MergeFrameFrom, MergePathPoints, ModalKind, MoveConnection,
     MoveConnectionSource, NewObject, NudgeDistance, NudgeObjectIds, NudgeSelection, OneShot,
     OpReject, OpResult, OutlineStroke, PasteObjects, PastePathSubpaths, PathfinderApply,
     PathfinderOp, PlaceNodeOnWire, ReleaseClippingMask, ReleaseCompoundPath, RemoveBlendLayer,
@@ -205,8 +210,8 @@ pub use paths::AppPaths;
 pub use schema::{
     DocumentInspect, FlowEndInspect, FlowInspect, FlowPointerInspect, InspectOptions,
     NodeCatalogEntry, ObjectInspect, SocketInfo, TransformInspect, WireInspect,
-    build_session_snapshot, canonical_kind_name, collect_subtree_ids, default_payload_for_kind,
-    flows_text,
+    build_session_snapshot, canonical_kind_name, collect_subtree_ids, decode_base64,
+    default_payload_for_kind, encode_base64, flows_text,
     format_object_reference, inspect_document, inspect_document_with_options, inspect_flows,
     inspect_object, inspect_object_with_options, inspect_subtree, inspect_subtree_with_options,
     json_merge_patch, node_catalog, node_from_json, object_hierarchy_path, patch_existing_payload,

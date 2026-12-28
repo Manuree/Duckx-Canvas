@@ -1,7 +1,7 @@
 //! Floating ContextMenu (`180px` wide Medium Frame by default, DESIGN.md §2, §9.2)
 //! with interactive flyout submenus.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -20,6 +20,8 @@ use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, MotionDuration, The
 pub type MenuSelectCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 pub type SubmenuChangeCallback = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
 pub type MenuDismissCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+const MAX_SUBMENU_DEPTH: usize = 8;
 
 /// Compact icon-only action rendered inside a [`ContextMenuItem::IconRow`] quick-action strip.
 #[derive(Clone, Debug)]
@@ -385,6 +387,43 @@ impl ContextMenu {
         point(x, y)
     }
 
+    /// Returns `true` if `target_id` matches the `id` of any submenu-bearing item
+    /// anywhere inside `items` (at any nesting depth).
+    pub(crate) fn contains_submenu_id(items: &[ContextMenuItem], target_id: &str) -> bool {
+        items.iter().any(|item| match item {
+            ContextMenuItem::Action { id, submenu, .. } if !submenu.is_empty() => {
+                id.as_ref() == target_id || Self::contains_submenu_id(submenu, target_id)
+            }
+            _ => false,
+        })
+    }
+
+    fn next_submenu_on_hover(
+        has_submenu: bool,
+        id: &SharedString,
+        is_direct_open: bool,
+        open_submenu: Option<&SharedString>,
+        parent_submenu_id: Option<&SharedString>,
+    ) -> Option<Option<SharedString>> {
+        if has_submenu {
+            (!is_direct_open).then(|| Some(id.clone()))
+        } else {
+            (open_submenu != parent_submenu_id).then(|| parent_submenu_id.cloned())
+        }
+    }
+
+    fn next_submenu_on_click(
+        id: &SharedString,
+        is_branch_open: bool,
+        parent_submenu_id: Option<&SharedString>,
+    ) -> Option<SharedString> {
+        if is_branch_open {
+            parent_submenu_id.cloned()
+        } else {
+            Some(id.clone())
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_panel(
         id_prefix: &str,
@@ -394,9 +433,11 @@ impl ContextMenu {
         submenu_on_left: bool,
         frame_tier: FrameTier,
         open_submenu: Option<&SharedString>,
+        parent_submenu_id: Option<&SharedString>,
+        depth: usize,
         on_select: &Option<MenuSelectCallback>,
         on_submenu_change: &Option<SubmenuChangeCallback>,
-        sub_bounds_cell: &Rc<Cell<Option<Bounds<Pixels>>>>,
+        sub_bounds_list: &Rc<RefCell<Vec<Bounds<Pixels>>>>,
         theme: &Theme,
         density: Density,
     ) -> AnyElement {
@@ -496,7 +537,8 @@ impl ContextMenu {
                                 let cb = on_select.clone();
                                 let sub_cb = on_submenu_change.clone();
                                 let id_cb = action.id.clone();
-                                let was_open = open_submenu.is_some();
+                                let has_child_open = open_submenu != parent_submenu_id;
+                                let parent_id_hover = parent_submenu_id.cloned();
                                 let tip_title = action.label;
                                 let tip_sc = action.shortcut;
                                 let tip_theme = theme.clone();
@@ -534,9 +576,10 @@ impl ContextMenu {
                                             d = d.active(move |s| s.bg(danger_active));
                                         }
                                         if let Some(sub_f) = sub_cb.clone() {
+                                            let parent_id_move = parent_id_hover.clone();
                                             d = d.on_mouse_move(move |_, w, cx| {
-                                                if was_open {
-                                                    sub_f(None, w, cx);
+                                                if has_child_open {
+                                                    sub_f(parent_id_move.clone(), w, cx);
                                                 }
                                             });
                                         }
@@ -616,8 +659,13 @@ impl ContextMenu {
                         ),
                     };
 
-                let has_submenu = !submenu.is_empty();
-                let is_sub_open = has_submenu && open_submenu.is_some_and(|open| open == &id);
+                let has_submenu = !submenu.is_empty() && depth < MAX_SUBMENU_DEPTH;
+                let is_direct_open =
+                    has_submenu && open_submenu.is_some_and(|open| open == &id);
+                let is_branch_open = has_submenu
+                    && (is_direct_open
+                        || open_submenu
+                            .is_some_and(|open| Self::contains_submenu_id(&submenu, open.as_ref())));
                 let fg = if danger {
                     theme.button.danger_fg
                 } else {
@@ -652,7 +700,7 @@ impl ContextMenu {
                                 .size(px(sizes.icon_small))
                                 .color(if danger {
                                     fg
-                                } else if is_sub_open {
+                                } else if is_branch_open {
                                     theme.text.primary
                                 } else {
                                     theme.text.secondary
@@ -706,12 +754,12 @@ impl ContextMenu {
                     .justify_between()
                     .rounded(small_r)
                     .border_1()
-                    .border_color(if is_sub_open {
+                    .border_color(if is_branch_open {
                         hover_border
                     } else {
                         gpui::transparent_black()
                     })
-                    .when(is_sub_open, |d| d.bg(hover_bg))
+                    .when(is_branch_open, |d| d.bg(hover_bg))
                     .when(disabled, |d| d.opacity(0.42))
                     .when(!disabled, |d| {
                         let bg = if danger { danger_hover } else { hover_bg };
@@ -728,32 +776,30 @@ impl ContextMenu {
                                 .active(move |s| s.bg(danger_active));
                         }
 
-                        if let Some(sub_f) = sub_cb.clone() {
-                            let id_hover = id.clone();
-                            let was_open = open_submenu.is_some();
-                            let already_this = is_sub_open;
+                        if let Some(sub_f) = sub_cb.clone()
+                            && let Some(hover_next) = Self::next_submenu_on_hover(
+                                has_submenu,
+                                &id,
+                                is_direct_open,
+                                open_submenu,
+                                parent_submenu_id,
+                            )
+                        {
                             d = d.on_mouse_move(move |_, w, cx| {
-                                if has_submenu {
-                                    if !already_this {
-                                        sub_f(Some(id_hover.clone()), w, cx);
-                                    }
-                                } else if was_open {
-                                    sub_f(None, w, cx);
-                                }
+                                sub_f(hover_next.clone(), w, cx);
                             });
                         }
 
                         if has_submenu {
                             if let Some(sub_f) = sub_cb {
-                                let id_click = id.clone();
+                                let next = Self::next_submenu_on_click(
+                                    &id,
+                                    is_branch_open,
+                                    parent_submenu_id,
+                                );
                                 d = d.on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                     cx.stop_propagation();
-                                    let next = if is_sub_open {
-                                        None
-                                    } else {
-                                        Some(id_click.clone())
-                                    };
-                                    sub_f(next, w, cx);
+                                    sub_f(next.clone(), w, cx);
                                 });
                             }
                         } else if let Some(f) = cb {
@@ -774,7 +820,7 @@ impl ContextMenu {
                     row = row.child(
                         Icon::new("chevron-right")
                             .size(px(sizes.icon_xs))
-                            .color(if is_sub_open {
+                            .color(if is_branch_open {
                                 theme.text.primary
                             } else {
                                 theme.text.muted
@@ -803,7 +849,7 @@ impl ContextMenu {
                     row = row.child(sc_text);
                 }
 
-                if is_sub_open {
+                if is_branch_open && !disabled {
                     let flyout_prefix = format!("{id_prefix}-sub-{id}");
                     let flyout_panel = Self::render_panel(
                         &flyout_prefix,
@@ -812,10 +858,12 @@ impl ContextMenu {
                         submenu_width,
                         submenu_on_left,
                         frame_tier,
-                        None,
+                        open_submenu,
+                        Some(&id),
+                        depth + 1,
                         on_select,
                         on_submenu_change,
-                        sub_bounds_cell,
+                        sub_bounds_list,
                         theme,
                         density,
                     );
@@ -832,6 +880,7 @@ impl ContextMenu {
                         flyout_slide,
                     );
                     let flyout = div()
+                        .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .child(flyout_panel)
@@ -843,8 +892,9 @@ impl ContextMenu {
                         submenu_on_left,
                         frame_tier,
                         margin: px(layout::CHROME_GAP),
+                        depth,
                         theme: theme.clone(),
-                        sub_bounds_cell: sub_bounds_cell.clone(),
+                        sub_bounds_list: sub_bounds_list.clone(),
                     });
                 } else {
                     group = group.child(row);
@@ -864,7 +914,7 @@ impl ContextMenu {
 impl RenderOnce for ContextMenu {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (theme, density) = resolve_theme(cx, self.theme, self.density);
-        let sub_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+        let sub_bounds_list: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
         let panel = Self::render_panel(
             "ctx",
             self.items,
@@ -873,9 +923,11 @@ impl RenderOnce for ContextMenu {
             self.submenu_on_left,
             self.frame_tier,
             self.open_submenu.as_ref(),
+            None,
+            0,
             &self.on_select,
             &self.on_submenu_change,
-            &sub_bounds,
+            &sub_bounds_list,
             &theme,
             density,
         );
@@ -883,20 +935,22 @@ impl RenderOnce for ContextMenu {
         let had_sub = self.open_submenu.is_some();
         let on_sub = self.on_submenu_change;
         let on_dismiss = self.on_dismiss;
-        let sub_bounds_check = sub_bounds;
+        let sub_bounds_check = sub_bounds_list;
 
         div()
+            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(move |ev, window, cx| {
                 if ev.button != MouseButton::Left {
                     return;
                 }
-                // Flyout lives in a deferred layer outside the main panel's hitbox;
-                // ignore clicks that land inside the open flyout so its rows still fire.
+                // Flyouts live in deferred layers outside the main panel's hitbox;
+                // ignore clicks that land inside any open flyout so its rows still fire.
                 if sub_bounds_check
-                    .get()
-                    .is_some_and(|b| b.contains(&ev.position))
+                    .borrow()
+                    .iter()
+                    .any(|b| b.contains(&ev.position))
                 {
                     return;
                 }
@@ -934,8 +988,9 @@ struct ContextMenuFlyoutAnchor {
     submenu_on_left: bool,
     frame_tier: FrameTier,
     margin: Pixels,
+    depth: usize,
     theme: Theme,
-    sub_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+    sub_bounds_list: Rc<RefCell<Vec<Bounds<Pixels>>>>,
 }
 
 impl Element for ContextMenuFlyoutAnchor {
@@ -986,9 +1041,11 @@ impl Element for ContextMenuFlyoutAnchor {
                 self.margin,
                 &self.theme,
             );
-            self.sub_bounds_cell
-                .set(Some(Bounds::new(origin, flyout_size)));
-            window.defer_draw(flyout, origin, 4, None);
+            let mut list = self.sub_bounds_list.borrow_mut();
+            list.truncate(self.depth);
+            list.push(Bounds::new(origin, flyout_size));
+            drop(list);
+            window.defer_draw(flyout, origin, 4 + self.depth, None);
         }
     }
 
@@ -1192,5 +1249,125 @@ mod tests {
             &theme,
         );
         assert_eq!(flipped_right, point(px(219.0), px(195.0)));
+    }
+
+    #[test]
+    fn contains_submenu_id_tracks_nested_depths() {
+        let items = vec![
+            super::ContextMenuItem::icon_row([super::ContextMenuIconAction::new(
+                "copy", "Copy", "copy",
+            )]),
+            super::ContextMenuItem::Separator,
+            super::ContextMenuItem::hint("Hint"),
+            super::ContextMenuItem::action("image_menu", "Image").with_submenu(vec![
+                super::ContextMenuItem::action("crop_image", "Crop Image"),
+                super::ContextMenuItem::action("plugin_tools", "Add-on Tools").with_submenu(vec![
+                    super::ContextMenuItem::action("plugin_tool:foo", "Foo Tool"),
+                    super::ContextMenuItem::action("deep_sub", "Deep Sub").with_submenu(vec![
+                        super::ContextMenuItem::action("deep_leaf", "Deep Leaf"),
+                    ]),
+                ]),
+            ]),
+        ];
+
+        assert!(ContextMenu::contains_submenu_id(&items, "image_menu"));
+        assert!(ContextMenu::contains_submenu_id(&items, "plugin_tools"));
+        assert!(ContextMenu::contains_submenu_id(&items, "deep_sub"));
+        assert!(!ContextMenu::contains_submenu_id(&items, "crop_image"));
+        assert!(!ContextMenu::contains_submenu_id(&items, "plugin_tool:foo"));
+        assert!(!ContextMenu::contains_submenu_id(&items, "deep_leaf"));
+        assert!(!ContextMenu::contains_submenu_id(&items, "copy"));
+        assert!(!ContextMenu::contains_submenu_id(&items, "missing"));
+    }
+
+    #[test]
+    fn nested_submenu_hover_and_click_transitions() {
+        let image_menu = gpui::SharedString::from("image_menu");
+        let plugin_tools = gpui::SharedString::from("plugin_tools");
+        let extract_text = gpui::SharedString::from("extract_text");
+        let rect_from_bounds = gpui::SharedString::from("rectangle_from_bounds");
+        let root_leaf = gpui::SharedString::from("rename");
+
+        // Hovering "plugin_tools" inside "image_menu" opens it.
+        assert_eq!(
+            ContextMenu::next_submenu_on_hover(
+                true,
+                &plugin_tools,
+                false,
+                Some(&image_menu),
+                Some(&image_menu),
+            ),
+            Some(Some(plugin_tools.clone()))
+        );
+        // Hovering "plugin_tools" when already directly open is a no-op.
+        assert_eq!(
+            ContextMenu::next_submenu_on_hover(
+                true,
+                &plugin_tools,
+                true,
+                Some(&plugin_tools),
+                Some(&image_menu),
+            ),
+            None
+        );
+        // Hovering a leaf sibling inside "image_menu" keeps "image_menu" open and closes "plugin_tools".
+        assert_eq!(
+            ContextMenu::next_submenu_on_hover(
+                false,
+                &extract_text,
+                false,
+                Some(&plugin_tools),
+                Some(&image_menu),
+            ),
+            Some(Some(image_menu.clone()))
+        );
+        // Hovering a leaf sibling when "image_menu" is already the open submenu is a no-op.
+        assert_eq!(
+            ContextMenu::next_submenu_on_hover(
+                false,
+                &rect_from_bounds,
+                false,
+                Some(&image_menu),
+                Some(&image_menu),
+            ),
+            None
+        );
+        // Hovering "image_menu" at root while descendant "plugin_tools" is open collapses back to "image_menu".
+        assert_eq!(
+            ContextMenu::next_submenu_on_hover(
+                true,
+                &image_menu,
+                false,
+                Some(&plugin_tools),
+                None,
+            ),
+            Some(Some(image_menu.clone()))
+        );
+        // Hovering a root leaf while descendant "plugin_tools" is open closes the entire chain.
+        assert_eq!(
+            ContextMenu::next_submenu_on_hover(
+                false,
+                &root_leaf,
+                false,
+                Some(&plugin_tools),
+                None,
+            ),
+            Some(None)
+        );
+        // Clicking "plugin_tools" when open toggles back to its parent "image_menu".
+        assert_eq!(
+            ContextMenu::next_submenu_on_click(&plugin_tools, true, Some(&image_menu)),
+            Some(image_menu.clone())
+        );
+        // Clicking "image_menu" when its branch is open closes the chain.
+        assert_eq!(
+            ContextMenu::next_submenu_on_click(&image_menu, true, None),
+            None
+        );
+        // Clicking a closed submenu opens it.
+        assert_eq!(
+            ContextMenu::next_submenu_on_click(&plugin_tools, false, Some(&image_menu)),
+            Some(plugin_tools)
+        );
     }
 }

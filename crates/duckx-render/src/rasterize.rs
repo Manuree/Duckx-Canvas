@@ -215,6 +215,12 @@ pub enum RasterItemKind {
         /// Panel source images keyed by [`AssetId`] for leaves that have images.
         sources: HashMap<AssetId, ComicRasterSource>,
     },
+    /// World-space clipping group: renders `items` into an offscreen pixmap, masks by
+    /// `mask_path` (world-space geometry + fill rule), and composites onto the target.
+    ClipGroup {
+        mask_path: duckx_core::PathData,
+        items: Vec<RasterItem>,
+    },
 }
 
 /// One canvas item queued for CPU rasterization, ordered back-to-front.
@@ -282,6 +288,10 @@ enum PreparedKind {
     ComicGrid {
         grid: ComicGrid,
         sources: HashMap<AssetId, DecodedSourceImage>,
+    },
+    ClipGroup {
+        mask_path: duckx_core::PathData,
+        items: Vec<PreparedItem>,
     },
 }
 
@@ -409,8 +419,7 @@ fn union_prepared_bounds(prepared: &[PreparedItem]) -> Result<Aabb, String> {
     Ok(ensure_min_bounds(world_bounds, 1.0))
 }
 
-fn automatic_pixel_size(prepared: &[PreparedItem], world_bounds: Aabb) -> (u32, u32) {
-    let mut target_scale = BASE_RASTER_SCALE;
+fn max_item_density(prepared: &[PreparedItem], mut target_scale: f32) -> f32 {
     for item in prepared {
         match &item.kind {
             PreparedKind::Image {
@@ -457,9 +466,17 @@ fn automatic_pixel_size(prepared: &[PreparedItem], world_bounds: Aabb) -> (u32, 
                     }
                 }
             }
+            PreparedKind::ClipGroup { items, .. } => {
+                target_scale = max_item_density(items, target_scale);
+            }
             _ => {}
         }
     }
+    target_scale
+}
+
+fn automatic_pixel_size(prepared: &[PreparedItem], world_bounds: Aabb) -> (u32, u32) {
+    let target_scale = max_item_density(prepared, BASE_RASTER_SCALE);
 
     let longest = world_bounds.width().max(world_bounds.height()).max(1.0);
     let scale = target_scale.min(MAX_RASTER_EDGE as f32 / longest).max(1e-3);
@@ -759,8 +776,103 @@ fn draw_prepared_items(
             PreparedKind::ComicGrid { grid, sources } => {
                 draw_comic_grid(pixmap, ctx, item.transform, grid, sources)?;
             }
+            PreparedKind::ClipGroup { mask_path, items } => {
+                draw_clip_group(pixmap, ctx, mask_path, items, extra_fonts)?;
+            }
         }
     }
+    Ok(())
+}
+
+fn draw_clip_group(
+    pixmap: &mut Pixmap,
+    ctx: RasterSpace,
+    mask_path: &duckx_core::PathData,
+    items: &[PreparedItem],
+    extra_fonts: &[RasterTextFont],
+) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let Some(rect) = mask_path.tight_bounds().or_else(|| mask_path.control_bounds()) else {
+        return Ok(());
+    };
+    let (px0_f, py0_f) = ctx.world_to_pixel(Vec2::new(rect.x0 as f32, rect.y0 as f32));
+    let (px1_f, py1_f) = ctx.world_to_pixel(Vec2::new(rect.x1 as f32, rect.y1 as f32));
+    let pad = 2.0f32;
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let x0 = (px0_f.min(px1_f) - pad).floor().clamp(0.0, pw as f32) as i32;
+    let y0 = (py0_f.min(py1_f) - pad).floor().clamp(0.0, ph as f32) as i32;
+    let x1 = (px0_f.max(px1_f) + pad).ceil().clamp(0.0, pw as f32) as i32;
+    let y1 = (py0_f.max(py1_f) + pad).ceil().clamp(0.0, ph as f32) as i32;
+    if x1 <= x0 || y1 <= y0 {
+        return Ok(());
+    }
+    let sub_w = (x1 - x0) as u32;
+    let sub_h = (y1 - y0) as u32;
+    let Some(mut sub_pixmap) = Pixmap::new(sub_w, sub_h) else {
+        return Err("Rasterize failed: could not allocate clip group layer".to_string());
+    };
+    let inv_sx = if ctx.sx.abs() > 1e-6 { 1.0 / ctx.sx } else { 0.0 };
+    let inv_sy = if ctx.sy.abs() > 1e-6 { 1.0 / ctx.sy } else { 0.0 };
+    let sub_world_min = Vec2::new(
+        ctx.world_bounds.min.x + x0 as f32 * inv_sx,
+        ctx.world_bounds.min.y + y0 as f32 * inv_sy,
+    );
+    let sub_world_max = Vec2::new(
+        ctx.world_bounds.min.x + x1 as f32 * inv_sx,
+        ctx.world_bounds.min.y + y1 as f32 * inv_sy,
+    );
+    let sub_ctx = RasterSpace {
+        world_bounds: Aabb {
+            min: sub_world_min,
+            max: sub_world_max,
+        },
+        sx: ctx.sx,
+        sy: ctx.sy,
+        stroke_scale: ctx.stroke_scale,
+    };
+
+    draw_prepared_items(&mut sub_pixmap, sub_ctx, items, extra_fonts)?;
+
+    let Some(skia_mask_path) =
+        build_skia_geometry(sub_ctx, Transform2D::IDENTITY, mask_path, Vec2::ZERO)
+    else {
+        return Ok(());
+    };
+    let Some(mut mask) = Mask::new(sub_w, sub_h) else {
+        return Err("Rasterize failed: could not allocate clip group mask".to_string());
+    };
+    let fill_rule = match mask_path.fill_rule {
+        duckx_core::FillRule::EvenOdd => FillRule::EvenOdd,
+        duckx_core::FillRule::NonZero => FillRule::Winding,
+    };
+    mask.fill_path(&skia_mask_path, fill_rule, true, SkiaTransform::identity());
+    for (px, &cov) in sub_pixmap
+        .data_mut()
+        .chunks_exact_mut(4)
+        .zip(mask.data().iter())
+    {
+        if cov == 0 {
+            px.copy_from_slice(&[0, 0, 0, 0]);
+        } else if cov < 255 {
+            let c = cov as u16;
+            px[0] = ((px[0] as u16 * c + 127) / 255) as u8;
+            px[1] = ((px[1] as u16 * c + 127) / 255) as u8;
+            px[2] = ((px[2] as u16 * c + 127) / 255) as u8;
+            px[3] = ((px[3] as u16 * c + 127) / 255) as u8;
+        }
+    }
+
+    pixmap.draw_pixmap(
+        x0,
+        y0,
+        sub_pixmap.as_ref(),
+        &PixmapPaint::default(),
+        SkiaTransform::identity(),
+        None,
+    );
     Ok(())
 }
 
@@ -959,6 +1071,51 @@ fn prepare_item(item: &RasterItem) -> Result<(PreparedKind, Aabb), String> {
                     sources: decoded_sources,
                 },
                 bounds,
+            ))
+        }
+        RasterItemKind::ClipGroup { mask_path, items } => {
+            let mut prepared_children = Vec::with_capacity(items.len());
+            let mut children_bounds: Option<Aabb> = None;
+            for child in items {
+                let (kind, b) = prepare_item(child)?;
+                children_bounds = Some(match children_bounds {
+                    Some(acc) => union_aabb(acc, b),
+                    None => b,
+                });
+                prepared_children.push(PreparedItem {
+                    transform: child.transform,
+                    kind,
+                    bounds: b,
+                });
+            }
+            let mask_bounds = mask_path
+                .tight_bounds()
+                .or_else(|| mask_path.control_bounds())
+                .map(|r| Aabb {
+                    min: Vec2::new(r.x0 as f32, r.y0 as f32),
+                    max: Vec2::new(r.x1 as f32, r.y1 as f32),
+                })
+                .unwrap_or(Aabb {
+                    min: Vec2::ZERO,
+                    max: Vec2::ZERO,
+                });
+            let visible_bounds = match children_bounds {
+                Some(cb) => {
+                    let inter = intersect_aabb(cb, mask_bounds);
+                    if inter.max.x > inter.min.x && inter.max.y > inter.min.y {
+                        inter
+                    } else {
+                        mask_bounds
+                    }
+                }
+                None => mask_bounds,
+            };
+            Ok((
+                PreparedKind::ClipGroup {
+                    mask_path: mask_path.clone(),
+                    items: prepared_children,
+                },
+                visible_bounds,
             ))
         }
     }

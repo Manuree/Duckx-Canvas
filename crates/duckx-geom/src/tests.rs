@@ -416,3 +416,41 @@ fn stroke_contains_aligned_distinguishes_center_inner_and_outer() {
         center_hole
     ));
 }
+
+#[test]
+fn path_data_from_svg_d_parses_curves_subpaths_and_errors() {
+    // Cubic closed contour
+    let cubic = PathData::from_svg_d(
+        "M 10 20 C 20 0 40 0 50 20 C 50 40 10 40 10 20 Z",
+        FillRule::NonZero,
+    )
+    .expect("cubic svg path");
+    assert_eq!(cubic.subpaths.len(), 1);
+    assert!(cubic.subpaths[0].closed);
+    assert_eq!(cubic.fill_rule, FillRule::NonZero);
+    assert!(cubic.subpaths[0].points.len() >= 2);
+
+    // Quadratic elevated to cubic
+    let quad = PathData::from_svg_d("M 0 0 Q 50 50 100 0", FillRule::EvenOdd).expect("quad");
+    assert_eq!(quad.subpaths.len(), 1);
+    assert!(!quad.subpaths[0].closed);
+    assert!(
+        quad.subpaths[0]
+            .points
+            .iter()
+            .any(|p| p.handle_in.is_some() || p.handle_out.is_some())
+    );
+
+    // Multiple subpaths
+    let multi = PathData::from_svg_d(
+        "M 0 0 L 10 0 L 10 10 Z M 20 20 L 30 20 L 30 30 Z",
+        FillRule::EvenOdd,
+    )
+    .expect("multi");
+    assert_eq!(multi.subpaths.len(), 2);
+
+    // Errors
+    assert!(PathData::from_svg_d("   ", FillRule::EvenOdd).is_err());
+    assert!(PathData::from_svg_d("M 10 10", FillRule::EvenOdd).is_err());
+    assert!(PathData::from_svg_d("NOT_VALID_SVG", FillRule::EvenOdd).is_err());
+}

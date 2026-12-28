@@ -176,6 +176,7 @@ struct LeafItem {
     payload: Payload,
     aabb: Aabb,
     in_clip_group: bool,
+    in_illustration_group: bool,
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -341,6 +342,7 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
             });
             continue;
         }
+        let aabb_opt = doc.object_tight_aabb(id).or(aabb_opt);
 
         if let Some(aabb) = aabb_opt
             && !matches!(
@@ -468,7 +470,7 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
             && let Some(parent_id) = obj.parent()
             && is_frame(doc, parent_id)
             && let Some(child_aabb) = aabb_opt
-            && let Some(frame_aabb) = doc.world_aabb(parent_id)
+            && let Some(frame_aabb) = doc.object_tight_aabb(parent_id).or_else(|| doc.world_aabb(parent_id))
             && is_aabb_finite(frame_aabb)
         {
             let overflows = child_aabb.min.x < frame_aabb.min.x - tol
@@ -510,6 +512,9 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
                 payload,
                 aabb,
                 in_clip_group: obj.parent().is_some_and(|p| is_clip_group(doc, p)),
+                in_illustration_group: obj
+                    .parent()
+                    .is_some_and(|p| crate::data::is_vector_illustration_group(doc, p)),
             });
         }
     }
@@ -590,7 +595,7 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
                                 front.key, back.key, ox, oy
                             ),
                         });
-                    } else {
+                    } else if !(back.in_illustration_group && front.in_illustration_group) {
                         findings.push(LintFinding {
                             code: LintCode::SiblingOverlap,
                             severity: LintSeverity::Warning,
@@ -991,6 +996,84 @@ mod tests {
                 .any(|f| f.code == LintCode::FlowCrossesObject && f.keys.contains(&mid_key.to_string())),
             "{:?}",
             fc_rep.findings
+        );
+    }
+
+    #[test]
+    fn suppresses_sibling_overlap_inside_vector_illustration_groups() {
+        let mut doc = Document::new();
+        let group = doc
+            .add_group(
+                "Mascot",
+                crate::data::Group::new(100.0, 100.0),
+                at(0.0, 0.0),
+                None,
+            )
+            .unwrap();
+        doc.add_path(
+            "Body",
+            VectorPath::rectangle(100.0, 100.0, 0.0),
+            at(0.0, 0.0),
+            Some(group),
+        )
+        .unwrap();
+        doc.add_path(
+            "Eye",
+            VectorPath::rectangle(20.0, 20.0, 0.0),
+            at(30.0, 30.0),
+            Some(group),
+        )
+        .unwrap();
+
+        let report = lint_document(&doc, &LintOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.code == LintCode::SiblingOverlap),
+            "unexpected SIBLING_OVERLAP inside pure vector group: {:?}",
+            report.findings
+        );
+
+        // Mixed group containing Text + overlapping Path still reports overlap/occlusion.
+        let mut mixed_doc = Document::new();
+        let mixed_group = mixed_doc
+            .add_group(
+                "Mixed",
+                crate::data::Group::new(100.0, 100.0),
+                at(0.0, 0.0),
+                None,
+            )
+            .unwrap();
+        mixed_doc
+            .add_path(
+                "Bg",
+                VectorPath::rectangle(100.0, 100.0, 0.0),
+                at(0.0, 0.0),
+                Some(mixed_group),
+            )
+            .unwrap();
+        let mut lbl = Text::new("Hi");
+        lbl.width = 40.0;
+        mixed_doc
+            .add_text("Lbl", lbl, at(20.0, 20.0), Some(mixed_group))
+            .unwrap();
+        mixed_doc
+            .add_path(
+                "Top",
+                VectorPath::rectangle(80.0, 80.0, 0.0),
+                at(10.0, 10.0),
+                Some(mixed_group),
+            )
+            .unwrap();
+        let mixed_report = lint_document(&mixed_doc, &LintOptions::default());
+        assert!(
+            mixed_report
+                .findings
+                .iter()
+                .any(|f| matches!(f.code, LintCode::SiblingOverlap | LintCode::OccludedText)),
+            "expected overlap/occlusion in mixed group: {:?}",
+            mixed_report.findings
         );
     }
 }

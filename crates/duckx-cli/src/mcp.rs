@@ -92,27 +92,7 @@ impl ToolCallResult {
 }
 
 fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+    duckx_core::encode_base64(input)
 }
 
 /// Stateful JSON-RPC 2.0 MCP server operating over a single active [`Session`].
@@ -554,9 +534,9 @@ impl McpServer {
             .and_then(Value::as_bool)
             .unwrap_or(self.profile == McpProfile::Compact);
 
-        if let Some(inst) = &self.live_target {
+        if let Some(inst) = self.live_target.clone() {
             let mut data = match crate::live_client::send_live_request(
-                inst,
+                &inst,
                 LiveRequest::Exec {
                     commands,
                     atomic,
@@ -572,7 +552,7 @@ impl McpServer {
             };
             if run_lint
                 && let Ok(lint_val) = crate::live_client::send_live_request(
-                    inst,
+                    &inst,
                     LiveRequest::Inspect {
                         mode: "lint".to_string(),
                         ref_selector: None,
@@ -593,9 +573,45 @@ impl McpServer {
                 data["lint"] = lint_val;
             }
             if save {
-                match crate::live_client::send_live_request(inst, LiveRequest::Save { path: None }) {
+                match crate::live_client::send_live_request(&inst, LiveRequest::Save { path: None })
+                {
                     Ok(saved) => data["saved"] = saved,
                     Err(e) => return ToolCallResult::err(e.message),
+                }
+            }
+            #[allow(unused_mut)]
+            let mut images: Vec<InlineImage> = Vec::new();
+            #[cfg(not(feature = "render"))]
+            if args
+                .get("preview")
+                .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+            {
+                return ToolCallResult::err(
+                    "`preview` requires the `render` feature on `duckx-cli`",
+                );
+            }
+            #[cfg(feature = "render")]
+            if let Some(prev_cfg) = args.get("preview")
+                && !prev_cfg.is_null()
+                && *prev_cfg != Value::Bool(false)
+            {
+                if self.suppress_images() {
+                    data["inline_images_suppressed"] = Value::Bool(true);
+                } else {
+                    let prev_obj = if prev_cfg.is_object() {
+                        prev_cfg.clone()
+                    } else {
+                        json!({})
+                    };
+                    match self.live_export_args(&inst, &prev_obj, true) {
+                        Ok((info, maybe_img)) => {
+                            data["preview"] = info;
+                            if let Some(img) = maybe_img {
+                                images.push(img);
+                            }
+                        }
+                        Err(e) => return ToolCallResult::err(e),
+                    }
                 }
             }
             data["attached"] = json!(inst.instance_id);
@@ -617,9 +633,12 @@ impl McpServer {
                 {
                     text.push_str(&format!("\nsaved: {p}"));
                 }
+                if !images.is_empty() {
+                    return ToolCallResult::ok_with_images(json!(text), images);
+                }
                 return ToolCallResult::ok_text(text);
             }
-            return ToolCallResult::ok_json(data);
+            return ToolCallResult::ok_with_images(data, images);
         }
 
         #[cfg(not(feature = "render"))]
@@ -639,16 +658,16 @@ impl McpServer {
         let before_snap = duckx_core::CanvasSnapshot::capture(self.session.document());
         let epoch_before = self.session.epoch();
         let results = if atomic || strict {
-            self.session.dispatch_batch_atomic_with_policy(
+            self.session.dispatch_batch_atomic_with_policy_and_aliases(
                 commands,
                 Some("mcp".to_string()),
                 &self.fs_policy,
             )
         } else {
             self.session
-                .dispatch_batch_with_policy(commands, &self.fs_policy)
+                .dispatch_batch_with_policy_and_aliases(commands, &self.fs_policy)
         };
-        let results = match results {
+        let (results, aliases) = match results {
             Ok(r) => r,
             Err(e) => return ToolCallResult::err(e),
         };
@@ -785,6 +804,9 @@ impl McpServer {
             "created_bounds": Value::Object(created_bounds),
             "observation": observation,
         });
+        if !aliases.is_empty() {
+            payload["aliases"] = Value::Object(duckx_core::batch_aliases_to_json(&aliases));
+        }
         if let Some(crit) = critique {
             payload["critique"] = Value::String(crit);
         }
@@ -1277,6 +1299,10 @@ impl McpServer {
                     cli_args.push("--kind".to_string());
                     cli_args.push(kind.to_string());
                 }
+                if let Some(cmd) = args.get("cmd").and_then(Value::as_str) {
+                    cli_args.push("--cmd".to_string());
+                    cli_args.push(cmd.to_string());
+                }
                 match schema_cmd::cmd_schema(&cli_args)
                     .map_err(|e| e.message)
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()))
@@ -1286,20 +1312,84 @@ impl McpServer {
                 }
             }
             "sockets" => {
-                let Some(kind) = args.get("kind").and_then(Value::as_str) else {
-                    return ToolCallResult::err("Missing `kind` for `inspect.sockets`");
-                };
-                match schema_cmd::cmd_sockets(&[
-                    "--kind".to_string(),
-                    kind.to_string(),
-                    "--json".to_string(),
-                ])
-                .map_err(|e| e.message)
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()))
-                {
-                    Ok(v) => ToolCallResult::ok_json(v),
-                    Err(e) => ToolCallResult::err(e),
+                if let Some(kind) = args.get("kind").and_then(Value::as_str) {
+                    return match schema_cmd::cmd_sockets(&[
+                        "--kind".to_string(),
+                        kind.to_string(),
+                        "--json".to_string(),
+                    ])
+                    .map_err(|e| e.message)
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()))
+                    {
+                        Ok(v) => ToolCallResult::ok_json(v),
+                        Err(e) => ToolCallResult::err(e),
+                    };
                 }
+                let ref_sel = args.get("ref").and_then(Value::as_str);
+                let name = args.get("name").and_then(Value::as_str);
+                let keys: Vec<String> = args
+                    .get("keys")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if ref_sel.is_none() && name.is_none() && keys.is_empty() {
+                    return ToolCallResult::err(
+                        "Provide `kind`, `ref`, `name`, or `keys` for `inspect.sockets`",
+                    );
+                }
+                if let Some(inst) = self.live_target.clone() {
+                    return match crate::live_client::send_live_request(
+                        &inst,
+                        LiveRequest::Inspect {
+                            mode: "sockets".to_string(),
+                            ref_selector: ref_sel.map(str::to_string),
+                            tree: false,
+                            keys,
+                            kind: None,
+                            name: name.map(str::to_string),
+                            parent: None,
+                            in_rect: None,
+                            full: false,
+                            sockets: true,
+                            text: false,
+                            width: None,
+                            height: None,
+                        },
+                    ) {
+                        Ok(v) => ToolCallResult::ok_json(v),
+                        Err(e) => ToolCallResult::err(e.message),
+                    };
+                }
+                let doc = self.session.document();
+                let target_id = if let Some(sel) = ref_sel {
+                    duckx_core::resolve_object_reference(doc, sel)
+                        .into_iter()
+                        .next()
+                } else if let Some(k) = keys.first() {
+                    doc.object_by_key(k)
+                } else if let Some(n) = name {
+                    doc.objects_by_name(n).into_iter().next()
+                } else {
+                    None
+                };
+                let Some(id) = target_id else {
+                    return ToolCallResult::err("No matching object found");
+                };
+                let Some(info) = duckx_core::inspect_object(doc, id, false) else {
+                    return ToolCallResult::err("Object payload missing");
+                };
+                ToolCallResult::ok_json(json!({
+                    "ok": true,
+                    "key": info.key,
+                    "name": info.name,
+                    "kind": info.kind,
+                    "sockets": info.sockets,
+                }))
             }
             "share_encode" => {
                 let doc = self.session.document();
@@ -1736,12 +1826,221 @@ impl McpServer {
     }
 
     #[cfg(feature = "render")]
+    fn live_export_args(
+        &mut self,
+        inst: &LiveInstanceInfo,
+        args: &Value,
+        default_inline: bool,
+    ) -> Result<(Value, Option<InlineImage>), String> {
+        let ref_selector = args.get("ref").and_then(Value::as_str).map(String::from);
+        let frame_selector = args.get("frame").and_then(Value::as_str).map(String::from);
+        let keys: Vec<String> = args
+            .get("keys")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if frame_selector.is_some() && !keys.is_empty() {
+            return Err("`frame` and `keys` are mutually exclusive".to_string());
+        }
+        if ref_selector.is_some() && (frame_selector.is_some() || !keys.is_empty()) {
+            return Err("`ref` cannot be combined with `frame` or `keys`".to_string());
+        }
+        let scale = args
+            .get("scale")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+        if let Some(s) = scale
+            && (!s.is_finite() || s <= 0.0)
+        {
+            return Err("`scale` must be finite and > 0".to_string());
+        }
+        let padding = args
+            .get("padding")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(0.0);
+        if !padding.is_finite() || padding < 0.0 {
+            return Err("`padding` must be finite and >= 0".to_string());
+        }
+        let background = match args.get("bg").and_then(Value::as_str) {
+            Some(s) => crate::parse_hex_color(s)
+                .map_err(|e| e.message)?
+                .map(|c| [c.r, c.g, c.b, c.a]),
+            None => None,
+        };
+        let inline_image = args
+            .get("inline_image")
+            .and_then(Value::as_bool)
+            .unwrap_or(default_inline);
+
+        let mut out_paths: Vec<String> = Vec::new();
+        if let Some(p) = args.get("out").and_then(Value::as_str) {
+            out_paths.push(p.to_string());
+        }
+        if let Some(arr) = args.get("paths").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    out_paths.push(s.to_string());
+                }
+            }
+        }
+        if out_paths.is_empty() && !inline_image {
+            return Err("Specify `out` / `paths` or keep `inline_image: true`".to_string());
+        }
+
+        if out_paths.is_empty() {
+            let resp = crate::live_client::send_live_request(
+                inst,
+                LiveRequest::Export {
+                    ref_selector,
+                    frame: frame_selector,
+                    keys,
+                    format: Some("png".to_string()),
+                    scale,
+                    padding,
+                    background,
+                },
+            )
+            .map_err(|e| e.message)?;
+            let b64 = resp
+                .get("data_base64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Live export response missing `data_base64`".to_string())?;
+            let bytes = duckx_core::decode_base64(b64)?;
+            let width = resp.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let height = resp.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let info = json!({
+                "ok": true,
+                "width": width,
+                "height": height,
+                "bytes": bytes.len(),
+                "inline": true,
+            });
+            return Ok((info, Some(("image/png".to_string(), bytes))));
+        }
+
+        let mut validated = Vec::with_capacity(out_paths.len());
+        for p in &out_paths {
+            let safe = self.fs_policy.check_write(Path::new(p))?;
+            let fmt = crate::export_format_from_path(&safe).map_err(|e| e.message)?;
+            validated.push((p.clone(), safe, fmt));
+        }
+
+        let mut written = Vec::with_capacity(validated.len());
+        let mut first_image: Option<InlineImage> = None;
+        for (raw, safe, fmt) in validated {
+            let resp = crate::live_client::send_live_request(
+                inst,
+                LiveRequest::Export {
+                    ref_selector: ref_selector.clone(),
+                    frame: frame_selector.clone(),
+                    keys: keys.clone(),
+                    format: Some(fmt.as_live_str().to_string()),
+                    scale,
+                    padding,
+                    background,
+                },
+            )
+            .map_err(|e| e.message)?;
+            let b64 = resp
+                .get("data_base64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Live export response missing `data_base64`".to_string())?;
+            let bytes = duckx_core::decode_base64(b64)?;
+            if let Some(parent) = safe.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&safe, &bytes).map_err(|e| e.to_string())?;
+            let width = resp.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let height = resp.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+            if inline_image && first_image.is_none() {
+                match fmt {
+                    crate::ExportFormat::Svg => {
+                        if let Ok(tree) = duckx_render::parse_svg_tree(&bytes)
+                            && let Some((w, h, bgra)) = duckx_render::rasterize_svg_bgra(
+                                &tree,
+                                width.max(1) as f32,
+                                height.max(1) as f32,
+                                0.0,
+                                None,
+                                1024,
+                            )
+                        {
+                            let mut rgba = bgra;
+                            for px in rgba.as_chunks_mut::<4>().0 {
+                                px.swap(0, 2);
+                            }
+                            let decoded = duckx_render::DecodedImage::new_rgba(
+                                w,
+                                h,
+                                std::sync::Arc::from(rgba),
+                            );
+                            if let Ok(png) = duckx_render::encode_png(&decoded) {
+                                first_image = Some(("image/png".to_string(), png));
+                            }
+                        }
+                    }
+                    crate::ExportFormat::Raster(raster_fmt) => {
+                        if matches!(
+                            raster_fmt,
+                            duckx_render::RasterFormat::Png
+                                | duckx_render::RasterFormat::Jpeg
+                                | duckx_render::RasterFormat::WebP
+                        ) {
+                            first_image = Some((mime_for_format(raster_fmt).to_string(), bytes.clone()));
+                        } else if let Ok(decoded) = duckx_render::decode_image_bytes(&bytes)
+                            && let Ok(png) = duckx_render::encode_png(&decoded)
+                        {
+                            first_image = Some(("image/png".to_string(), png));
+                        }
+                    }
+                }
+            }
+            written.push(json!({
+                "width": width,
+                "height": height,
+                "bytes": bytes.len(),
+                "out": raw,
+            }));
+        }
+
+        let summary = if written.len() == 1 {
+            let mut one = written.into_iter().next().unwrap();
+            one["ok"] = Value::Bool(true);
+            one
+        } else {
+            json!({ "ok": true, "outputs": written })
+        };
+        Ok((summary, first_image))
+    }
+
+    #[cfg(feature = "render")]
     fn tool_export(&mut self, args: &Value) -> ToolCallResult {
         let mut effective_args = args.clone();
         if self.suppress_images()
             && let Some(map) = effective_args.as_object_mut()
         {
             map.insert("inline_image".to_string(), Value::Bool(false));
+        }
+        if let Some(inst) = self.live_target.clone() {
+            return match self.live_export_args(&inst, &effective_args, !self.suppress_images()) {
+                Ok((mut info, maybe_img)) => {
+                    info["attached"] = json!(inst.instance_id);
+                    if self.suppress_images() {
+                        info["inline_images_suppressed"] = Value::Bool(true);
+                    }
+                    let images = maybe_img.into_iter().collect();
+                    ToolCallResult::ok_with_images(info, images)
+                }
+                Err(e) => ToolCallResult::err(e),
+            };
         }
         match self.render_export_args(&effective_args, !self.suppress_images()) {
             Ok((mut info, maybe_img)) => {
@@ -2332,6 +2631,13 @@ impl McpServer {
         let out_path = args.get("out").and_then(Value::as_str);
         let sink = args.get("sink").and_then(Value::as_str);
         let format_arg = args.get("format").and_then(Value::as_str);
+        let max_edge = match args.get("max_edge") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(n) if n > 0 => Some((n as u32).clamp(64, 16384)),
+                _ => return ToolCallResult::err("`max_edge` must be a positive integer"),
+            },
+        };
         let inline_image = if self.suppress_images() {
             false
         } else {
@@ -2355,6 +2661,99 @@ impl McpServer {
             },
             None => None,
         };
+
+        if let Some(inst) = self.live_target.clone() {
+            let safe_out = match out_path {
+                Some(p) => match self.fs_policy.check_write(Path::new(p)) {
+                    Ok(s) => Some(s),
+                    Err(e) => return ToolCallResult::err(e),
+                },
+                None => None,
+            };
+            let req_format = match explicit_format {
+                Some(f) => Some(f.as_str().to_string()),
+                None => match safe_out.as_ref() {
+                    Some(p) if p.extension().is_some() => match crate::output_format_from_path(p) {
+                        Ok(f) => Some(f.as_str().to_string()),
+                        Err(e) => return ToolCallResult::err(e.message),
+                    },
+                    _ => None,
+                },
+            };
+            let data = match crate::live_client::send_live_request(
+                &inst,
+                LiveRequest::RenderNode {
+                    sink: sink.map(str::to_string),
+                    format: req_format,
+                    max_edge,
+                    include_preview: inline_image,
+                },
+            ) {
+                Ok(v) => v,
+                Err(e) => return ToolCallResult::err(e.message),
+            };
+            let Some(b64) = data.get("data_base64").and_then(Value::as_str) else {
+                return ToolCallResult::err("Live render_node response missing `data_base64`");
+            };
+            let encoded = match duckx_core::decode_base64(b64) {
+                Ok(b) => b,
+                Err(e) => return ToolCallResult::err(e),
+            };
+            if let Some(safe) = &safe_out {
+                if let Some(parent) = safe.parent()
+                    && !parent.as_os_str().is_empty()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    return ToolCallResult::err(e.to_string());
+                }
+                if let Err(e) = std::fs::write(safe, &encoded) {
+                    return ToolCallResult::err(e.to_string());
+                }
+            }
+            let fmt_str = data
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("png");
+            let mime = data
+                .get("mime")
+                .and_then(Value::as_str)
+                .unwrap_or("image/png");
+            let is_previewable = duckx_core::OutputImageFormat::parse(fmt_str)
+                .is_some_and(|f| f.is_web_previewable());
+            let images = if inline_image {
+                if is_previewable {
+                    vec![(mime.to_string(), encoded.clone())]
+                } else if let Some(prev_b64) =
+                    data.get("preview_png_base64").and_then(Value::as_str)
+                {
+                    match duckx_core::decode_base64(prev_b64) {
+                        Ok(png) => vec![("image/png".to_string(), png)],
+                        Err(e) => return ToolCallResult::err(e),
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let mut info = json!({
+                "ok": true,
+                "attached": inst.instance_id,
+                "sink": data.get("sink").cloned().unwrap_or(Value::Null),
+                "format": fmt_str,
+                "width": data.get("width").cloned().unwrap_or(Value::Null),
+                "height": data.get("height").cloned().unwrap_or(Value::Null),
+                "channels": data.get("channels").cloned().unwrap_or(Value::Null),
+                "has_alpha": data.get("has_alpha").cloned().unwrap_or(Value::Null),
+                "custom_channels": data.get("custom_channels").cloned().unwrap_or_else(|| json!([])),
+                "bytes": encoded.len(),
+                "epoch": data.get("epoch").cloned().unwrap_or(Value::Null),
+            });
+            if let Some(raw) = out_path {
+                info["out"] = Value::String(raw.to_string());
+            }
+            return ToolCallResult::ok_with_images(info, images);
+        }
 
         let sink_id = match crate::find_sink(self.session.document(), sink) {
             Ok(id) => id,
@@ -2388,10 +2787,16 @@ impl McpServer {
         };
 
         let fonts = crate::discover_fonts_near_cwd();
+        let resolution = match max_edge {
+            Some(px) => duckx_render::EvalResolution::Preview(
+                duckx_core::PreviewResolution::LongEdge(px),
+            ),
+            None => duckx_render::EvalResolution::Full,
+        };
         let Some(snapshot) = duckx_render::NodeEvalSnapshot::capture_with_fonts(
             self.session.document(),
             sink_id,
-            duckx_render::EvalResolution::Full,
+            resolution,
             None,
             |_| None,
             &fonts,
@@ -2518,7 +2923,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "exec",
-            "description": "Execute JSON command batch with $alias refs; returns compact delta `observation` and zero-token-when-clean `critique` (`strict: true` auto-rolls back lint warnings/errors; `text: true` returns raw text without JSON wrapper).\nKey cmds: add_frame, add_rect, add_ellipse, add_text, add_line, add_node (kind noise is a procedural image), add_object, patch_object, place_relative(key,anchor_key,relation,gap,align), stack_layout(keys,direction,gap,padding,frame_key,fit_frame), connect_by_keys. Bind with \"as\":\"a\", ref with \"$a\".",
+            "description": "Execute JSON command batch with $alias and ref selectors (`Parent/Child`, unique `Name`, `Name#key`); returns `aliases` (when bound), compact delta `observation`, and zero-token-when-clean `critique` (`strict: true` auto-rolls back lint warnings/errors; `text: true` returns raw text without JSON wrapper).\nKey cmds: add_frame, add_path, add_rect, add_ellipse, add_text, add_line, add_node (kind noise is a procedural image), add_object, patch_object, place_relative(key,anchor_key,relation,gap,align), stack_layout(keys,direction,gap,padding,frame_key,fit_frame), connect_by_keys. Bind with \"as\":\"a\", ref with \"$a\".",
             "inputSchema": {
                 "type": "object",
                 "required": ["commands"],
@@ -2556,6 +2961,7 @@ fn tool_definitions() -> Vec<Value> {
                     "tree": { "type": "boolean" },
                     "keys": { "type": "array", "items": { "type": "string" } },
                     "kind": { "type": "string" },
+                    "cmd": { "type": "string", "description": "Command name filter for `schema` mode (e.g. `add_path`)." },
                     "name": { "type": "string" },
                     "parent": { "type": "string" },
                     "in_rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
@@ -2606,13 +3012,14 @@ fn tool_definitions() -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "render_node",
-            "description": "Evaluate an ImageOutput sink, including Python plugin nodes (optional plugins_dir/models_dir) and Noise nodes, and return an inline image, channel info, and/or write to `out` (png, jpeg, tiff, exr, webp, bmp, tga, qoi, hdr, pnm).",
+            "description": "Evaluate an ImageOutput sink (works in both headless and live attached modes), including Python plugin nodes (optional plugins_dir/models_dir) and Noise nodes, and return an inline image, channel info, and/or write to `out` (png, jpeg, tiff, exr, webp, bmp, tga, qoi, hdr, pnm). Pass optional `max_edge` (px) for fast preview renders.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sink": { "type": "string" },
                     "out": { "type": "string" },
                     "format": { "type": "string", "enum": ["png", "jpeg", "tiff", "exr", "webp", "bmp", "tga", "qoi", "hdr", "pnm"] },
+                    "max_edge": { "type": "integer", "minimum": 64, "maximum": 16384 },
                     "plugins_dir": { "type": "string" },
                     "models_dir": { "type": "string" },
                     "inline_image": { "type": "boolean" }
@@ -2685,7 +3092,7 @@ fn tool_definitions_for_profile(profile: McpProfile) -> Vec<Value> {
             }),
             json!({
                 "name": "exec",
-                "description": "Run command batch with $alias refs. Defaults to compact text delta + auto-critique (`strict: true` rolls back on lint warn/error).",
+                "description": "Run command batch with $alias and ref selectors (`Parent/Child`, unique `Name`). Returns `aliases` when bound; defaults to compact text delta + auto-critique (`strict: true` rolls back on lint warn/error).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["commands"],
@@ -3009,6 +3416,8 @@ mod tests {
         assert_eq!(exec_body["lint"]["ok"], true);
         assert_eq!(exec_body["sync"]["dirty"], false);
         assert_eq!(exec_body["created_bounds"].as_object().unwrap().len(), 2);
+        assert!(exec_body["aliases"]["f"].as_str().is_some(), "{exec_body}");
+        assert!(exec_body["aliases"]["r"].as_str().is_some(), "{exec_body}");
         #[cfg(feature = "render")]
         {
             assert_eq!(exec_resp["result"]["content"][1]["type"], "image");
@@ -4019,6 +4428,12 @@ mod tests {
         assert_eq!(bad_insp["result"]["isError"], true, "{bad_insp}");
         let msg2 = bad_insp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(msg2.contains("Unknown argument `cols`") && msg2.contains("width"), "{msg2}");
+
+        let cmd_schema = call(&mut srv, 3, "inspect", json!({ "mode": "schema", "cmd": "add_path" }));
+        assert_eq!(cmd_schema["result"]["isError"], false, "{cmd_schema}");
+        let text = cmd_schema["result"]["content"][0]["text"].as_str().unwrap();
+        let val: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(val["cmd"], "add_path");
     }
 
     #[test]
@@ -4091,5 +4506,134 @@ mod tests {
                 ("rollback".to_string(), Some("before".to_string())),
             ]
         );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn mcp_live_export_and_exec_preview_forward_to_live_bridge() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "duckx_mcp_live_export_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_file = dir.join("live_out.png");
+
+        // Minimal 1x1 PNG encoded in base64
+        let decoded = duckx_render::DecodedImage::new_rgba(
+            1,
+            1,
+            std::sync::Arc::from(vec![255u8, 128u8, 0u8, 255u8]),
+        );
+        let png_bytes = duckx_render::encode_png(&decoded).unwrap();
+        let png_b64 = duckx_core::encode_base64(&png_bytes);
+        let png_b64_srv = png_b64.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let token = "tok_live_export_1234567890".to_string();
+        let expected_token = token.clone();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let wire: duckx_core::live::LiveWireRequest =
+                    serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(wire.token, expected_token);
+                let resp = match wire.request {
+                    LiveRequest::Export { format, .. } => {
+                        seen.push(format!("export:{}", format.unwrap_or_default()));
+                        duckx_core::live::LiveResponse::ok(json!({
+                            "ok": true,
+                            "format": "png",
+                            "mime": "image/png",
+                            "width": 1,
+                            "height": 1,
+                            "bytes": 1,
+                            "data_base64": png_b64_srv,
+                            "epoch": 5,
+                        }))
+                    }
+                    LiveRequest::Exec { .. } => {
+                        seen.push("exec".to_string());
+                        duckx_core::live::LiveResponse::ok(json!({
+                            "ok": true,
+                            "results": [],
+                            "epoch": 5,
+                            "dirty": true,
+                            "observation": "ok epoch=5 objects=1 (+1 ~0 -0)",
+                        }))
+                    }
+                    other => panic!("unexpected live request: {other:?}"),
+                };
+                let out = format!("{}\n", serde_json::to_string(&resp).unwrap());
+                stream.write_all(out.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            seen
+        });
+
+        let mut srv = McpServer::with_config(McpConfig {
+            fs_policy: FsPolicy::AllowDir(dir.clone()),
+            ..McpConfig::default()
+        });
+        srv.live_target = Some(LiveInstanceInfo {
+            version: duckx_core::live::LIVE_PROTOCOL_VERSION,
+            instance_id: "mock-desktop".to_string(),
+            pid: std::process::id(),
+            addr,
+            token,
+            file_path: None,
+            title: "Board".to_string(),
+            started_at_ms: 0,
+        });
+
+        // 1. Inline live export
+        let exp_inline = call(&mut srv, 1, "export", json!({ "inline_image": true }));
+        assert_eq!(exp_inline["result"]["isError"], false, "{exp_inline}");
+        assert_eq!(exp_inline["result"]["content"][1]["type"], "image");
+        assert_eq!(exp_inline["result"]["content"][1]["data"], png_b64);
+
+        // 2. File write live export
+        let exp_file = call(
+            &mut srv,
+            2,
+            "export",
+            json!({ "out": out_file.to_string_lossy(), "inline_image": false }),
+        );
+        assert_eq!(exp_file["result"]["isError"], false, "{exp_file}");
+        assert_eq!(std::fs::read(&out_file).unwrap(), png_bytes);
+
+        // 3. Exec with preview returns inline PNG block
+        let exec_prev = call(
+            &mut srv,
+            3,
+            "exec",
+            json!({
+                "commands": [],
+                "preview": true,
+            }),
+        );
+        assert_eq!(exec_prev["result"]["isError"], false, "{exec_prev}");
+        assert_eq!(exec_prev["result"]["content"][1]["type"], "image");
+        assert_eq!(exec_prev["result"]["content"][1]["data"], png_b64);
+
+        assert_eq!(
+            server_thread.join().unwrap(),
+            vec![
+                "export:png".to_string(),
+                "export:png".to_string(),
+                "exec".to_string(),
+                "export:png".to_string(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

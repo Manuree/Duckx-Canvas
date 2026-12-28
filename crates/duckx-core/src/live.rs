@@ -366,6 +366,36 @@ pub enum LiveRequest {
         #[serde(default)]
         path: Option<String>,
     },
+    Export {
+        #[serde(default)]
+        ref_selector: Option<String>,
+        #[serde(default)]
+        frame: Option<String>,
+        #[serde(default)]
+        keys: Vec<String>,
+        /// `"png"` (default), `"jpeg"`/`"jpg"`, `"webp"`, `"bmp"`, `"tga"`, `"qoi"`, `"tiff"`/`"tif"`, or `"svg"`.
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default)]
+        scale: Option<f32>,
+        #[serde(default)]
+        padding: f32,
+        #[serde(default)]
+        background: Option<[f32; 4]>,
+    },
+    RenderNode {
+        #[serde(default)]
+        sink: Option<String>,
+        /// Target image format (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`, `tga`, `qoi`, `hdr`, `pnm`); defaults to sink's format.
+        #[serde(default)]
+        format: Option<String>,
+        /// Optional longest-edge preview cap in pixels (e.g. `1024`) for faster iterative inspection.
+        #[serde(default)]
+        max_edge: Option<u32>,
+        /// When `true` and `format` is not web-previewable (e.g. EXR/TIFF/HDR), also return `preview_png_base64`.
+        #[serde(default)]
+        include_preview: bool,
+    },
 }
 
 /// NDJSON response envelope returned by the desktop app.
@@ -418,6 +448,8 @@ pub struct LiveContextSnapshot {
     pub title: String,
     pub epoch: u64,
     pub dirty: bool,
+    #[serde(default)]
+    pub object_count: usize,
     pub tool: String,
     pub mode: String,
     pub viewport: LiveViewportSnapshot,
@@ -436,11 +468,24 @@ pub struct DerivedCursorStep {
     pub action_label: String,
 }
 
-fn object_center_and_bounds(doc: &Document, key: &str) -> Option<(Vec2, Aabb)> {
-    let id = doc.object_by_key(key)?;
-    let aabb = doc.world_aabb(id)?;
+fn resolve_single_object(doc: &Document, selector: &str) -> Option<crate::ObjectId> {
+    if let Some(id) = doc.object_by_key(selector) {
+        return Some(id);
+    }
+    let matches = crate::schema::resolve_object_reference(doc, selector);
+    if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        None
+    }
+}
+
+fn object_center_and_bounds(doc: &Document, key: &str) -> Option<(String, Vec2, Aabb)> {
+    let id = resolve_single_object(doc, key)?;
+    let canon_key = doc.object(id)?.key().to_string();
+    let aabb = doc.object_tight_aabb(id).or_else(|| doc.world_aabb(id))?;
     let center = Vec2::new((aabb.min.x + aabb.max.x) * 0.5, (aabb.min.y + aabb.max.y) * 0.5);
-    Some((center, aabb))
+    Some((canon_key, center, aabb))
 }
 
 fn kind_display_name(kind: &str) -> String {
@@ -470,7 +515,8 @@ fn kind_display_name(kind: &str) -> String {
 
 fn command_create_label(cmd: &Command) -> String {
     match cmd {
-        Command::AddRect { .. } => "Create Rect".to_string(),
+        Command::AddPath { .. } => "Create Path".to_string(),
+    Command::AddRect { .. } => "Create Rect".to_string(),
         Command::AddEllipse { .. } => "Create Ellipse".to_string(),
         Command::AddPolygon { .. } => "Create Polygon".to_string(),
         Command::AddLine { .. } => "Create Line".to_string(),
@@ -524,7 +570,7 @@ fn command_edit_label_and_target(doc: &Document, cmd: &Command) -> Option<(Strin
             Some(("Adjust Flow".to_string(), Some(key.clone()), None))
         }
         Command::ConnectByKeys { to_key, from_key, .. } => {
-            let target = if doc.object_by_key(to_key).is_some() {
+            let target = if resolve_single_object(doc, to_key).is_some() {
                 to_key.clone()
             } else {
                 from_key.clone()
@@ -594,11 +640,11 @@ pub fn extract_derived_cursor_steps(
     for (cmd, res) in commands.iter().zip(results.iter()) {
         match res {
             CommandResult::ObjectCreated { key } => {
-                if let Some((center, bounds)) = object_center_and_bounds(doc, key) {
+                if let Some((canon_key, center, bounds)) = object_center_and_bounds(doc, key) {
                     steps.push(DerivedCursorStep {
                         target_world: center,
                         highlight_bounds: Some(bounds),
-                        object_key: Some(key.clone()),
+                        object_key: Some(canon_key),
                         is_created: true,
                         action_label: command_create_label(cmd),
                     });
@@ -607,11 +653,11 @@ pub fn extract_derived_cursor_steps(
             CommandResult::ObjectsCreated { keys } => {
                 let label = command_create_label(cmd);
                 for key in keys {
-                    if let Some((center, bounds)) = object_center_and_bounds(doc, key) {
+                    if let Some((canon_key, center, bounds)) = object_center_and_bounds(doc, key) {
                         steps.push(DerivedCursorStep {
                             target_world: center,
                             highlight_bounds: Some(bounds),
-                            object_key: Some(key.clone()),
+                            object_key: Some(canon_key),
                             is_created: true,
                             action_label: label.clone(),
                         });
@@ -625,11 +671,12 @@ pub fn extract_derived_cursor_steps(
                         if key.starts_with('$') {
                             continue;
                         }
-                        if let Some((center, bounds)) = object_center_and_bounds(doc, &key) {
+                        if let Some((canon_key, center, bounds)) = object_center_and_bounds(doc, &key)
+                        {
                             steps.push(DerivedCursorStep {
                                 target_world: center,
                                 highlight_bounds: Some(bounds),
-                                object_key: Some(key),
+                                object_key: Some(canon_key),
                                 is_created: false,
                                 action_label: label,
                             });
@@ -840,5 +887,47 @@ mod tests {
         assert_eq!(edit_steps.len(), 1);
         assert!(!edit_steps[0].is_created);
         assert_eq!(edit_steps[0].action_label, "Rename");
+    }
+
+    #[test]
+    fn live_request_render_node_roundtrip() {
+        let req = LiveRequest::RenderNode {
+            sink: Some("FinalOut".to_string()),
+            format: Some("exr".to_string()),
+            max_edge: Some(1024),
+            include_preview: true,
+        };
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(wire["op"], "render_node");
+        assert_eq!(wire["sink"], "FinalOut");
+        assert_eq!(wire["format"], "exr");
+        assert_eq!(wire["max_edge"], 1024);
+        assert_eq!(wire["include_preview"], true);
+        let decoded: LiveRequest = serde_json::from_value(wire).unwrap();
+        match decoded {
+            LiveRequest::RenderNode {
+                sink,
+                format,
+                max_edge,
+                include_preview,
+            } => {
+                assert_eq!(sink.as_deref(), Some("FinalOut"));
+                assert_eq!(format.as_deref(), Some("exr"));
+                assert_eq!(max_edge, Some(1024));
+                assert!(include_preview);
+            }
+            _ => panic!("expected RenderNode"),
+        }
+
+        // Legacy payload without max_edge defaults to None.
+        let legacy: LiveRequest = serde_json::from_value(serde_json::json!({
+            "op": "render_node",
+            "sink": "Out"
+        }))
+        .unwrap();
+        match legacy {
+            LiveRequest::RenderNode { max_edge, .. } => assert_eq!(max_edge, None),
+            _ => panic!("expected RenderNode"),
+        }
     }
 }

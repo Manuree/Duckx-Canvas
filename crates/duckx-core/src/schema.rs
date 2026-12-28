@@ -451,8 +451,13 @@ pub fn patch_existing_payload(
                 ));
             }
         }
-        json_merge_patch(&mut base, patch);
-        return node_from_json(base).map(Payload::Node);
+        json_merge_patch(&mut base, patch.clone());
+        let mut next = node_from_json(base)?;
+        if patch.get("height").is_none() && patch.get("height_locked").is_none() {
+            next.height = node.height;
+            next.sync_after_edit(node);
+        }
+        return Ok(Payload::Node(next));
     }
 
     json_merge_patch(&mut base, patch);
@@ -572,7 +577,8 @@ fn inspect_object_inner(
         .and_then(|pid| doc.object(pid).map(|p| p.key().to_string()));
     let transform = obj.transform();
     let bounds = doc
-        .world_aabb(id)
+        .object_tight_aabb(id)
+        .or_else(|| doc.world_aabb(id))
         .map(|a| [a.min.x, a.min.y, a.max.x, a.max.y]);
     let kind = match &payload {
         Payload::Node(node) => format!("node:{}", node.kind().as_str()),
@@ -581,6 +587,30 @@ fn inspect_object_inner(
     let data = if include_data {
         Some(match &payload {
             Payload::Flow(flow) => crate::flow_to_json(doc, flow),
+            Payload::Image(img) => {
+                let mut val = payload_to_json(&payload).1;
+                if let Some(bytes) = doc.asset_bytes(img.asset)
+                    && let Some((nw, nh)) =
+                        crate::image_format::image_dimensions_from_bytes(&bytes)
+                    && let Some(map) = val.as_object_mut()
+                {
+                    map.insert("native_width".to_string(), serde_json::json!(nw));
+                    map.insert("native_height".to_string(), serde_json::json!(nh));
+                }
+                val
+            }
+            Payload::AnimatedImage(anim) => {
+                let mut val = payload_to_json(&payload).1;
+                if let Some(bytes) = doc.asset_bytes(anim.asset)
+                    && let Some((nw, nh)) =
+                        crate::image_format::image_dimensions_from_bytes(&bytes)
+                    && let Some(map) = val.as_object_mut()
+                {
+                    map.insert("native_width".to_string(), serde_json::json!(nw));
+                    map.insert("native_height".to_string(), serde_json::json!(nh));
+                }
+                val
+            }
             other => payload_to_json(other).1,
         })
     } else {
@@ -1144,8 +1174,40 @@ pub fn node_catalog() -> Vec<NodeCatalogEntry> {
         .collect()
 }
 
+/// Encodes bytes using standard RFC 4648 Base64 with `=` padding.
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Decodes standard (`+/`) or URL-safe (`-_`) Base64 bytes (whitespace ignored, `=` padding optional).
-pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let mut clean: Vec<u8> = Vec::with_capacity(input.len());
     for b in input.bytes() {
         if b.is_ascii_whitespace() {
@@ -1391,6 +1453,12 @@ mod tests {
         assert_eq!(decode_base64("-_8").unwrap(), vec![0xfb, 0xff]);
         assert!(decode_base64("a").is_err());
         assert!(decode_base64("ab*d").is_err());
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        let sample = b"Duckx Live Export \x00\xff\x7f!";
+        assert_eq!(decode_base64(&encode_base64(sample)).unwrap(), sample);
     }
 
     #[test]
@@ -1701,6 +1769,52 @@ mod tests {
         )
         .expect("solid -> null");
         assert!(matches!(p_none, Payload::Path(ref p) if p.fill.is_none()));
+    }
+
+    #[test]
+    fn patch_existing_node_preserves_measured_height_and_inspect_reports_native_image_dims() {
+        let mut doc = Document::new();
+        let mut node = NodePayload::new(NodeKind::Levels);
+        node.height = 333.3;
+        let existing = Payload::Node(node);
+
+        let patched = patch_existing_payload(
+            &existing,
+            serde_json::json!({ "params": { "in_black": 12.0 } }),
+            &doc,
+        )
+        .expect("patch levels params");
+        let Payload::Node(next_node) = patched else {
+            panic!("expected node");
+        };
+        assert!(
+            (next_node.height - 333.3).abs() < 0.01,
+            "expected desktop-measured height preserved, got {}",
+            next_node.height
+        );
+
+        let mut png_bytes = Vec::new();
+        image::RgbaImage::new(3, 2)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode 3x2 png");
+        let img_id = doc
+            .add_image("Shot", 300.0, 200.0, &png_bytes, Transform2D::IDENTITY, None)
+            .expect("add image");
+        let insp = inspect_object_with_options(
+            &doc,
+            img_id,
+            InspectOptions {
+                include_data: true,
+                include_sockets: false,
+            },
+        )
+        .expect("inspect image");
+        let data = insp.data.expect("data present");
+        assert_eq!(data.get("native_width").and_then(|v| v.as_u64()), Some(3));
+        assert_eq!(data.get("native_height").and_then(|v| v.as_u64()), Some(2));
     }
 }
 

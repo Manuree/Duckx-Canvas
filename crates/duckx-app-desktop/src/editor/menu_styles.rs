@@ -2095,7 +2095,9 @@ impl Editor {
                     let view = view.clone();
                     move |submenu, _, cx| {
                         view.update(cx, |this, cx| {
-                            if let Some(menu) = this.menu.as_mut() {
+                            if let Some(menu) = this.menu.as_mut()
+                                && menu.submenu != submenu
+                            {
                                 menu.submenu = submenu;
                                 cx.notify();
                             }

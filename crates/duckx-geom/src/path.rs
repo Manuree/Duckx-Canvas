@@ -986,6 +986,23 @@ impl PathData {
         }
         out
     }
+
+    /// Parses an SVG path `d` attribute string into [`PathData`], elevating quadratics and arcs
+    /// to cubic Béziers via `kurbo`.
+    pub fn from_svg_d(d: &str, fill_rule: FillRule) -> Result<Self, String> {
+        let trimmed = d.trim();
+        if trimmed.is_empty() {
+            return Err("SVG path `d` string is empty".to_string());
+        }
+        let bez = BezPath::from_svg(trimmed).map_err(|e| format!("invalid SVG path `d`: {e}"))?;
+        let data = Self::from_bezpath(&bez, fill_rule);
+        if data.subpaths.is_empty() {
+            return Err(
+                "SVG path `d` produced no valid contours (need at least 2 anchors)".to_string(),
+            );
+        }
+        Ok(data)
+    }
 }
 
 fn clean_offset(offset: Vec2) -> Option<Vec2> {

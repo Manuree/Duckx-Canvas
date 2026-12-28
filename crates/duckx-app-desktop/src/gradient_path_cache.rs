@@ -1,8 +1,9 @@
 //! Generation-keyed GPU texture cache for `VectorPath` objects that use gradient fills or strokes.
 //!
 //! Solid paths continue to paint directly via GPUI's native vector path pipeline. Paths with
-//! `LinearGradient` or `RadialGradient` paint through `duckx_render::rasterize_path_bgra`
-//! (`tiny-skia`) so canvas output matches SVG import/export and PNG rasterization pixel-for-pixel.
+//! `Linear`, `Radial`, `Conic`, `Diamond`, or `Freeform` gradients paint through
+//! `duckx_render::rasterize_path_bgra` (`tiny-skia`) so canvas output matches SVG import/export
+//! and PNG rasterization pixel-for-pixel.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;

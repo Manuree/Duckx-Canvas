@@ -12,7 +12,10 @@ use crate::AssetId;
 use crate::math::Vec2;
 
 /// Straight sRGB color in `0..=1`. Core has no theme type of its own.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+///
+/// Serializes as `{ "r", "g", "b", "a" }`. Deserialization accepts either
+/// that object or a hex color string (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct Rgba {
     pub r: f32,
     pub g: f32,
@@ -36,6 +39,83 @@ impl Rgba {
 
     pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
         Self { r, g, b, a }
+    }
+
+    /// Parses a CSS-style hex color string (`#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA`).
+    pub fn from_hex(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        let hex = s.strip_prefix('#').ok_or_else(|| {
+            format!("invalid hex color `{raw}` (expected #RGB, #RGBA, #RRGGBB, or #RRGGBBAA)")
+        })?;
+        let byte = |pair: &str| -> Result<f32, String> {
+            u8::from_str_radix(pair, 16)
+                .map(|b| b as f32 / 255.0)
+                .map_err(|_| format!("invalid hex color `{raw}`"))
+        };
+        let nibble = |ch: &str| -> Result<f32, String> {
+            u8::from_str_radix(ch, 16)
+                .map(|n| (n * 17) as f32 / 255.0)
+                .map_err(|_| format!("invalid hex color `{raw}`"))
+        };
+        match hex.len() {
+            3 if hex.is_ascii() => Ok(Self::new(
+                nibble(&hex[0..1])?,
+                nibble(&hex[1..2])?,
+                nibble(&hex[2..3])?,
+                1.0,
+            )),
+            4 if hex.is_ascii() => Ok(Self::new(
+                nibble(&hex[0..1])?,
+                nibble(&hex[1..2])?,
+                nibble(&hex[2..3])?,
+                nibble(&hex[3..4])?,
+            )),
+            6 if hex.is_ascii() => Ok(Self::new(
+                byte(&hex[0..2])?,
+                byte(&hex[2..4])?,
+                byte(&hex[4..6])?,
+                1.0,
+            )),
+            8 if hex.is_ascii() => Ok(Self::new(
+                byte(&hex[0..2])?,
+                byte(&hex[2..4])?,
+                byte(&hex[4..6])?,
+                byte(&hex[6..8])?,
+            )),
+            _ => Err(format!(
+                "invalid hex color `{raw}` (expected #RGB, #RGBA, #RRGGBB, or #RRGGBBAA)"
+            )),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Rgba {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RgbaObject {
+            r: f32,
+            g: f32,
+            b: f32,
+            a: f32,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum RgbaWire {
+            Hex(String),
+            Object(RgbaObject),
+        }
+
+        match RgbaWire::deserialize(deserializer)? {
+            RgbaWire::Hex(s) => Self::from_hex(&s).map_err(serde::de::Error::custom),
+            RgbaWire::Object(o) => Ok(Self {
+                r: o.r,
+                g: o.g,
+                b: o.b,
+                a: o.a,
+            }),
+        }
     }
 }
 

@@ -439,6 +439,20 @@ impl<'de> Deserialize<'de> for RadialGradient {
 pub const MIN_FREEFORM_POINTS: usize = 2;
 /// Maximum number of control points in a [`FreeformGradient`].
 pub const MAX_FREEFORM_POINTS: usize = 16;
+/// Default IDW falloff exponent for [`FreeformGradient`].
+pub const DEFAULT_FREEFORM_FALLOFF: f32 = 2.0;
+/// Minimum allowed IDW falloff exponent (softer, broader blending).
+pub const MIN_FREEFORM_FALLOFF: f32 = 0.5;
+/// Maximum allowed IDW falloff exponent (tighter, more localized color spots).
+pub const MAX_FREEFORM_FALLOFF: f32 = 6.0;
+
+pub(crate) fn default_freeform_falloff() -> f32 {
+    DEFAULT_FREEFORM_FALLOFF
+}
+
+pub(crate) fn is_default_freeform_falloff(v: &f32) -> bool {
+    (*v - DEFAULT_FREEFORM_FALLOFF).abs() <= 1e-6
+}
 
 fn default_one_f32() -> f32 {
     1.0
@@ -803,6 +817,8 @@ impl<'de> Deserialize<'de> for FreeformPoint {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FreeformGradient {
     pub points: Vec<FreeformPoint>,
+    /// IDW falloff exponent (`0.5..=6.0`, default `2.0`). Lower values blend more broadly.
+    pub falloff: f32,
     /// Optional 2D affine `[sx, ky, kx, sy, tx, ty]` in normalized space.
     pub transform: Option<[f32; 6]>,
 }
@@ -811,9 +827,20 @@ impl FreeformGradient {
     pub fn new(points: Vec<FreeformPoint>) -> Self {
         Self {
             points,
+            falloff: DEFAULT_FREEFORM_FALLOFF,
             transform: None,
         }
         .sanitized()
+    }
+
+    /// Sets the IDW falloff exponent (clamped to `0.5..=6.0`).
+    pub fn with_falloff(mut self, falloff: f32) -> Self {
+        self.falloff = if falloff.is_finite() {
+            falloff.clamp(MIN_FREEFORM_FALLOFF, MAX_FREEFORM_FALLOFF)
+        } else {
+            DEFAULT_FREEFORM_FALLOFF
+        };
+        self
     }
 
     pub fn default_four_corner() -> Self {
@@ -843,8 +870,14 @@ impl FreeformGradient {
             let first = points[0];
             points.push(FreeformPoint::new(Vec2::new(0.75, 0.75), first.color));
         }
+        let falloff = if self.falloff.is_finite() {
+            self.falloff.clamp(MIN_FREEFORM_FALLOFF, MAX_FREEFORM_FALLOFF)
+        } else {
+            DEFAULT_FREEFORM_FALLOFF
+        };
         Self {
             points,
+            falloff,
             transform: sanitize_transform(self.transform),
         }
     }
@@ -854,6 +887,13 @@ impl FreeformGradient {
         if self.points.is_empty() {
             return Rgba::TRANSPARENT;
         }
+        let falloff = f64::from(
+            if self.falloff.is_finite() {
+                self.falloff.clamp(MIN_FREEFORM_FALLOFF, MAX_FREEFORM_FALLOFF)
+            } else {
+                DEFAULT_FREEFORM_FALLOFF
+            },
+        );
         let mut sum_w = 0.0_f64;
         let mut sum_r = 0.0_f64;
         let mut sum_g = 0.0_f64;
@@ -865,7 +905,11 @@ impl FreeformGradient {
             let s = f64::from(pt.spread.clamp(0.1, 4.0));
             let d2 = (dx * dx + dy * dy) / (s * s);
             let t = d2 + 1e-4;
-            let w = 1.0 / (t * t);
+            let w = if (falloff - 2.0).abs() <= 1e-6 {
+                1.0 / (t * t)
+            } else {
+                t.powf(-falloff)
+            };
             let a = f64::from(pt.color.a.clamp(0.0, 1.0));
             sum_w += w;
             sum_r += w * f64::from(pt.color.r) * a;
@@ -905,6 +949,11 @@ impl FreeformGradient {
 #[derive(Serialize, Deserialize)]
 struct FreeformGradientWire {
     points: Vec<FreeformPoint>,
+    #[serde(
+        default = "default_freeform_falloff",
+        skip_serializing_if = "is_default_freeform_falloff"
+    )]
+    falloff: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transform: Option<[f32; 6]>,
 }
@@ -912,6 +961,7 @@ struct FreeformGradientWire {
 fn freeform_to_wire(g: &FreeformGradient) -> FreeformGradientWire {
     FreeformGradientWire {
         points: g.points.clone(),
+        falloff: g.falloff,
         transform: sanitize_transform(g.transform),
     }
 }
@@ -919,6 +969,7 @@ fn freeform_to_wire(g: &FreeformGradient) -> FreeformGradientWire {
 fn freeform_from_wire(w: FreeformGradientWire) -> FreeformGradient {
     FreeformGradient {
         points: w.points,
+        falloff: w.falloff,
         transform: w.transform,
     }
     .sanitized()
@@ -1406,5 +1457,47 @@ mod tests {
         // Sanitize pads < 2 points to MIN_FREEFORM_POINTS.
         let single = FreeformGradient::new(vec![FreeformPoint::new(Vec2::new(0.3, 0.3), red())]);
         assert_eq!(single.points.len(), MIN_FREEFORM_POINTS);
+        assert_eq!(single.falloff, DEFAULT_FREEFORM_FALLOFF);
+    }
+
+    #[test]
+    fn hex_rgba_deserializes_in_paint_and_freeform_falloff_round_trips() {
+        let short: Rgba = serde_json::from_str(r##""#f80""##).unwrap();
+        assert!((short.r - 1.0).abs() < 1e-4 && (short.g - 0x88 as f32 / 255.0).abs() < 1e-4);
+        assert!((short.b - 0.0).abs() < 1e-4 && (short.a - 1.0).abs() < 1e-4);
+
+        let short_a: Rgba = serde_json::from_str(r##""#f808""##).unwrap();
+        assert!((short_a.a - 0x88 as f32 / 255.0).abs() < 1e-4);
+
+        let full: Rgba = serde_json::from_str(r##""#ff763880""##).unwrap();
+        assert!((full.r - 1.0).abs() < 1e-4 && (full.a - 0x80 as f32 / 255.0).abs() < 1e-4);
+
+        assert!(serde_json::from_str::<Rgba>(r##""ff7638""##).is_err());
+        assert!(serde_json::from_str::<Rgba>(r##""#xyz""##).is_err());
+        // Serialization remains canonical `{r, g, b, a}`.
+        let encoded = serde_json::to_value(short).unwrap();
+        assert!(encoded.is_object() && encoded.get("r").is_some() && encoded.get("a").is_some());
+
+        // Hex colors work in Paint::Solid and FreeformGradient points; custom falloff round-trips.
+        let paint: Paint = serde_json::from_str(
+            r##"{"kind":"freeform","falloff":1.0,"points":[{"pos":[0.1,0.5],"color":"#ff0000"},{"pos":[0.9,0.5],"color":"#0000ff"}]}"##,
+        )
+        .unwrap();
+        let ff = paint.as_freeform().expect("freeform paint");
+        assert!((ff.falloff - 1.0).abs() < 1e-5);
+        let serialized = serde_json::to_string(&paint).unwrap();
+        assert!(serialized.contains(r#""falloff":1.0"#));
+        let round_tripped: Paint = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(round_tripped, paint);
+
+        // Lower falloff blends more broadly toward the second color near the first point.
+        let soft = FreeformGradient::new(ff.points.clone()).with_falloff(0.8);
+        let sharp = FreeformGradient::new(ff.points.clone()).with_falloff(4.5);
+        let soft_sample = soft.eval_at(Vec2::new(0.25, 0.5));
+        let sharp_sample = sharp.eval_at(Vec2::new(0.25, 0.5));
+        assert!(
+            soft_sample.b > sharp_sample.b,
+            "expected soft ({soft_sample:?}) to blend more blue than sharp ({sharp_sample:?})"
+        );
     }
 }

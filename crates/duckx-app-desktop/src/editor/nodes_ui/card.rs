@@ -171,6 +171,8 @@ impl Editor {
         }
         if pinned {
             card = card.show_socket_overlay(false).show_output_rail(false);
+        } else if !self.themes.show_node_wires {
+            card = card.show_socket_overlay(false);
         }
         if !pinned && !self.is_zoom_settling() {
             let current_h = node.height;

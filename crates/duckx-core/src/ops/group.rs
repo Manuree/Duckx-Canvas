@@ -15,7 +15,65 @@ use crate::ops::{CommittedEdit, OneShot, OpReject, OpResult};
 use crate::session::Session;
 use crate::{ConnectionId, ObjectId};
 
-/// Creates a [`Payload::Group`] and reparents the selected objects into it.
+fn execute_group(ids: Vec<ObjectId>, name: &str, session: &mut Session) -> OpResult<ObjectId> {
+    let Some(ordered) = groupable_ids(&session.document, &ids) else {
+        return OpResult::Rejected(OpReject::PollFailed);
+    };
+    let Some(bounds) = union_tight_aabb(&session.document, &ordered) else {
+        return OpResult::Rejected(OpReject::PollFailed);
+    };
+    let width = (bounds.max.x - bounds.min.x).max(Group::MIN_EXTENT);
+    let height = (bounds.max.y - bounds.min.y).max(Group::MIN_EXTENT);
+    let parent = common_parent(&session.document, &ordered);
+    let transform = Transform2D {
+        translation: Vec2::new(bounds.min.x, bounds.min.y),
+        ..Transform2D::IDENTITY
+    };
+    let group_name = if name.trim().is_empty() {
+        "Group"
+    } else {
+        name.trim()
+    };
+
+    let Ok(group_id) =
+        session
+            .document
+            .add_group(group_name, Group::new(width, height), transform, parent)
+    else {
+        return OpResult::Rejected(OpReject::PollFailed);
+    };
+    let Some(group_state) = session.document.snapshot(group_id) else {
+        let _ = session.remove_object(group_id);
+        return OpResult::Rejected(OpReject::PollFailed);
+    };
+
+    let mut deltas = vec![ObjectDelta::Add {
+        id: group_id,
+        state: group_state,
+    }];
+    for &id in &ordered {
+        let Some(before) = session.document.object(id).map(|o| o.parent()) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if before == Some(group_id) {
+            continue;
+        }
+        if session.document.set_parent(id, Some(group_id)).is_err() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        deltas.push(ObjectDelta::Parent {
+            id,
+            before,
+            after: Some(group_id),
+        });
+    }
+
+    session.select_only(group_id);
+    session.commit_held(CommittedEdit::Group, deltas);
+    OpResult::Done(group_id)
+}
+
+/// Creates a [`Payload::Group`] named `"Group"` and reparents the selected objects into it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupObjects {
     pub ids: Vec<ObjectId>,
@@ -29,56 +87,26 @@ impl OneShot for GroupObjects {
     }
 
     fn execute(self, session: &mut Session) -> OpResult<ObjectId> {
-        let Some(ordered) = groupable_ids(&session.document, &self.ids) else {
-            return OpResult::Rejected(OpReject::PollFailed);
-        };
-        let Some(bounds) = union_tight_aabb(&session.document, &ordered) else {
-            return OpResult::Rejected(OpReject::PollFailed);
-        };
-        let width = (bounds.max.x - bounds.min.x).max(Group::MIN_EXTENT);
-        let height = (bounds.max.y - bounds.min.y).max(Group::MIN_EXTENT);
-        let parent = common_parent(&session.document, &ordered);
-        let transform = Transform2D {
-            translation: Vec2::new(bounds.min.x, bounds.min.y),
-            ..Transform2D::IDENTITY
-        };
+        execute_group(self.ids, "Group", session)
+    }
+}
 
-        let Ok(group_id) =
-            session
-                .document
-                .add_group("Group", Group::new(width, height), transform, parent)
-        else {
-            return OpResult::Rejected(OpReject::PollFailed);
-        };
-        let Some(group_state) = session.document.snapshot(group_id) else {
-            let _ = session.remove_object(group_id);
-            return OpResult::Rejected(OpReject::PollFailed);
-        };
+/// Creates a [`Payload::Group`] with a custom name and reparents the selected objects into it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupObjectsNamed {
+    pub ids: Vec<ObjectId>,
+    pub name: String,
+}
 
-        let mut deltas = vec![ObjectDelta::Add {
-            id: group_id,
-            state: group_state,
-        }];
-        for &id in &ordered {
-            let Some(before) = session.document.object(id).map(|o| o.parent()) else {
-                return OpResult::Rejected(OpReject::PollFailed);
-            };
-            if before == Some(group_id) {
-                continue;
-            }
-            if session.document.set_parent(id, Some(group_id)).is_err() {
-                return OpResult::Rejected(OpReject::PollFailed);
-            }
-            deltas.push(ObjectDelta::Parent {
-                id,
-                before,
-                after: Some(group_id),
-            });
-        }
+impl OneShot for GroupObjectsNamed {
+    type Output = ObjectId;
 
-        session.select_only(group_id);
-        session.commit_held(CommittedEdit::Group, deltas);
-        OpResult::Done(group_id)
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        groupable_ids(document, &self.ids).is_some()
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<ObjectId> {
+        execute_group(self.ids, &self.name, session)
     }
 }
 
@@ -946,33 +974,50 @@ fn common_parent(document: &Document, ids: &[ObjectId]) -> Option<ObjectId> {
     iter.all(|p| p == first).then_some(first)
 }
 
-fn set_group_clip(session: &mut Session, group_id: ObjectId, clip: bool) -> OpResult<ObjectId> {
+fn set_group_clip(
+    session: &mut Session,
+    group_id: ObjectId,
+    clip: bool,
+    rename: Option<&str>,
+) -> OpResult<ObjectId> {
     let Some(Payload::Group(mut group)) = session.document.object_payload(group_id) else {
         return OpResult::Rejected(OpReject::PollFailed);
     };
-    if group.clip == clip {
-        return OpResult::Done(group_id);
-    }
-    let before = Payload::Group(group.clone());
-    group.clip = clip;
-    let after = Payload::Group(group);
-    session.document.retain_payload(&before);
-    if !session.document.replace_payload(group_id, after.clone()) {
-        session.document.release_payload(&before);
+    let mut deltas = Vec::new();
+    if group.clip != clip {
+        let before = Payload::Group(group.clone());
+        group.clip = clip;
+        let after = Payload::Group(group);
+        session.document.retain_payload(&before);
+        if !session.document.replace_payload(group_id, after.clone()) {
+            session.document.release_payload(&before);
+            session.document.release_payload(&after);
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        session.document.retain_payload(&after);
         session.document.release_payload(&after);
-        return OpResult::Rejected(OpReject::PollFailed);
-    }
-    session.document.retain_payload(&after);
-    session.document.release_payload(&after);
-    session.select_only(group_id);
-    session.commit_held(
-        CommittedEdit::Group,
-        vec![ObjectDelta::Payload {
+        deltas.push(ObjectDelta::Payload {
             id: group_id,
             before,
             after,
-        }],
-    );
+        });
+    }
+    if let Some(new_name) = rename.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(before_name) = session.document.object(group_id).map(|o| o.name().to_string())
+        && before_name != new_name
+    {
+        session.document.set_name(group_id, new_name.to_string());
+        deltas.push(ObjectDelta::Name {
+            id: group_id,
+            before: before_name,
+            after: new_name.to_string(),
+        });
+    }
+    if deltas.is_empty() {
+        return OpResult::Done(group_id);
+    }
+    session.select_only(group_id);
+    session.commit_held(CommittedEdit::Group, deltas);
     OpResult::Done(group_id)
 }
 
@@ -985,81 +1030,124 @@ pub struct MakeClippingMask {
     pub ids: Vec<ObjectId>,
 }
 
+/// Turns the selection into a Clip Group with a custom group name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MakeClippingMaskNamed {
+    pub ids: Vec<ObjectId>,
+    pub name: String,
+}
+
+fn can_execute_make_clipping_mask(document: &Document, ids: &[ObjectId]) -> bool {
+    if ids.len() == 1 && is_group(document, ids[0]) {
+        let members = group_members(document, ids[0]);
+        return !is_clip_group(document, ids[0]) && can_clip_members(document, &members);
+    }
+    groupable_ids(document, ids).is_some_and(|ordered| can_clip_members(document, &ordered))
+}
+
+fn execute_make_clipping_mask(
+    session: &mut Session,
+    ids: Vec<ObjectId>,
+    custom_name: Option<String>,
+) -> OpResult<ObjectId> {
+    if ids.len() == 1 && is_group(&session.document, ids[0]) {
+        let id = ids[0];
+        let members = group_members(&session.document, id);
+        if is_clip_group(&session.document, id) || !can_clip_members(&session.document, &members) {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        return set_group_clip(session, id, true, custom_name.as_deref());
+    }
+
+    let Some(ordered) = groupable_ids(&session.document, &ids) else {
+        return OpResult::Rejected(OpReject::PollFailed);
+    };
+    if !can_clip_members(&session.document, &ordered) {
+        return OpResult::Rejected(OpReject::PollFailed);
+    }
+    let mask_bounds = ordered
+        .iter()
+        .rev()
+        .find(|&&id| {
+            matches!(
+                session.document.object_payload(id),
+                Some(Payload::Path(path)) if path.is_valid()
+            )
+        })
+        .and_then(|&mask_id| session.document.object_tight_aabb(mask_id));
+    let Some(bounds) = mask_bounds.or_else(|| union_tight_aabb(&session.document, &ordered)) else {
+        return OpResult::Rejected(OpReject::PollFailed);
+    };
+    let width = (bounds.max.x - bounds.min.x).max(Group::MIN_EXTENT);
+    let height = (bounds.max.y - bounds.min.y).max(Group::MIN_EXTENT);
+    let parent = common_parent(&session.document, &ordered);
+    let transform = Transform2D {
+        translation: Vec2::new(bounds.min.x, bounds.min.y),
+        ..Transform2D::IDENTITY
+    };
+    let mut clip_group = Group::new(width, height);
+    clip_group.clip = true;
+    let group_name = custom_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Group");
+    let Ok(group_id) = session
+        .document
+        .add_group(group_name, clip_group, transform, parent)
+    else {
+        return OpResult::Rejected(OpReject::PollFailed);
+    };
+    let Some(group_state) = session.document.snapshot(group_id) else {
+        let _ = session.remove_object(group_id);
+        return OpResult::Rejected(OpReject::PollFailed);
+    };
+    let mut deltas = vec![ObjectDelta::Add {
+        id: group_id,
+        state: group_state,
+    }];
+    for &id in &ordered {
+        let Some(before) = session.document.object(id).map(|o| o.parent()) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if before == Some(group_id) {
+            continue;
+        }
+        if session.document.set_parent(id, Some(group_id)).is_err() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        deltas.push(ObjectDelta::Parent {
+            id,
+            before,
+            after: Some(group_id),
+        });
+    }
+    session.select_only(group_id);
+    session.commit_held(CommittedEdit::Group, deltas);
+    OpResult::Done(group_id)
+}
+
 impl OneShot for MakeClippingMask {
     type Output = ObjectId;
 
     fn poll(&self, document: &Document, _context: &Context) -> bool {
-        if self.ids.len() == 1 && is_group(document, self.ids[0]) {
-            let members = group_members(document, self.ids[0]);
-            return !is_clip_group(document, self.ids[0]) && can_clip_members(document, &members);
-        }
-        groupable_ids(document, &self.ids)
-            .is_some_and(|ordered| can_clip_members(document, &ordered))
+        can_execute_make_clipping_mask(document, &self.ids)
     }
 
     fn execute(self, session: &mut Session) -> OpResult<ObjectId> {
-        if self.ids.len() == 1 && is_group(&session.document, self.ids[0]) {
-            let id = self.ids[0];
-            let members = group_members(&session.document, id);
-            if is_clip_group(&session.document, id)
-                || !can_clip_members(&session.document, &members)
-            {
-                return OpResult::Rejected(OpReject::PollFailed);
-            }
-            return set_group_clip(session, id, true);
-        }
+        execute_make_clipping_mask(session, self.ids, None)
+    }
+}
 
-        let Some(ordered) = groupable_ids(&session.document, &self.ids) else {
-            return OpResult::Rejected(OpReject::PollFailed);
-        };
-        if !can_clip_members(&session.document, &ordered) {
-            return OpResult::Rejected(OpReject::PollFailed);
-        }
-        let Some(bounds) = union_tight_aabb(&session.document, &ordered) else {
-            return OpResult::Rejected(OpReject::PollFailed);
-        };
-        let width = (bounds.max.x - bounds.min.x).max(Group::MIN_EXTENT);
-        let height = (bounds.max.y - bounds.min.y).max(Group::MIN_EXTENT);
-        let parent = common_parent(&session.document, &ordered);
-        let transform = Transform2D {
-            translation: Vec2::new(bounds.min.x, bounds.min.y),
-            ..Transform2D::IDENTITY
-        };
-        let mut clip_group = Group::new(width, height);
-        clip_group.clip = true;
-        let Ok(group_id) = session
-            .document
-            .add_group("Group", clip_group, transform, parent)
-        else {
-            return OpResult::Rejected(OpReject::PollFailed);
-        };
-        let Some(group_state) = session.document.snapshot(group_id) else {
-            let _ = session.remove_object(group_id);
-            return OpResult::Rejected(OpReject::PollFailed);
-        };
-        let mut deltas = vec![ObjectDelta::Add {
-            id: group_id,
-            state: group_state,
-        }];
-        for &id in &ordered {
-            let Some(before) = session.document.object(id).map(|o| o.parent()) else {
-                return OpResult::Rejected(OpReject::PollFailed);
-            };
-            if before == Some(group_id) {
-                continue;
-            }
-            if session.document.set_parent(id, Some(group_id)).is_err() {
-                return OpResult::Rejected(OpReject::PollFailed);
-            }
-            deltas.push(ObjectDelta::Parent {
-                id,
-                before,
-                after: Some(group_id),
-            });
-        }
-        session.select_only(group_id);
-        session.commit_held(CommittedEdit::Group, deltas);
-        OpResult::Done(group_id)
+impl OneShot for MakeClippingMaskNamed {
+    type Output = ObjectId;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        can_execute_make_clipping_mask(document, &self.ids)
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<ObjectId> {
+        execute_make_clipping_mask(session, self.ids, Some(self.name))
     }
 }
 
@@ -1080,7 +1168,7 @@ impl OneShot for ReleaseClippingMask {
         if !is_clip_group(&session.document, self.id) {
             return OpResult::Rejected(OpReject::PollFailed);
         }
-        set_group_clip(session, self.id, false)
+        set_group_clip(session, self.id, false, None)
     }
 }
 

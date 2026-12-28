@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde::Serialize;
 
 use crate::ObjectId;
-use crate::data::{Document, Payload, is_clip_group};
+use crate::data::{Document, Payload, is_clip_group, is_vector_illustration_group};
 use crate::math::{Aabb, Vec2};
 use crate::schema::payload_kind;
 
@@ -253,6 +253,7 @@ struct SpatialEntry {
     payload: Payload,
     aabb: Aabb,
     in_clip_group: bool,
+    in_illustration_group: bool,
 }
 
 fn align_note_horizontal(a: Aabb, b: Aabb, align_tol: f32) -> String {
@@ -316,7 +317,7 @@ fn build_spatial_report(
         let Some(payload) = doc.object_payload(id) else {
             continue;
         };
-        let Some(aabb) = doc.world_aabb(id) else {
+        let Some(aabb) = doc.object_tight_aabb(id).or_else(|| doc.world_aabb(id)) else {
             continue;
         };
         if !aabb_finite(aabb) {
@@ -335,7 +336,7 @@ fn build_spatial_report(
 
         if let Some(pid) = parent
             && let Some(pobj) = doc.object(pid)
-            && let Some(pb) = doc.world_aabb(pid)
+            && let Some(pb) = doc.object_tight_aabb(pid).or_else(|| doc.world_aabb(pid))
             && aabb_finite(pb)
         {
             let top = aabb.min.y - pb.min.y;
@@ -354,6 +355,7 @@ fn build_spatial_report(
         }
 
         let in_clip_group = parent.is_some_and(|p| is_clip_group(doc, p));
+        let in_illustration_group = parent.is_some_and(|p| is_vector_illustration_group(doc, p));
         entries.push(SpatialEntry {
             parent,
             key,
@@ -361,6 +363,7 @@ fn build_spatial_report(
             payload,
             aabb,
             in_clip_group,
+            in_illustration_group,
         });
     }
 
@@ -390,6 +393,9 @@ fn build_spatial_report(
                 back.aabb,
                 tol,
             ) {
+                continue;
+            }
+            if back.in_illustration_group && front.in_illustration_group {
                 continue;
             }
             let back_area = (back.aabb.width() * back.aabb.height()).max(1e-3);
@@ -532,6 +538,9 @@ struct MapEntry {
     payload: Payload,
     aabb: Aabb,
     is_container: bool,
+    parent: Option<ObjectId>,
+    in_clip_group: bool,
+    in_illustration_group: bool,
 }
 
 fn project_to_cell(v: f32, min_w: f32, span_w: f32, cells: usize) -> usize {
@@ -613,7 +622,7 @@ fn render_map_impl(
         if matches!(payload, Payload::Flow(_)) {
             continue;
         }
-        let Some(aabb) = doc.world_aabb(id) else {
+        let Some(aabb) = doc.object_tight_aabb(id).or_else(|| doc.world_aabb(id)) else {
             continue;
         };
         if !aabb_finite(aabb) {
@@ -644,6 +653,9 @@ fn render_map_impl(
             other => payload_kind(other).to_string(),
         };
         let is_cont = is_container(&payload);
+        let parent = obj.parent();
+        let in_clip_group = parent.is_some_and(|p| is_clip_group(doc, p));
+        let in_illustration_group = parent.is_some_and(|p| is_vector_illustration_group(doc, p));
         entries.push(MapEntry {
             tag,
             key: obj.key().to_string(),
@@ -652,6 +664,9 @@ fn render_map_impl(
             payload,
             aabb,
             is_container: is_cont,
+            parent,
+            in_clip_group,
+            in_illustration_group,
         });
     }
 
@@ -721,7 +736,11 @@ fn render_map_impl(
             for (rx, owner) in owner_row.iter().enumerate().take(x1 + 1).skip(x0) {
                 if let Some(prev_idx) = *owner {
                     let prev = &entries[prev_idx];
-                    if !is_intentional_label_overlay(&e.payload, &prev.payload, e.aabb, prev.aabb, tol)
+                    let same_exempt_group = e.parent == prev.parent
+                        && ((e.in_illustration_group && prev.in_illustration_group)
+                            || (e.in_clip_group && prev.in_clip_group));
+                    if !same_exempt_group
+                        && !is_intentional_label_overlay(&e.payload, &prev.payload, e.aabb, prev.aabb, tol)
                     {
                         collided_cells.push((ry, rx));
                         let (a, b) = if prev_idx < idx {
@@ -1010,5 +1029,56 @@ mod tests {
         assert!(mapped.contains("grid 20x8"), "{mapped}");
         assert!(mapped.contains("\"Inside\""), "{mapped}");
         assert!(!mapped.contains("\"Outside\""), "{mapped}");
+    }
+
+    #[test]
+    fn vector_illustration_group_uses_tight_bounds_and_suppresses_overlap_noise() {
+        let mut session = crate::Session::new(Vec2::new(800.0, 600.0));
+        let d = "M 20 80 C 20 20 120 20 120 80 C 120 140 20 140 20 80 Z";
+        let commands: Vec<crate::Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_path", "name": "Body", "d": d, "x": 10.0, "y": 10.0, "as": "body" },
+            { "cmd": "add_path", "name": "Glow", "d": d, "x": 10.0, "y": 10.0, "as": "glow" },
+            { "cmd": "add_ellipse", "name": "Eye", "x": 40.0, "y": 40.0, "width": 20.0, "height": 28.0, "as": "eye" },
+            { "cmd": "group_by_keys", "name": "Mascot", "keys": ["$body", "$glow", "$eye"] }
+        ]))
+        .unwrap();
+        session.dispatch_batch(commands).unwrap();
+
+        let report = analyze_spatial(session.document(), &SpatialOptions::default());
+        assert!(
+            report.occlusions.is_empty(),
+            "expected no occlusions inside pure vector illustration group, got: {:?}",
+            report.occlusions
+        );
+        assert!(
+            report.containment.iter().all(|c| !c.overflows),
+            "expected no false OVERFLOWS from Bezier control bounds, got: {:?}",
+            report.containment
+        );
+
+        let mapped = render_ascii_map(session.document(), &MapOptions::default());
+        assert!(
+            !mapped.contains("overlaps:") && !mapped.contains('!'),
+            "expected clean ASCII map without `!` flood for illustration group:\n{mapped}"
+        );
+
+        // Non-illustration group (Path + Text) must still report overlaps.
+        let mut mixed = Document::new();
+        let g = mixed
+            .add_group("Mixed", crate::data::Group::new(140.0, 100.0), at(0.0, 0.0), None)
+            .unwrap();
+        mixed
+            .add_path("Bg", VectorPath::rectangle(120.0, 80.0, 0.0), at(0.0, 0.0), Some(g))
+            .unwrap();
+        let mut t = Text::new("Hello");
+        t.width = 60.0;
+        mixed.add_text("Lbl", t, at(10.0, 10.0), Some(g)).unwrap();
+        mixed
+            .add_path("Over", VectorPath::rectangle(120.0, 80.0, 0.0), at(5.0, 5.0), Some(g))
+            .unwrap();
+        let mixed_report = analyze_spatial(&mixed, &SpatialOptions::default());
+        assert!(!mixed_report.occlusions.is_empty());
+        let mixed_map = render_ascii_map(&mixed, &MapOptions::default());
+        assert!(mixed_map.contains("overlaps:"), "{mixed_map}");
     }
 }
