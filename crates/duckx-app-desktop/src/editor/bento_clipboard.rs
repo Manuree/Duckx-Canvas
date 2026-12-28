@@ -591,6 +591,7 @@ impl Editor {
         self.cancel_output_image_place();
         self.custom_svg.placing = None;
         self.custom_png.placing = None;
+        self.palette_library.placing = None;
         self.emoji.placing = None;
         self.menu = None;
         self.bento.popover_open = false;

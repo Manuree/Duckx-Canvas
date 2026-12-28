@@ -26,7 +26,7 @@ use crate::style_store::config_dir;
 pub const FLUENT_EMOJI_3D_GROUP: &str = "Fluentui Emoji 3D";
 pub const PNG_THUMBS_DIR_NAME: &str = ".thumbs";
 pub const PNG_PICKER_THUMB_SIZE: u32 = 64;
-pub const MAX_RECENT_CUSTOM_PNGS: usize = 10;
+pub const MAX_RECENT_CUSTOM_PNGS: usize = 12;
 
 const PNG_SETTINGS_FILE: &str = "custom_png.json";
 const MAX_THUMB_UPLOADS_PER_FRAME: usize = 16;
@@ -702,7 +702,7 @@ mod tests {
         assert!(lib.settings.known_groups.contains("Huge"));
         assert!(lib.settings.collapsed_groups.contains("Huge"));
 
-        for i in 0..12 {
+        for i in 0..14 {
             lib.note_used(&format!("Huge/item-{i:03}.png"));
         }
         lib.note_used("Huge/item-003.png");

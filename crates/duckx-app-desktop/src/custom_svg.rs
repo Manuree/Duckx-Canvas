@@ -24,7 +24,7 @@ use crate::style_store::config_dir;
 
 pub const CUSTOM_SVG_UNCATEGORIZED: &str = "Uncategorized";
 pub const CUSTOM_SVG_LARGE_GROUP_THRESHOLD: usize = 200;
-pub const MAX_RECENT_CUSTOM_SVGS: usize = 10;
+pub const MAX_RECENT_CUSTOM_SVGS: usize = 12;
 
 const SVG_SETTINGS_FILE: &str = "custom_svg.json";
 pub(crate) const CACHE_CHECK_INTERVAL: Duration = Duration::from_millis(1500);
@@ -1304,14 +1304,14 @@ mod tests {
         assert!(lib.settings.preserve_colors);
         assert!(!lib.toggle_preserve_colors());
 
-        for i in 0..12 {
+        for i in 0..14 {
             lib.note_used(&format!("icon-{i}.svg"));
         }
         lib.note_used("icon-3.svg");
 
         assert_eq!(lib.settings.recent.len(), MAX_RECENT_CUSTOM_SVGS);
         assert_eq!(lib.settings.recent[0], "icon-3.svg");
-        assert_eq!(lib.settings.recent[1], "icon-11.svg");
+        assert_eq!(lib.settings.recent[1], "icon-13.svg");
 
         let reloaded = load_custom_svg_settings_from(&settings_path);
         assert!(!reloaded.preserve_colors);

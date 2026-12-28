@@ -223,7 +223,7 @@ pub mod layout {
     /// Width of an in-app message `Dialog` (clamped to the window by `max_w_full`).
     pub const DIALOG_WIDTH: f32 = 400.0;
     /// Right-edge Assets / Object Info column, including the chrome inset.
-    pub const ASSETS_PANEL_WIDTH: f32 = 236.0;
+    pub const ASSETS_PANEL_WIDTH: f32 = 318.0;
 
     /// Inner slot height for a given outer stack width.
     pub fn socket_stack_slot_height(stack_width: f32) -> f32 {

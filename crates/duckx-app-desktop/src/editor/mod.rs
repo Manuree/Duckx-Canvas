@@ -53,6 +53,7 @@ pub(crate) mod rasterize;
 mod rect_from_bounds;
 mod render;
 mod color_palette;
+mod palette_library_ui;
 mod scheduled_todo;
 mod snap;
 mod text_extract;
@@ -1280,6 +1281,7 @@ pub struct Editor {
     pub(crate) frame_sync: frame_sync::FrameSyncState,
     pub(crate) custom_svg: custom_svg_ui::CustomSvgUiState,
     pub(crate) custom_png: custom_png_ui::CustomPngUiState,
+    pub(crate) palette_library: palette_library_ui::PaletteLibraryUiState,
     pub(crate) emoji: emoji_ui::EmojiUiState,
     pub(crate) pip: pip::PipRuntimeState,
     pub(crate) embed_link: embed_link::EmbedLinkUiState,
@@ -1370,6 +1372,7 @@ impl Editor {
             frame_sync: frame_sync::FrameSyncState::default(),
             custom_svg: custom_svg_ui::CustomSvgUiState::new(cx.focus_handle()),
             custom_png: custom_png_ui::CustomPngUiState::new(cx.focus_handle()),
+            palette_library: palette_library_ui::PaletteLibraryUiState::new(cx.focus_handle()),
             emoji: emoji_ui::EmojiUiState::new(cx.focus_handle()),
             pip: pip::PipRuntimeState::default(),
             embed_link: embed_link::EmbedLinkUiState::new(cx.focus_handle()),
@@ -1612,6 +1615,7 @@ impl Editor {
         self.place_search.close();
         self.custom_svg.close_popovers();
         self.custom_png.close_popovers();
+        self.palette_library.close_popovers();
         self.embed_link.close_popovers();
         self.align.close_popovers();
         self.group_layers.close_popovers();
@@ -1681,6 +1685,7 @@ impl Editor {
         self.live_bridge.clear_document_state();
         self.custom_svg.reset_transient();
         self.custom_png.reset_transient();
+        self.palette_library.reset_transient();
         self.emoji.reset_transient();
         self.embed_link.reset();
     }
@@ -1690,11 +1695,15 @@ impl Editor {
         self.cancel_wire_duplicate();
         self.custom_svg.placing = None;
         self.custom_png.placing = None;
+        self.palette_library.placing = None;
         self.emoji.placing = None;
     }
 
     pub(super) fn is_placing_asset(&self) -> bool {
-        self.custom_svg.is_placing() || self.custom_png.is_placing() || self.emoji.is_placing()
+        self.custom_svg.is_placing()
+            || self.custom_png.is_placing()
+            || self.emoji.is_placing()
+            || self.palette_library.is_placing()
     }
 
     pub(crate) fn note_recent_document(&mut self, path: &Path) {

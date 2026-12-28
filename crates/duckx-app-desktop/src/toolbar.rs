@@ -3412,6 +3412,20 @@ impl Editor {
                     .into(),
             );
         }
+        actions.push(
+            ObjectBarItem::button("palette-save", "")
+                .icon("device-floppy")
+                .tooltip("Save to Palette Library")
+                .on_click({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.open_palette_save_modal_for_selection(None, cx);
+                        });
+                    }
+                })
+                .into(),
+        );
         if !actions.is_empty() {
             bar = bar.section(actions);
         }

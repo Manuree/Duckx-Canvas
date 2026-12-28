@@ -1021,6 +1021,8 @@ impl Render for Editor {
             extra_stage_overlay = Some(ghost);
         } else if let Some(ghost) = self.emoji_place_overlay(&theme) {
             extra_stage_overlay = Some(ghost);
+        } else if let Some(ghost) = self.palette_place_overlay(&theme) {
+            extra_stage_overlay = Some(ghost);
         } else if self.menu.is_some() || self.nodes.param_context_menu.is_some() {
             // ContextMenu renders in `workspace.overlay(...)` below so it paints above ObjectBar.
         } else if let Some(popup) = self.scheduled_view_menu_overlay(&theme, density, cx) {
@@ -1176,6 +1178,9 @@ impl Render for Editor {
                 AssetsTab::Svg => Some(self.build_svg_panel_parts(window, &theme, density, cx)),
                 AssetsTab::Png => Some(self.build_png_panel_parts(window, &theme, density, cx)),
                 AssetsTab::Emoji => Some(self.build_emoji_panel_parts(window, &theme, density, cx)),
+                AssetsTab::Palette => {
+                    Some(self.build_palette_panel_parts(window, &theme, density, cx))
+                }
                 AssetsTab::Assets => None,
             };
             if let Some((header_ext, body)) = panel_parts {
@@ -1546,6 +1551,13 @@ impl Render for Editor {
             workspace = workspace.overlay(svg_name_modal);
         } else if let Some(svg_menu) = self.custom_svg.context_menu.clone() {
             workspace = workspace.overlay(self.svg_library_context_menu(&svg_menu, &theme, density, cx));
+        } else if let Some(palette_name_modal) =
+            self.palette_name_modal_overlay(window, &theme, density, cx)
+        {
+            workspace = workspace.overlay(palette_name_modal);
+        } else if let Some(palette_menu) = self.palette_library.context_menu.clone() {
+            workspace =
+                workspace.overlay(self.palette_library_context_menu(&palette_menu, &theme, density, cx));
         } else if let Some(menu) = &self.menu {
             workspace = workspace.overlay(self.context_menu(menu, &theme, density, cx));
         } else if let Some(param_menu) = &self.nodes.param_context_menu {
@@ -1596,6 +1608,13 @@ impl Render for Editor {
                 cx.listener(|this, drag: &emoji_ui::DragEmojiAsset, window, cx| {
                     this.handle_emoji_drop(drag, window, cx);
                 }),
+            )
+            .on_drop(
+                cx.listener(
+                    |this, drag: &palette_library_ui::DragPaletteAsset, window, cx| {
+                        this.handle_palette_drop(drag, window, cx);
+                    },
+                ),
             )
             .child(workspace)
     }

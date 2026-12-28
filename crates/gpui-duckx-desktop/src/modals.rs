@@ -1161,14 +1161,16 @@ pub enum AssetsTab {
     Svg,
     Png,
     Emoji,
+    Palette,
 }
 
 impl AssetsTab {
-    pub const ALL: [AssetsTab; 4] = [
+    pub const ALL: [AssetsTab; 5] = [
         AssetsTab::Assets,
         AssetsTab::Svg,
         AssetsTab::Png,
         AssetsTab::Emoji,
+        AssetsTab::Palette,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1177,6 +1179,7 @@ impl AssetsTab {
             AssetsTab::Svg => "SVG",
             AssetsTab::Png => "PNG",
             AssetsTab::Emoji => "Emoji",
+            AssetsTab::Palette => "Palette",
         }
     }
 
@@ -1186,6 +1189,7 @@ impl AssetsTab {
             AssetsTab::Svg => 1,
             AssetsTab::Png => 2,
             AssetsTab::Emoji => 3,
+            AssetsTab::Palette => 4,
         }
     }
 
@@ -1199,6 +1203,7 @@ impl AssetsTab {
             AssetsTab::Svg => "No SVGs found",
             AssetsTab::Png => "No PNGs found",
             AssetsTab::Emoji => "No emoji found",
+            AssetsTab::Palette => "No palettes yet",
         }
     }
 }
@@ -1443,7 +1448,7 @@ impl RenderOnce for AssetsPanel {
             "assets-tabs",
             AssetsTab::ALL
                 .into_iter()
-                .map(|tab| SegmentedOption::new(tab.label()))
+                .map(|tab| SegmentedOption::new(tab.label()).tooltip(tab.label()))
                 .collect(),
             self.active_tab.index(),
         )

@@ -21,7 +21,7 @@ use gpui::{
 };
 use gpui_duckx::{
     Button, Checkbox, ClampedImage, Density, Divider, Elevation, Frame, FrameTier, Icon, Popover,
-    PopoverPlacement, ScrollEdgeOpacity, Scrollbar, SnackbarKind, SurfaceKind, Text as UiText,
+    PopoverPlacement, ScrollEdgeOpacity, Scrollbar, ScrollbarVisibility, SnackbarKind, SurfaceKind, Text as UiText,
     TextInput, Theme, Tooltip, chrome_layout, to_hsla,
 };
 
@@ -1061,8 +1061,8 @@ fn core_rgba_from_theme(color: gpui_duckx::Color) -> Rgba {
 
 pub(super) fn library_grid_metrics(density: Density) -> (f32, usize) {
     match density {
-        Density::Desktop => (32.0, 5),
-        Density::Touch => (38.0, 4),
+        Density::Desktop => (42.0, 6),
+        Density::Touch => (65.0, 4),
     }
 }
 
@@ -1522,46 +1522,37 @@ pub(super) fn library_scrollable_body(
     theme: &Theme,
     density: Density,
 ) -> AnyElement {
-    let rail_pad = theme.control_sizes(density).scrollbar + 4.0;
-    Frame::medium()
-        .transparent()
-        .fill_width()
-        .fill_height()
+    let med_pad = theme.frame.padding(FrameTier::Medium);
+    div()
+        .relative()
+        .size_full()
         .min_h_0()
-        .theme(theme.clone())
-        .density(density)
+        .overflow_hidden()
+        .rounded(px(theme.frame.radius(FrameTier::Small)))
         .child(
             div()
-                .relative()
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .rounded(px(theme.frame.radius(FrameTier::Small)))
-                .child(
-                    div()
-                        .id(scroll_id)
-                        .size_full()
-                        .pr(px(rail_pad))
-                        .overflow_y_scroll()
-                        .track_scroll(handle)
-                        .on_scroll(|_, window, cx| {
-                            cx.stop_propagation();
-                            window.refresh();
-                        })
-                        .child(content),
-                )
-                .child(
-                    gpui_duckx::ScrollEdgeFade::vertical(handle)
-                        .surface(SurfaceKind::Panel)
-                        .theme(theme.clone())
-                        .density(density),
-                )
-                .child(
-                    Scrollbar::vertical(scrollbar_id, handle)
-                        .theme(theme.clone())
-                        .density(density),
-                ),
+                .id(scroll_id)
+                .size_full()
+                .p(px(med_pad))
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .on_scroll(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.refresh();
+                })
+                .child(content),
+        )
+        .child(
+            gpui_duckx::ScrollEdgeFade::vertical(handle)
+                .surface(SurfaceKind::Panel)
+                .theme(theme.clone())
+                .density(density),
+        )
+        .child(
+            Scrollbar::vertical(scrollbar_id, handle)
+                .visibility(ScrollbarVisibility::OnHover)
+                .theme(theme.clone())
+                .density(density),
         )
         .into_any_element()
 }

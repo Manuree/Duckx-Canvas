@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::custom_svg::dedup_recent_in_place;
 use crate::style_store::config_dir;
 
-pub const MAX_RECENT_EMOJIS: usize = 10;
+pub const MAX_RECENT_EMOJIS: usize = 12;
 
 const EMOJI_SETTINGS_FILE: &str = "emoji.json";
 
@@ -213,7 +213,7 @@ mod tests {
         let path = temp_settings_path("recent");
         let mut lib = EmojiLibrary::with_path(path.clone());
         let samples = [
-            "😀", "😂", "🔥", "🚀", "✨", "🎉", "❤️", "👍", "🙌", "🦆", "🌟", "💡",
+            "😀", "😂", "🔥", "🚀", "✨", "🎉", "❤️", "👍", "🙌", "🦆", "🌟", "💡", "🎨", "🎯",
         ];
         for g in samples {
             lib.note_used(g);
@@ -223,7 +223,7 @@ mod tests {
         let recents = lib.recent_emojis();
         assert_eq!(recents.len(), MAX_RECENT_EMOJIS);
         assert_eq!(recents[0].glyph, "🔥");
-        assert_eq!(recents[1].glyph, "💡");
+        assert_eq!(recents[1].glyph, "🎯");
 
         let reloaded = EmojiLibrary::with_path(path.clone());
         assert_eq!(reloaded.settings.recent, lib.settings.recent);

@@ -11,6 +11,7 @@ mod comic_bake;
 mod copy_files;
 mod copy_files_modal;
 mod copy_files_scan;
+mod custom_palette;
 mod custom_png;
 mod custom_svg;
 mod editor;

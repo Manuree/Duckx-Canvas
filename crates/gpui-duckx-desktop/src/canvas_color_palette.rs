@@ -7,7 +7,7 @@ use gpui::{
     AnyElement, Bounds, FontWeight, Pixels, Point, SharedString, Styled, div, point, px, size,
 };
 use gpui_duckx_primitives::{Icon, elevation_shadows, to_hsla};
-use gpui_duckx_theme::{Color, Elevation, FrameTier, Theme, UI_FONT_FAMILY};
+use gpui_duckx_theme::{Color, Elevation, Theme, UI_FONT_FAMILY};
 
 use crate::canvas::CanvasShape;
 
@@ -171,11 +171,22 @@ pub fn render_canvas_color_palette(
     let pad = palette.padding * z;
     let gap = palette.swatch_gap * z;
     let sw = palette.swatch_width * z;
-    let sh = palette.swatch_height * z;
     let hh = palette.header_height * z;
     let scaled_theme = theme.scaled(z);
-    let outer_r = (shape.corner_radius * z).max(px(scaled_theme.frame.radius(FrameTier::Medium)));
+    let outer_r = shape.corner_radius;
     let swatch_r = palette.swatch_corner_radius * z;
+    let border_inset = 1.0_f32;
+    let inner_pad = (pad - border_inset).max(0.0);
+    let card_w = f32::from(shape.size.width);
+    let inner_w = (card_w - 2.0 * border_inset - 2.0 * inner_pad).max(0.0);
+    let n = palette.swatches.len();
+    let natural_swatches_w = if n > 0 {
+        n as f32 * sw + (n - 1) as f32 * gap
+    } else {
+        0.0
+    };
+    let fill_swatches = n > 0 && natural_swatches_w >= (inner_w - 0.5).max(0.0);
+    let sh = palette.swatch_height * z;
 
     let card_bg = theme.panel.bg;
     let card_border = if palette.selected {
@@ -191,6 +202,7 @@ pub fn render_canvas_color_palette(
         .w_full()
         .h(px(hh))
         .pb(px(4.0 * z))
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
@@ -247,9 +259,11 @@ pub fn render_canvas_color_palette(
 
     let mut swatches_row = div()
         .w_full()
+        .flex_1()
+        .min_h_0()
         .flex()
         .flex_row()
-        .items_start()
+        .items_stretch()
         .gap(px(gap));
 
     let mut hovered_tooltip: Option<(usize, &CanvasPaletteSwatch)> = None;
@@ -278,9 +292,9 @@ pub fn render_canvas_color_palette(
         };
 
         let mut swatch_el = div()
-            .w(px(sw))
-            .h(px(sh))
-            .flex_shrink_0()
+            .h_full()
+            .when(fill_swatches, |el| el.flex_1().min_w_0())
+            .when(!fill_swatches, |el| el.w(px(sw)).flex_shrink_0())
             .rounded(px(swatch_r))
             .bg(to_hsla(swatch.color))
             .border(px(if is_hovered { 1.5 } else { 1.0 }))
@@ -321,12 +335,13 @@ pub fn render_canvas_color_palette(
     let card = div()
         .w(shape.size.width)
         .h(shape.size.height)
-        .p(px(pad))
+        .p(px(inner_pad))
         .rounded(outer_r)
         .bg(to_hsla(card_bg))
         .border_1()
         .border_color(to_hsla(card_border))
         .shadow(shadows)
+        .overflow_hidden()
         .flex()
         .flex_col()
         .child(header)

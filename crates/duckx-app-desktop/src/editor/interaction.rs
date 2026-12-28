@@ -70,6 +70,17 @@ impl Editor {
                 return;
             }
         }
+        if self.palette_library.is_placing() {
+            if pointer.button == PointerButton::Secondary {
+                self.palette_library.placing = None;
+                cx.notify();
+                return;
+            }
+            if pointer.button == PointerButton::Primary {
+                self.complete_palette_place(screen, pointer.shift, cx);
+                return;
+            }
+        }
         if !self.nodes.flow.is_idle() {
             if pointer.button == PointerButton::Secondary {
                 self.nodes.flow.cancel();
@@ -576,6 +587,14 @@ impl Editor {
             cx.notify();
             return;
         }
+        if self.palette_library.is_modal_open() {
+            self.close_palette_name_modal(window, cx);
+            return;
+        }
+        if self.palette_library.context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.menu.take().is_some() {
             cx.notify();
             return;
@@ -632,6 +651,7 @@ impl Editor {
         }
         if self.custom_svg.placing.take().is_some()
             || self.custom_png.placing.take().is_some()
+            || self.palette_library.placing.take().is_some()
             || self.emoji.placing.take().is_some()
         {
             cx.notify();
