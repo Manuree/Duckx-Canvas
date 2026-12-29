@@ -69,9 +69,13 @@ pub use flow::{
     flow_target_edge_point, flow_target_ports, flow_target_uv,
 };
 pub use frame::{
-    Frame, FrameSource, expand_frame_members, frame_members, frames_fully_containing, is_frame,
-    selection_move_ids,
+    Frame, FrameSource, enclosing_frame, enclosing_frame as enclosing_container,
+    expand_frame_members, flow_can_belong_to_container, frame_members,
+    frame_members as container_members, frames_fully_containing, is_frame,
+    is_frame as is_container, selection_move_ids,
 };
+pub type Container = Frame;
+pub type ContainerSource = FrameSource;
 pub use graph::{ScalarValue, WireSplice};
 pub use group::{
     Group, can_clip_members, clip_content_ids, clip_mask_id, collect_group_tree,

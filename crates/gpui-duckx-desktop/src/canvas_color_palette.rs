@@ -36,11 +36,14 @@ pub struct CanvasColorPalette {
     pub title_font_size: f32,
     pub label_font_size: f32,
     pub hovered_swatch_id: Option<u64>,
+    pub hovered_swatch_label_id: Option<u64>,
     pub copied_swatch_id: Option<u64>,
     pub editing_title: bool,
     pub editing_swatch_name: Option<u64>,
     pub selected: bool,
     pub hovered_add_button: bool,
+    pub reorder_mode: bool,
+    pub dragging_swatch_id: Option<u64>,
 }
 
 /// Semantic hit target inside a Color Palette card.
@@ -111,7 +114,7 @@ impl ColorPaletteLayout {
 
         let mut swatches = Vec::with_capacity(palette.swatches.len());
         let swatch_y = origin_y + pad + hh;
-        let label_h = (palette.label_font_size * 1.5 + 6.0) * z;
+        let label_h = ((palette.label_font_size * 1.8 + 8.0) * z).min(sh * 0.34);
         for (index, swatch) in palette.swatches.iter().enumerate() {
             let sx = origin_x + pad + index as f32 * (sw + gap);
             let bounds = Bounds {
@@ -158,6 +161,17 @@ impl ColorPaletteLayout {
             return Some(ColorPaletteHitZone::HeaderTitle);
         }
         Some(ColorPaletteHitZone::Card)
+    }
+
+    /// Returns the swatch insertion index `[0..=swatches.len()]` corresponding to `screen_x`.
+    pub fn drop_index(&self, screen_x: Pixels) -> usize {
+        for slot in &self.swatches {
+            let mid_x = slot.bounds.origin.x + slot.bounds.size.width * 0.5;
+            if screen_x < mid_x {
+                return slot.index;
+            }
+        }
+        self.swatches.len()
     }
 }
 
@@ -270,22 +284,28 @@ pub fn render_canvas_color_palette(
 
     for (idx, swatch) in palette.swatches.iter().enumerate() {
         let is_hovered = palette.hovered_swatch_id == Some(swatch.id);
+        let is_label_hovered = palette.hovered_swatch_label_id == Some(swatch.id);
         let is_copied = palette.copied_swatch_id == Some(swatch.id);
         let is_editing_name = palette.editing_swatch_name == Some(swatch.id);
+        let is_dragging = palette.dragging_swatch_id == Some(swatch.id);
 
-        if is_hovered && !is_editing_name {
+        if is_hovered
+            && !palette.reorder_mode
+            && palette.dragging_swatch_id.is_none()
+            && !is_editing_name
+        {
             hovered_tooltip = Some((idx, swatch));
         }
 
-        let label_text: SharedString = if is_copied {
+        let label_text: SharedString = if is_copied && !palette.reorder_mode {
             "Copied!".into()
-        } else if is_hovered {
+        } else if is_hovered && !is_label_hovered && !palette.reorder_mode {
             swatch.hex.clone()
         } else {
             swatch.name.clone()
         };
 
-        let border_col = if is_hovered {
+        let border_col = if is_dragging || is_hovered {
             to_hsla(theme.accent)
         } else {
             to_hsla(Color::rgba8(0, 0, 0, 0.10))
@@ -297,29 +317,64 @@ pub fn render_canvas_color_palette(
             .when(!fill_swatches, |el| el.w(px(sw)).flex_shrink_0())
             .rounded(px(swatch_r))
             .bg(to_hsla(swatch.color))
-            .border(px(if is_hovered { 1.5 } else { 1.0 }))
+            .border(px(if is_dragging {
+                2.0
+            } else if is_hovered {
+                1.5
+            } else {
+                1.0
+            }))
             .border_color(border_col)
+            .when(is_dragging, |el| el.opacity(0.92))
             .flex()
             .flex_col()
-            .justify_end()
+            .when(palette.reorder_mode, |el| el.justify_between())
+            .when(!palette.reorder_mode, |el| el.justify_end())
             .overflow_hidden();
 
-        if !is_editing_name {
+        if palette.reorder_mode {
             swatch_el = swatch_el.child(
                 div()
                     .w_full()
-                    .px(px(3.0 * z))
-                    .pb(px(5.0 * z))
+                    .pt(px(4.0 * z))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        Icon::new("grip-horizontal")
+                            .size(px((11.0 * z).max(8.0)))
+                            .color(swatch.text_color.with_alpha(
+                                if is_dragging || is_hovered {
+                                    0.92
+                                } else {
+                                    0.55
+                                },
+                            )),
+                    ),
+            );
+        }
+
+        if !is_editing_name {
+            let show_hex = is_hovered && !is_label_hovered && !palette.reorder_mode;
+            swatch_el = swatch_el.child(
+                div()
+                    .mx(px(2.0 * z))
+                    .mb(px(3.0 * z))
+                    .px(px(2.0 * z))
+                    .py(px(1.5 * z))
+                    .rounded(px(3.0 * z))
+                    .when(is_label_hovered && !palette.reorder_mode, |el| {
+                        el.bg(to_hsla(swatch.text_color.with_alpha(0.18)))
+                    })
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .font_family(UI_FONT_FAMILY)
-                    .text_size(px(if is_hovered {
+                    .text_size(px(if show_hex {
                         palette.label_font_size * 0.9 * z
                     } else {
                         palette.label_font_size * z
                     }))
-                    .font_weight(if is_hovered || is_copied {
+                    .font_weight(if show_hex || (is_copied && !palette.reorder_mode) {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
@@ -402,4 +457,72 @@ pub fn render_canvas_color_palette(
     }
 
     wrapper.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_palette() -> CanvasColorPalette {
+        CanvasColorPalette {
+            title: "Palette".into(),
+            swatches: (1..=3)
+                .map(|id| CanvasPaletteSwatch {
+                    id,
+                    name: format!("Color {id}").into(),
+                    hex: "#FFFFFF".into(),
+                    color: Color::WHITE,
+                    text_color: Color::BLACK,
+                })
+                .collect(),
+            zoom: 1.0,
+            padding: 10.0,
+            swatch_gap: 5.0,
+            swatch_width: 52.0,
+            swatch_height: 102.0,
+            header_height: 28.0,
+            swatch_corner_radius: 6.0,
+            title_font_size: 14.0,
+            label_font_size: 10.0,
+            hovered_swatch_id: None,
+            hovered_swatch_label_id: None,
+            copied_swatch_id: None,
+            editing_title: false,
+            editing_swatch_name: None,
+            selected: true,
+            hovered_add_button: false,
+            reorder_mode: false,
+            dragging_swatch_id: None,
+        }
+    }
+
+    #[test]
+    fn layout_hit_test_and_drop_index() {
+        let pal = sample_palette();
+        let layout = ColorPaletteLayout::compute(0.0, 0.0, 186.0, 150.0, &pal);
+        assert_eq!(layout.swatches.len(), 3);
+
+        let s0 = &layout.swatches[0];
+        let s1 = &layout.swatches[1];
+        let s2 = &layout.swatches[2];
+
+        // Upper swatch hits Swatch, lower label hits SwatchLabel.
+        assert_eq!(
+            layout.hit_test(point(s0.bounds.origin.x + px(10.0), s0.bounds.origin.y + px(10.0)), true),
+            Some(ColorPaletteHitZone::Swatch(1))
+        );
+        assert_eq!(
+            layout.hit_test(
+                point(s0.label_bounds.origin.x + px(10.0), s0.label_bounds.origin.y + px(10.0)),
+                true
+            ),
+            Some(ColorPaletteHitZone::SwatchLabel(1))
+        );
+
+        // drop_index partitions across swatch midpoints.
+        assert_eq!(layout.drop_index(s0.bounds.origin.x + px(4.0)), 0);
+        assert_eq!(layout.drop_index(s1.bounds.origin.x + px(4.0)), 1);
+        assert_eq!(layout.drop_index(s2.bounds.origin.x + px(4.0)), 2);
+        assert_eq!(layout.drop_index(s2.bounds.origin.x + s2.bounds.size.width + px(2.0)), 3);
+    }
 }

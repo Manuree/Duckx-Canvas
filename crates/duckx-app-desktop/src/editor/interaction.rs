@@ -767,6 +767,7 @@ impl Editor {
                 | Some(Drag::LineDraft(_))
                 | Some(Drag::TodoTaskReorder(_))
                 | Some(Drag::PaletteSwatchColor(_))
+                | Some(Drag::PaletteSwatchReorder(_))
                 | Some(Drag::ScheduledScrollbar(_))
                 | Some(Drag::CopyFilesScroll(_))
                 | Some(Drag::AsciiEdit(_))
@@ -795,6 +796,10 @@ impl Editor {
         }
         if self.session.context().mode() == EditorMode::EditComicGrid {
             self.exit_comic_edit_mode();
+            cx.notify();
+            return;
+        }
+        if self.color_palette_ui.reorder_mode.take().is_some() {
             cx.notify();
             return;
         }
@@ -1142,6 +1147,35 @@ impl Editor {
                 drag.angular_vel = (drag.angular_vel - dx * 0.18).clamp(-15.0, 15.0);
                 cx.notify();
             }
+            Some(Drag::PaletteSwatchReorder(drag)) => {
+                if !drag.active {
+                    let dx = screen.x - drag.origin_screen.x;
+                    let dy = screen.y - drag.origin_screen.y;
+                    if dx.hypot(dy) < CLICK_PX {
+                        return;
+                    }
+                    if !self
+                        .session
+                        .invoke_payload_edit(drag.palette_id, CommittedEdit::ColorPalette)
+                        .is_done()
+                    {
+                        return;
+                    }
+                    drag.active = true;
+                }
+                let palette_id = drag.palette_id;
+                let swatch_id = drag.swatch_id;
+                if let Some(Payload::ColorPalette(mut pal)) =
+                    self.session.document().object_payload(palette_id)
+                    && let Some(layout) = color_palette_layout_for(&self.session, palette_id, &pal)
+                {
+                    let target_index = layout.drop_index(at.x);
+                    if pal.move_swatch_to_index(swatch_id, target_index) {
+                        let _ = self.session.modal_update_payload(Payload::ColorPalette(pal));
+                    }
+                }
+                cx.notify();
+            }
             Some(Drag::ScheduledBar(drag)) => {
                 let grid_id = drag.grid_id;
                 let task_id = drag.task_id;
@@ -1415,6 +1449,11 @@ impl Editor {
             }
             Some(Drag::PaletteSwatchColor(drag)) => {
                 self.finish_palette_swatch_drag(drag, screen, keys, cx);
+            }
+            Some(Drag::PaletteSwatchReorder(drag)) => {
+                if drag.active {
+                    let _ = self.session.modal_confirm();
+                }
             }
             Some(Drag::ScheduledBar(_drag)) => {
                 let _ = self.session.modal_confirm();

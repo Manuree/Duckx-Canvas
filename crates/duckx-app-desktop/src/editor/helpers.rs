@@ -97,7 +97,7 @@ pub(super) fn object_info_details(
         Some(Payload::AsciiArtboard(_)) => "Ascii Artboard",
         Some(Payload::ComicGrid(_)) => "Comic Grid",
         Some(Payload::CopyFiles(_)) => "Copy Files",
-        Some(Payload::Frame(_)) => "Frame",
+        Some(Payload::Frame(_)) => "Container",
         Some(Payload::Group(_)) => "Group",
         Some(Payload::Node(n)) => n.kind().default_title(),
         Some(Payload::Flow(_)) => "Flow",
@@ -433,6 +433,7 @@ pub(super) fn has_pending_gesture(
                 | Some(Drag::LineDraft(_))
                 | Some(Drag::TodoTaskReorder(_))
                 | Some(Drag::PaletteSwatchColor(_))
+                | Some(Drag::PaletteSwatchReorder(_))
                 | Some(Drag::ScheduledBar(_))
                 | Some(Drag::ScheduledScrollbar(_))
                 | Some(Drag::CopyFilesScroll(_))
@@ -468,6 +469,7 @@ pub(super) fn cancel_pending_draft(
             | Some(Drag::LineDraft(_))
             | Some(Drag::TodoTaskReorder(_))
             | Some(Drag::PaletteSwatchColor(_))
+            | Some(Drag::PaletteSwatchReorder(_))
             | Some(Drag::ScheduledScrollbar(_))
             | Some(Drag::CopyFilesScroll(_))
             | Some(Drag::AsciiEdit(_))

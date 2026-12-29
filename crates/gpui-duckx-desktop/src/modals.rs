@@ -1943,7 +1943,9 @@ pub struct NewDocumentModal {
     backdrop: bool,
     scroll_handle: Option<ScrollHandle>,
     on_new: Option<ActionCallback>,
+    on_new_window: Option<ActionCallback>,
     on_open_recent: Option<SharedStringCallback>,
+    on_open_recent_in_new_window: Option<SharedStringCallback>,
     on_close: Option<ActionCallback>,
     theme: Option<Theme>,
     density: Option<Density>,
@@ -1957,7 +1959,9 @@ impl NewDocumentModal {
             backdrop: true,
             scroll_handle: None,
             on_new: None,
+            on_new_window: None,
             on_open_recent: None,
+            on_open_recent_in_new_window: None,
             on_close: None,
             theme: None,
             density: None,
@@ -1989,11 +1993,24 @@ impl NewDocumentModal {
         self
     }
 
+    pub fn on_new_window(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_new_window = Some(Rc::new(cb));
+        self
+    }
+
     pub fn on_open_recent(
         mut self,
         cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_open_recent = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_open_recent_in_new_window(
+        mut self,
+        cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_open_recent_in_new_window = Some(Rc::new(cb));
         self
     }
 
@@ -2027,6 +2044,7 @@ struct RecentDocsSpec<'a> {
     recent: Vec<RecentDocumentEntry>,
     scroll_handle: Option<ScrollHandle>,
     on_open_recent: Option<SharedStringCallback>,
+    on_open_recent_in_new_window: Option<SharedStringCallback>,
     theme: &'a Theme,
     density: Density,
 }
@@ -2044,6 +2062,7 @@ fn render_recent_documents_body(
         recent,
         scroll_handle,
         on_open_recent,
+        on_open_recent_in_new_window,
         theme,
         density,
     } = spec;
@@ -2092,6 +2111,7 @@ fn render_recent_documents_body(
         let missing = entry.missing;
         let id = entry.id;
         let cb = on_open_recent.clone();
+        let cb_new_win = on_open_recent_in_new_window.clone();
 
         let mut header = Row::new()
             .fill()
@@ -2155,8 +2175,24 @@ fn render_recent_documents_body(
 
         if !missing {
             row = row.cursor_pointer().hover(move |style| style.bg(hover_bg));
-            if let Some(cb) = cb {
-                row = row.on_click(move |_, window, cx| cb(id.clone(), window, cx));
+            if let Some(cb_new_win_mid) = cb_new_win.clone() {
+                let mid_id = id.clone();
+                row = row.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                    cx.stop_propagation();
+                    cb_new_win_mid(mid_id.clone(), window, cx);
+                });
+            }
+            if cb.is_some() || cb_new_win.is_some() {
+                row = row.on_click(move |ev, window, cx| {
+                    let mods = ev.modifiers();
+                    if (mods.control || mods.platform)
+                        && let Some(ref open_new) = cb_new_win
+                    {
+                        open_new(id.clone(), window, cx);
+                    } else if let Some(ref open_same) = cb {
+                        open_same(id.clone(), window, cx);
+                    }
+                });
             }
         }
 
@@ -2212,6 +2248,7 @@ impl RenderOnce for NewDocumentModal {
                 recent: self.recent,
                 scroll_handle: self.scroll_handle,
                 on_open_recent: self.on_open_recent,
+                on_open_recent_in_new_window: self.on_open_recent_in_new_window,
                 theme: &theme,
                 density,
             },
@@ -2227,6 +2264,15 @@ impl RenderOnce for NewDocumentModal {
             let f = cb.clone();
             cancel_btn = cancel_btn.on_click(move |w, cx| f(w, cx));
         }
+
+        let new_window_btn = self.on_new_window.map(|cb| {
+            Button::new("New Window")
+                .id("new-doc-new-window")
+                .icon("app-window")
+                .theme(theme.clone())
+                .density(density)
+                .on_click(move |w, cx| cb(w, cx))
+        });
 
         let mut new_btn = Button::new("New")
             .id("new-doc-confirm")
@@ -2244,8 +2290,11 @@ impl RenderOnce for NewDocumentModal {
             .theme(theme.clone())
             .density(density)
             .child(body)
-            .action(cancel_btn)
-            .action(new_btn);
+            .action(cancel_btn);
+        if let Some(btn) = new_window_btn {
+            modal = modal.action(btn);
+        }
+        modal = modal.action(new_btn);
 
         if let Some(ref cb) = self.on_close {
             let f = cb.clone();
@@ -2271,8 +2320,11 @@ pub struct OpenDocumentModal {
     width: Pixels,
     backdrop: bool,
     scroll_handle: Option<ScrollHandle>,
+    recovery_count: usize,
     on_open_disk: Option<ActionCallback>,
+    on_open_recovery: Option<ActionCallback>,
     on_open_recent: Option<SharedStringCallback>,
+    on_open_recent_in_new_window: Option<SharedStringCallback>,
     on_close: Option<ActionCallback>,
     theme: Option<Theme>,
     density: Option<Density>,
@@ -2285,8 +2337,11 @@ impl OpenDocumentModal {
             width: px(520.0),
             backdrop: true,
             scroll_handle: None,
+            recovery_count: 0,
             on_open_disk: None,
+            on_open_recovery: None,
             on_open_recent: None,
+            on_open_recent_in_new_window: None,
             on_close: None,
             theme: None,
             density: None,
@@ -2313,8 +2368,18 @@ impl OpenDocumentModal {
         self
     }
 
+    pub fn recovery_count(mut self, count: usize) -> Self {
+        self.recovery_count = count;
+        self
+    }
+
     pub fn on_open_disk(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_open_disk = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_open_recovery(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_open_recovery = Some(Rc::new(cb));
         self
     }
 
@@ -2323,6 +2388,14 @@ impl OpenDocumentModal {
         cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_open_recent = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_open_recent_in_new_window(
+        mut self,
+        cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_open_recent_in_new_window = Some(Rc::new(cb));
         self
     }
 
@@ -2360,6 +2433,7 @@ impl RenderOnce for OpenDocumentModal {
                 recent: self.recent,
                 scroll_handle: self.scroll_handle,
                 on_open_recent: self.on_open_recent,
+                on_open_recent_in_new_window: self.on_open_recent_in_new_window,
                 theme: &theme,
                 density,
             },
@@ -2375,6 +2449,18 @@ impl RenderOnce for OpenDocumentModal {
             let f = cb.clone();
             cancel_btn = cancel_btn.on_click(move |w, cx| f(w, cx));
         }
+
+        let recovery_btn = (self.recovery_count > 0)
+            .then_some(self.on_open_recovery)
+            .flatten()
+            .map(|cb| {
+                Button::new(format!("Recovery ({})", self.recovery_count))
+                    .id("open-doc-recovery")
+                    .icon("history")
+                    .theme(theme.clone())
+                    .density(density)
+                    .on_click(move |w, cx| cb(w, cx))
+            });
 
         let mut disk_btn = Button::new("Open from Disk")
             .id("open-doc-disk")
@@ -2392,8 +2478,11 @@ impl RenderOnce for OpenDocumentModal {
             .theme(theme.clone())
             .density(density)
             .child(body)
-            .action(cancel_btn)
-            .action(disk_btn);
+            .action(cancel_btn);
+        if let Some(btn) = recovery_btn {
+            modal = modal.action(btn);
+        }
+        modal = modal.action(disk_btn);
 
         if let Some(ref cb) = self.on_close {
             let f = cb.clone();
@@ -2406,6 +2495,357 @@ impl RenderOnce for OpenDocumentModal {
 
         ModalBackdrop::new("open-document-backdrop")
             .on_dismiss_rc(self.on_close)
+            .theme(theme)
+            .child(modal)
+            .into_any_element()
+    }
+}
+
+/// One orphaned recovery snapshot entry displayed inside [`RecoveryModal`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryModalEntry {
+    pub id: SharedString,
+    pub name: SharedString,
+    pub detail: SharedString,
+    pub timestamp: Option<SharedString>,
+}
+
+impl RecoveryModalEntry {
+    pub fn new(
+        id: impl Into<SharedString>,
+        name: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            detail: detail.into(),
+            timestamp: None,
+        }
+    }
+
+    pub fn timestamp(mut self, timestamp: impl Into<SharedString>) -> Self {
+        self.timestamp = Some(timestamp.into());
+        self
+    }
+}
+
+/// Modal displayed when multiple crashed windows have pending autosave recovery snapshots.
+#[derive(IntoElement)]
+pub struct RecoveryModal {
+    entries: Vec<RecoveryModalEntry>,
+    recover_label: SharedString,
+    recover_all_label: SharedString,
+    width: Pixels,
+    backdrop: bool,
+    scroll_handle: Option<ScrollHandle>,
+    on_recover_one: Option<SharedStringCallback>,
+    on_discard_one: Option<SharedStringCallback>,
+    on_recover_all: Option<ActionCallback>,
+    on_discard_all: Option<ActionCallback>,
+    on_later: Option<ActionCallback>,
+    theme: Option<Theme>,
+    density: Option<Density>,
+}
+
+impl RecoveryModal {
+    pub fn new(entries: impl IntoIterator<Item = RecoveryModalEntry>) -> Self {
+        Self {
+            entries: entries.into_iter().collect(),
+            recover_label: "Recover".into(),
+            recover_all_label: "Recover All".into(),
+            width: px(560.0),
+            backdrop: true,
+            scroll_handle: None,
+            on_recover_one: None,
+            on_discard_one: None,
+            on_recover_all: None,
+            on_discard_all: None,
+            on_later: None,
+            theme: None,
+            density: None,
+        }
+    }
+
+    pub fn recover_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.recover_label = label.into();
+        self
+    }
+
+    pub fn recover_all_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.recover_all_label = label.into();
+        self
+    }
+
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = width;
+        self
+    }
+
+    pub fn backdrop(mut self, show: bool) -> Self {
+        self.backdrop = show;
+        self
+    }
+
+    pub fn scroll_handle(mut self, handle: ScrollHandle) -> Self {
+        self.scroll_handle = Some(handle);
+        self
+    }
+
+    pub fn on_recover_one(
+        mut self,
+        cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_recover_one = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_discard_one(
+        mut self,
+        cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_discard_one = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_recover_all(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_recover_all = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_discard_all(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_discard_all = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_later(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_later = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn theme(mut self, theme: Theme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
+    pub fn density(mut self, density: Density) -> Self {
+        self.density = Some(density);
+        self
+    }
+}
+
+impl RenderOnce for RecoveryModal {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (theme, density) = resolve_theme(cx, self.theme, self.density);
+        let sizes = density.sizes();
+        let small_r = px(theme.frame.radius(FrameTier::Small));
+        let row_gap = px(theme.frame.gap(FrameTier::Small));
+        let row_pad_y = px(theme.frame.gap(FrameTier::Medium));
+        let border_color = to_hsla(theme.border);
+
+        let handle = self.scroll_handle.unwrap_or_else(|| {
+            window
+                .use_keyed_state(
+                    SharedString::from("recovery-modal-scroll-handle"),
+                    cx,
+                    |_, _| ScrollHandle::new(),
+                )
+                .read(cx)
+                .clone()
+        });
+
+        let mut list_scroll = div()
+            .id("recovery-modal-scroll")
+            .w_full()
+            .max_h(px(280.0))
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&handle)
+            .on_scroll(|_, window, cx| {
+                cx.stop_propagation();
+                window.refresh();
+            })
+            .flex()
+            .flex_col();
+
+        let is_single = self.entries.len() == 1;
+        let recover_label = self.recover_label;
+        let on_recover_one = self.on_recover_one;
+        let on_discard_one = self.on_discard_one;
+
+        list_scroll = list_scroll.children(self.entries.into_iter().enumerate().map(|(ix, entry)| {
+            let id_recover = entry.id.clone();
+            let id_discard = entry.id;
+            let cb_recover = on_recover_one.clone();
+            let cb_discard = on_discard_one.clone();
+
+            let mut title_row = Row::new()
+                .gap_small()
+                .align_center(true)
+                .theme(theme.clone())
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Text::new(entry.name)
+                            .sm()
+                            .medium()
+                            .primary()
+                            .truncate()
+                            .theme(theme.clone()),
+                    ),
+                );
+            if let Some(ts) = entry.timestamp {
+                title_row = title_row.child(
+                    Badge::new(ts)
+                        .color(theme.status.info)
+                        .theme(theme.clone())
+                        .density(density),
+                );
+            }
+
+            let info_col = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(row_gap)
+                .child(title_row)
+                .child(
+                    div().w_full().min_w_0().child(
+                        Text::new(entry.detail)
+                            .xs()
+                            .secondary()
+                            .truncate()
+                            .theme(theme.clone()),
+                    ),
+                );
+
+            let mut recover_btn = Button::new(recover_label.clone())
+                .id(SharedString::from(format!("recovery-row-recover-{ix}")))
+                .small()
+                .theme(theme.clone())
+                .density(density);
+            if let Some(cb) = cb_recover {
+                recover_btn = recover_btn.on_click(move |w, cx| cb(id_recover.clone(), w, cx));
+            }
+
+            let mut discard_btn = Button::icon_square("trash")
+                .id(SharedString::from(format!("recovery-row-discard-{ix}")))
+                .small()
+                .danger(true)
+                .tooltip("Discard")
+                .theme(theme.clone())
+                .density(density);
+            if let Some(cb) = cb_discard {
+                discard_btn = discard_btn.on_click(move |w, cx| cb(id_discard.clone(), w, cx));
+            }
+
+            div()
+                .id(SharedString::from(format!("recovery-modal-row-{ix}")))
+                .w_full()
+                .px(px(sizes.inset_x))
+                .py(row_pad_y)
+                .rounded(small_r)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(theme.frame.gap(FrameTier::Large)))
+                .when(ix > 0, |el| el.border_t_1().border_color(border_color))
+                .child(info_col)
+                .child(
+                    Row::new()
+                        .gap_small()
+                        .align_center(true)
+                        .theme(theme.clone())
+                        .child(recover_btn)
+                        .child(discard_btn),
+                )
+        }));
+
+        let body = Column::new()
+            .fill()
+            .gap_large()
+            .theme(theme.clone())
+            .density(density)
+            .child(
+                Text::new(
+                    "Duckx Canvas found autosaved work from windows that closed unexpectedly.",
+                )
+                .sm()
+                .secondary()
+                .theme(theme.clone()),
+            )
+            .child(
+                Frame::medium()
+                    .surface(SurfaceKind::Field)
+                    .bordered(true)
+                    .overflow_hidden()
+                    .fill_width()
+                    .theme(theme.clone())
+                    .density(density)
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(list_scroll)
+                            .child(
+                                gpui_duckx_primitives::ScrollEdgeFade::vertical(&handle)
+                                    .surface(SurfaceKind::Field)
+                                    .theme(theme.clone())
+                                    .density(density),
+                            ),
+                    ),
+            );
+
+        let mut discard_all_btn = Button::new(if is_single { "Discard" } else { "Discard All" })
+            .id("recovery-discard-all")
+            .danger(true)
+            .theme(theme.clone())
+            .density(density);
+        if let Some(cb) = self.on_discard_all {
+            discard_all_btn = discard_all_btn.on_click(move |w, cx| cb(w, cx));
+        }
+
+        let mut later_btn = Button::new("Later")
+            .id("recovery-later")
+            .theme(theme.clone())
+            .density(density);
+        if let Some(ref cb) = self.on_later {
+            let f = cb.clone();
+            later_btn = later_btn.on_click(move |w, cx| f(w, cx));
+        }
+
+        let mut recover_all_btn = Button::new(self.recover_all_label)
+            .id("recovery-recover-all")
+            .primary()
+            .theme(theme.clone())
+            .density(density);
+        if let Some(cb) = self.on_recover_all {
+            recover_all_btn = recover_all_btn.on_click(move |w, cx| cb(w, cx));
+        }
+
+        let mut modal = Modal::new("Recover Unsaved Work")
+            .id("recovery-modal")
+            .icon("history")
+            .width(self.width)
+            .theme(theme.clone())
+            .density(density)
+            .child(body)
+            .action(discard_all_btn)
+            .action(later_btn)
+            .action(recover_all_btn);
+
+        if let Some(ref cb) = self.on_later {
+            let f = cb.clone();
+            modal = modal.on_close(move |w, cx| f(w, cx));
+        }
+
+        if !self.backdrop {
+            return modal.into_any_element();
+        }
+
+        ModalBackdrop::new("recovery-modal-backdrop")
+            .on_dismiss_rc(self.on_later)
             .theme(theme)
             .child(modal)
             .into_any_element()

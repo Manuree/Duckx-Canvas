@@ -210,6 +210,12 @@ pub(crate) fn scan_zip_package(
     Ok(scanned)
 }
 
+pub(crate) fn looks_like_v4(files: &BTreeMap<String, Vec<u8>>) -> bool {
+    files.keys().any(|name| {
+        name.starts_with("containers/") && name.ends_with("/container.json")
+    })
+}
+
 pub(crate) fn looks_like_v3(files: &BTreeMap<String, Vec<u8>>) -> bool {
     files.keys().any(|name| {
         name.starts_with("objects/") && name.ends_with(".json") && name != "objects/_index.json"

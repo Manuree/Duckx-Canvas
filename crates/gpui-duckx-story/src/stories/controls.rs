@@ -3178,8 +3178,8 @@ pub fn render_submenu(app: &StoryApp, cx: &mut Context<StoryApp>) -> Vec<AnyElem
 
     let variant_items = vec![
         SubmenuItem::section("Utility Tools"),
-        SubmenuItem::action("frame", "Frame")
-            .icon("frame")
+        SubmenuItem::action("frame", "Container")
+            .icon("package")
             .description("Container artboard"),
         SubmenuItem::action("todo", "Todo List")
             .icon("list-check")

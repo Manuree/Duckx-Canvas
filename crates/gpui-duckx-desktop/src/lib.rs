@@ -81,8 +81,8 @@ pub use dialog_host::{
 pub use flow::{FlowLabelChip, FlowPointerPin, FlowPortDots, flow_pin_origin};
 pub use modals::{
     AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab, FindModal, NewDocumentModal,
-    OpenDocumentModal, RecentDocumentEntry, SettingsAboutProps, SettingsModal, SettingsModalProps,
-    SettingsTab, UpdateStatusTone,
+    OpenDocumentModal, RecentDocumentEntry, RecoveryModal, RecoveryModalEntry, SettingsAboutProps,
+    SettingsModal, SettingsModalProps, SettingsTab, UpdateStatusTone,
 };
 pub use models_plugins::{
     AddonHealthUi, AddonsPanel, AddonsSection, ExtraModelPathProps, InstalledAddonProps,

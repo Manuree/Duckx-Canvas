@@ -3,31 +3,37 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::project::TextPaint;
 use duckx_core::point_in_poly;
 use gpui::ClipboardItem;
-use gpui_duckx::ColorPaletteHitZone;
+use gpui_duckx::{ColorPaletteHitZone, ColorPaletteLayout};
 
 use super::*;
 
 #[derive(Default)]
 pub(crate) struct ColorPaletteUiState {
     pub(crate) hovered: Option<(ObjectId, u64)>,
+    pub(crate) hovered_label: Option<(ObjectId, u64)>,
     pub(crate) hovered_add: Option<ObjectId>,
     pub(crate) copied: Option<(ObjectId, u64)>,
     pub(crate) copied_gen: u64,
     pub(crate) active_swatch: Option<(ObjectId, u64)>,
+    pub(crate) reorder_mode: Option<ObjectId>,
 }
 
 impl ColorPaletteUiState {
     pub(crate) fn reset(&mut self) {
         self.hovered = None;
+        self.hovered_label = None;
         self.hovered_add = None;
         self.copied = None;
         self.active_swatch = None;
+        self.reorder_mode = None;
     }
 
     pub(crate) fn close_popovers(&mut self) {
         self.hovered = None;
+        self.hovered_label = None;
         self.hovered_add = None;
     }
 }
@@ -132,6 +138,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> bool {
         let mut new_hovered: Option<(ObjectId, u64)> = None;
+        let mut new_hovered_label: Option<(ObjectId, u64)> = None;
         let mut new_hovered_add: Option<ObjectId> = None;
         let zoom = self.session.context().viewport().zoom().max(0.05);
         let selection = self.session.selection().clone();
@@ -145,13 +152,20 @@ impl Editor {
                 continue;
             };
             let show_add = selection.contains(id);
-            if let Some(zone) = layout.hit_test(stage_pos, show_add && pal.swatches.len() < ColorPalette::MAX_SWATCHES) {
+            if let Some(zone) = layout.hit_test(
+                stage_pos,
+                show_add && pal.swatches.len() < ColorPalette::MAX_SWATCHES,
+            ) {
                 match zone {
                     ColorPaletteHitZone::AddSwatch => {
                         new_hovered_add = Some(id);
                     }
-                    ColorPaletteHitZone::Swatch(sid) | ColorPaletteHitZone::SwatchLabel(sid) => {
+                    ColorPaletteHitZone::Swatch(sid) => {
                         new_hovered = Some((id, sid));
+                    }
+                    ColorPaletteHitZone::SwatchLabel(sid) => {
+                        new_hovered = Some((id, sid));
+                        new_hovered_label = Some((id, sid));
                     }
                     ColorPaletteHitZone::HeaderTitle | ColorPaletteHitZone::Card => {}
                 }
@@ -161,9 +175,11 @@ impl Editor {
         }
 
         if new_hovered != self.color_palette_ui.hovered
+            || new_hovered_label != self.color_palette_ui.hovered_label
             || new_hovered_add != self.color_palette_ui.hovered_add
         {
             self.color_palette_ui.hovered = new_hovered;
+            self.color_palette_ui.hovered_label = new_hovered_label;
             self.color_palette_ui.hovered_add = new_hovered_add;
             cx.notify();
         }
@@ -199,6 +215,7 @@ impl Editor {
         let Some(zone) = layout.hit_test(at, show_add) else {
             return false;
         };
+        let reorder_mode = self.color_palette_ui.reorder_mode == Some(id);
         match zone {
             ColorPaletteHitZone::AddSwatch => {
                 self.session.select_only(id);
@@ -223,13 +240,18 @@ impl Editor {
             ColorPaletteHitZone::SwatchLabel(swatch_id) if click_count >= 2 => {
                 self.session.select_only(id);
                 self.color_palette_ui.active_swatch = Some((id, swatch_id));
+                if self.color_palette_ui.copied == Some((id, swatch_id)) {
+                    self.color_palette_ui.copied = None;
+                }
                 self.begin_color_palette_swatch_name_edit(id, swatch_id, window, cx);
                 true
             }
             ColorPaletteHitZone::Swatch(swatch_id) if click_count >= 2 => {
                 self.session.select_only(id);
                 self.color_palette_ui.active_swatch = Some((id, swatch_id));
-                self.picker = Some(TextChrome::PaletteSwatch);
+                if !reorder_mode {
+                    self.picker = Some(TextChrome::PaletteSwatch);
+                }
                 cx.notify();
                 true
             }
@@ -237,8 +259,17 @@ impl Editor {
             | ColorPaletteHitZone::SwatchLabel(swatch_id) => {
                 self.session.select_only(id);
                 self.color_palette_ui.active_swatch = Some((id, swatch_id));
-                if let Some(swatch) = pal.swatches.iter().find(|s| s.id == swatch_id) {
-                    let origin_screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
+                let from_label = matches!(zone, ColorPaletteHitZone::SwatchLabel(_));
+                let origin_screen = Vec2::new(at.x.as_f32(), at.y.as_f32());
+                if reorder_mode {
+                    self.drag = Some(Drag::PaletteSwatchReorder(PaletteSwatchReorderDrag {
+                        palette_id: id,
+                        swatch_id,
+                        origin_screen,
+                        active: false,
+                    }));
+                    self.ensure_drag_poll(window, cx);
+                } else if let Some(swatch) = pal.swatches.iter().find(|s| s.id == swatch_id) {
                     self.drag = Some(Drag::PaletteSwatchColor(PaletteSwatchColorDrag {
                         palette_id: id,
                         swatch_id,
@@ -251,7 +282,9 @@ impl Editor {
                         angular_vel: 0.0,
                         last_step: Instant::now(),
                         active: false,
+                        from_label,
                     }));
+                    self.ensure_drag_poll(window, cx);
                 }
                 cx.notify();
                 true
@@ -274,7 +307,9 @@ impl Editor {
             cx.remove_global::<ActiveColorDrop>();
         }
         if !drag.active {
-            self.copy_palette_swatch_hex(drag.palette_id, drag.swatch_id, cx);
+            if !drag.from_label {
+                self.copy_palette_swatch_hex(drag.palette_id, drag.swatch_id, cx);
+            }
             return;
         }
         if consumed_by_picker {
@@ -425,21 +460,7 @@ impl Editor {
                             _ => None,
                         });
                     let changed = if id == drag.palette_id {
-                        if let Some(target_sid) = hit_swatch
-                            && target_sid != drag.swatch_id
-                            && let Some(from_idx) = target_pal
-                                .swatches
-                                .iter()
-                                .position(|s| s.id == drag.swatch_id)
-                            && let Some(to_idx) = target_pal
-                                .swatches
-                                .iter()
-                                .position(|s| s.id == target_sid)
-                        {
-                            target_pal.reorder_swatch(from_idx, to_idx)
-                        } else {
-                            false
-                        }
+                        false
                     } else if let Some(target_sid) = hit_swatch {
                         target_pal.update_swatch(target_sid, None, Some(color))
                     } else {
@@ -727,4 +748,56 @@ fn world_to_local_point(world: Vec2, transform: Transform2D, local_size: Vec2) -
     let rx = dx * cos - dy * sin;
     let ry = dx * sin + dy * cos;
     Vec2::new((rx + half.x) / sx, (ry + half.y) / sy)
+}
+
+/// Computes stage-local pill bounds, text-input bounds, swatch color, and typography
+/// for inline renaming a Color Palette swatch name.
+pub(super) fn color_palette_swatch_name_edit_spec(
+    layout: &ColorPaletteLayout,
+    swatch_id: u64,
+    pal: &ColorPalette,
+    zoom: f32,
+    theme: &Theme,
+) -> Option<(Bounds<Pixels>, Bounds<Pixels>, Rgba, TextPaint)> {
+    let slot = layout.swatches.iter().find(|s| s.swatch_id == swatch_id)?;
+    let swatch = pal.swatches.iter().find(|s| s.id == swatch_id)?;
+    let z = zoom.max(0.05);
+    let label_w = f32::from(slot.label_bounds.size.width);
+    let label_h = f32::from(slot.label_bounds.size.height);
+    let pill_w = label_w.max((132.0 * z).clamp(116.0, 210.0));
+    let pill_h = label_h.max(26.0);
+    let center_x = f32::from(slot.label_bounds.origin.x) + label_w * 0.5;
+    let center_y = f32::from(slot.label_bounds.origin.y) + label_h * 0.5;
+    let pill_bounds = Bounds {
+        origin: point(px(center_x - pill_w * 0.5), px(center_y - pill_h * 0.5)),
+        size: size(px(pill_w), px(pill_h)),
+    };
+    let left_inset = 22.0_f32;
+    let right_inset = 6.0_f32;
+    let text_bounds = Bounds {
+        origin: point(
+            px(f32::from(pill_bounds.origin.x) + left_inset),
+            pill_bounds.origin.y,
+        ),
+        size: size(
+            px((pill_w - left_inset - right_inset).max(24.0)),
+            pill_bounds.size.height,
+        ),
+    };
+    let font_size = (pal.label_font_size * z).max(11.5);
+    let line_height = (font_size * 1.25).max(14.0);
+    let paint = TextPaint {
+        font_family: SharedString::from(UI_FONT_FAMILY),
+        font_size: px(font_size),
+        line_height: px(line_height),
+        color: to_hsla(theme.text.primary),
+        weight: 500.0,
+        italic: false,
+        strikethrough: false,
+        align: gpui::TextAlign::Left,
+        padding_x: px(2.0),
+        padding_y: ((text_bounds.size.height - px(line_height)) * 0.5).max(px(0.0)),
+        spans: Vec::new(),
+    };
+    Some((pill_bounds, text_bounds, swatch.color, paint))
 }

@@ -34,7 +34,7 @@ const SUPPORTED_PAYLOAD_KINDS: [&str; 21] = [
     "copy_files",
     "ascii_artboard",
     "comic_grid",
-    "frame",
+    "container",
     "group",
     "draw",
     "line",
@@ -66,7 +66,7 @@ pub fn payload_kind(payload: &Payload) -> &'static str {
         Payload::CopyFiles(_) => "copy_files",
         Payload::AsciiArtboard(_) => "ascii_artboard",
         Payload::ComicGrid(_) => "comic_grid",
-        Payload::Frame(_) => "frame",
+        Payload::Frame(_) => "container",
         Payload::Group(_) => "group",
         Payload::Draw(_) => "draw",
         Payload::Line(_) => "line",
@@ -83,6 +83,7 @@ pub fn canonical_kind_name(kind: &str) -> &str {
         "code" => "code_block",
         "palette" => "color_palette",
         "todo" => "todo_list",
+        "frame" => "container",
         "rect" | "rectangle" => "path",
         other => other,
     }
@@ -143,8 +144,13 @@ pub fn json_merge_patch(base: &mut serde_json::Value, patch: serde_json::Value) 
 /// For `Payload::Node`, `kind` is `"node"` and `data_json` includes `"kind"` (the node kind),
 /// `"collapsed"`, layout sizing fields, `"params"`, and (for `image_output`) `"output"`.
 pub fn payload_to_json(payload: &Payload) -> (String, serde_json::Value) {
-    if let Some(parts) = non_node_payload_to_parts(payload) {
-        return parts;
+    if let Some((kind, data)) = non_node_payload_to_parts(payload) {
+        let kind = if kind == "frame" {
+            "container".to_string()
+        } else {
+            kind
+        };
+        return (kind, data);
     }
     let Payload::Node(node) = payload else {
         unreachable!("non-node handled above");
@@ -301,7 +307,7 @@ pub fn default_payload_for_kind(kind: &str) -> Result<Payload, String> {
         "copy_files" => Ok(Payload::CopyFiles(CopyFiles::new())),
         "ascii_artboard" => Ok(Payload::AsciiArtboard(AsciiArtboard::new())),
         "comic_grid" => Ok(Payload::ComicGrid(ComicGrid::new())),
-        "frame" => Ok(Payload::Frame(Frame::new(
+        "container" => Ok(Payload::Frame(Frame::new(
             Frame::DEFAULT_WIDTH,
             Frame::DEFAULT_HEIGHT,
         ))),
@@ -1299,7 +1305,7 @@ mod tests {
             "copy_files",
             "ascii_artboard",
             "comic_grid",
-            "frame",
+            "container",
             "group",
             "draw",
             "line",

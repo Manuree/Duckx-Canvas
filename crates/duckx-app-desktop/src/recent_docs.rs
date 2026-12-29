@@ -31,12 +31,35 @@ pub fn save_recent_documents(paths: &[PathBuf]) {
     }
     match serialize_recent_documents(paths) {
         Ok(json) => {
-            if let Err(err) = fs::write(&path, json) {
+            let tmp_path = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!(".recent_documents_tmp_{}.json", std::process::id()));
+            let write_res = fs::write(&tmp_path, json).and_then(|()| {
+                if let Err(err) = fs::rename(&tmp_path, &path) {
+                    if path.exists() {
+                        let _ = fs::remove_file(&path);
+                        fs::rename(&tmp_path, &path)?;
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Ok(())
+            });
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp_path);
                 log::warn!("failed to write {}: {err:#}", path.display());
             }
         }
         Err(err) => log::warn!("failed to serialize recent documents: {err:#}"),
     }
+}
+
+pub fn record_and_save_recent_path(path: &Path) -> Vec<PathBuf> {
+    let mut list = load_recent_documents();
+    record_recent_path(&mut list, path);
+    save_recent_documents(&list);
+    list
 }
 
 pub fn record_recent_path(list: &mut Vec<PathBuf>, path: &Path) {

@@ -1,8 +1,9 @@
 //! Document persistence lifecycle: async save/open, unsaved-changes prompts,
 //! legacy v4 import handling, window close guard, title sync, and crash-recovery autosave.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use duckx_core::{
     Document, DuckxSaveSnapshot, LoadedPackage, LoadedView, PackageOrigin, SaveOptions, SavedView,
@@ -11,24 +12,36 @@ use duckx_core::{
 use gpui::{AnyElement, Context, IntoElement, PathPromptOptions, SharedString, Window, px};
 use gpui_duckx::{
     Density, DialogButton, DialogLevel, Elevation, Frame, ModalBackdrop, ProgressBar,
-    RecentDocumentEntry, SnackbarKind, SurfaceKind, Text as UiText, Theme,
+    RecentDocumentEntry, RecoveryModal, RecoveryModalEntry, SnackbarKind, SurfaceKind,
+    Text as UiText, Theme,
 };
 
 use crate::editor::{DialogSpec, Editor};
 use crate::picker::{PickerOutcome, picker_outcome};
-use crate::recovery::{self, RecoveryManifest};
+use crate::recovery::{self, PendingRecovery, RecoveryManifest};
 use crate::tasks::TaskKind;
 
-const AUTOSAVE_INTERVAL_SECS: u64 = 30;
+const AUTOSAVE_POLL_SECS: u64 = 5;
+const AUTOSAVE_IDLE_SECS: u64 = 5;
+const AUTOSAVE_MAX_INTERVAL_SECS: u64 = 30;
 const OVERLAY_DELAY_MS: u64 = 120;
-pub(crate) const RECOVERY_RECENT_ID: &str = "duckx-recovery://pending";
+pub(crate) const RECOVERY_RECENT_PREFIX: &str = "duckx-recovery://";
+
+pub(crate) fn recovery_entry_id(slot_id: &str) -> String {
+    format!("{RECOVERY_RECENT_PREFIX}{slot_id}")
+}
+
+pub(crate) fn parse_recovery_entry_id(id: &str) -> Option<&str> {
+    id.strip_prefix(RECOVERY_RECENT_PREFIX)
+        .filter(|s| !s.is_empty())
+}
 
 #[derive(Clone, Debug)]
 pub(crate) enum PendingDocumentAction {
     NewDocument,
     OpenFileDialog,
     OpenPath(PathBuf),
-    RecoverPending,
+    RecoverSlot(String),
     CloseWindow,
     /// Relaunch the freshly installed build at this path, then close.
     RestartForUpdate(PathBuf),
@@ -83,14 +96,25 @@ pub(crate) struct DocumentIoState {
     pub(crate) close_handler_registered: bool,
     pub(crate) last_window_title: String,
     pub(crate) last_autosaved_epoch: u64,
+    pub(crate) last_observed_epoch: u64,
+    pub(crate) last_edit_at: Option<Instant>,
+    pub(crate) last_autosave_at: Option<Instant>,
     pub(crate) autosave_in_flight: bool,
     pub(crate) autosave_started: bool,
     pub(crate) initial_path: Option<PathBuf>,
+    pub(crate) is_new_window: bool,
+    pub(crate) recover_slot: Option<PathBuf>,
+    pub(crate) pending_recoveries: Vec<PendingRecovery>,
+    pub(crate) seen_recovery_slots: HashSet<String>,
     pub(crate) startup_checked: bool,
 }
 
 impl DocumentIoState {
-    pub(crate) fn new(initial_path: Option<PathBuf>) -> Self {
+    pub(crate) fn new(
+        initial_path: Option<PathBuf>,
+        is_new_window: bool,
+        recover_slot: Option<PathBuf>,
+    ) -> Self {
         Self {
             path: None,
             legacy_source_path: None,
@@ -102,9 +126,16 @@ impl DocumentIoState {
             close_handler_registered: false,
             last_window_title: String::new(),
             last_autosaved_epoch: 0,
+            last_observed_epoch: 0,
+            last_edit_at: None,
+            last_autosave_at: None,
             autosave_in_flight: false,
             autosave_started: false,
             initial_path,
+            is_new_window,
+            recover_slot,
+            pending_recoveries: Vec::new(),
+            seen_recovery_slots: HashSet::new(),
             startup_checked: false,
         }
     }
@@ -114,6 +145,8 @@ impl DocumentIoState {
         self.legacy_source_path = None;
         self.status = None;
         self.last_autosaved_epoch = 0;
+        self.last_edit_at = None;
+        self.last_autosave_at = None;
     }
 }
 
@@ -201,8 +234,9 @@ impl Editor {
         self.text_bar.close_popovers();
         self.chrome.settings_open = false;
         self.chrome.open_doc_modal_open = false;
-        self.chrome.refresh_recent_existence();
-        self.sync_recovery_entry();
+        self.chrome.recovery_modal_open = false;
+        self.chrome.reload_recent_documents();
+        self.sync_recovery_entries();
         self.chrome.new_doc_modal_open = true;
         cx.notify();
     }
@@ -222,8 +256,39 @@ impl Editor {
         self.text_bar.close_popovers();
         self.chrome.settings_open = false;
         self.chrome.new_doc_modal_open = false;
-        self.chrome.refresh_recent_existence();
+        self.chrome.recovery_modal_open = false;
+        self.chrome.reload_recent_documents();
+        self.sync_recovery_entries();
         self.chrome.open_doc_modal_open = true;
+        cx.notify();
+    }
+
+    pub(crate) fn open_recovery_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.doc_io.file_op.is_some() {
+            return;
+        }
+        if self.inline_edit.target.is_some() {
+            self.finish_text_edit(window, cx);
+        }
+        self.menu = None;
+        self.styles.preset_context_menu = None;
+        self.styles.presets_open = false;
+        self.picker = None;
+        self.stroke_dash_open = None;
+        self.text_bar.close_popovers();
+        self.chrome.settings_open = false;
+        self.chrome.new_doc_modal_open = false;
+        self.chrome.open_doc_modal_open = false;
+        self.sync_recovery_entries();
+        if self.doc_io.pending_recoveries.is_empty() {
+            self.show_toast(SnackbarKind::Info, "No recovery files found.", cx);
+            cx.notify();
+            return;
+        }
+        for p in &self.doc_io.pending_recoveries {
+            self.doc_io.seen_recovery_slots.insert(p.slot_id.clone());
+        }
+        self.chrome.recovery_modal_open = true;
         cx.notify();
     }
 
@@ -254,16 +319,21 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if id.as_ref() == RECOVERY_RECENT_ID {
-            self.request_recover_pending(window, cx);
+        if let Some(slot_id) = parse_recovery_entry_id(id.as_ref()) {
+            self.request_recover_slot(slot_id.to_string(), window, cx);
         } else {
             self.open_recent_path(PathBuf::from(id.as_ref()), window, cx);
         }
     }
 
-    fn request_recover_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn request_recover_slot(
+        &mut self,
+        slot_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.chrome.new_doc_modal_open = false;
-        self.request_document_action(PendingDocumentAction::RecoverPending, window, cx);
+        self.request_document_action(PendingDocumentAction::RecoverSlot(slot_id), window, cx);
     }
 
     pub(crate) fn save_file(&mut self, save_as: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -325,7 +395,9 @@ impl Editor {
             PendingDocumentAction::OpenPath(path) => {
                 self.start_background_load(path, None, window, cx);
             }
-            PendingDocumentAction::RecoverPending => self.recover_pending_unchecked(window, cx),
+            PendingDocumentAction::RecoverSlot(slot_id) => {
+                self.recover_slot_in_current_window(&slot_id, window, cx);
+            }
             PendingDocumentAction::CloseWindow => {
                 self.close_all_pip_overlays(cx);
                 recovery::clear_recovery();
@@ -352,24 +424,281 @@ impl Editor {
         self.session.set_tool(ToolKind::Select);
         self.doc_io.reset_for_new_document();
         recovery::clear_recovery();
-        self.sync_recovery_entry();
+        self.sync_recovery_entries();
         cx.notify();
     }
 
-    fn recover_pending_unchecked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(manifest) = recovery::check_pending_recovery() else {
-            self.sync_recovery_entry();
+    pub(crate) fn is_canvas_empty_and_clean(&self) -> bool {
+        !self.session.is_dirty()
+            && self.doc_io.path.is_none()
+            && self.doc_io.legacy_source_path.is_none()
+            && self.session.document().iter_objects().next().is_none()
+    }
+
+    fn can_present_recovery_prompt(&self) -> bool {
+        self.doc_io.file_op.is_none()
+            && !self.dialogs.is_open()
+            && !self.chrome.recovery_modal_open
+            && !self.chrome.new_doc_modal_open
+            && !self.chrome.open_doc_modal_open
+            && !self.chrome.settings_open
+            && !self.update.modal_open
+            && self.inline_edit.target.is_none()
+            && !self.has_active_gesture()
+    }
+
+    fn find_pending_recovery(&self, slot_id: &str) -> Option<PendingRecovery> {
+        self.doc_io
+            .pending_recoveries
+            .iter()
+            .find(|p| p.slot_id == slot_id)
+            .cloned()
+            .or_else(|| {
+                recovery::list_pending_recoveries()
+                    .into_iter()
+                    .find(|p| p.slot_id == slot_id)
+            })
+    }
+
+    fn recover_slot_in_current_window(
+        &mut self,
+        slot_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.find_pending_recovery(slot_id) else {
+            self.sync_recovery_entries();
             cx.notify();
             return;
         };
-        let pkg_path = recovery::recovery_package_path();
-        self.start_background_load(pkg_path, Some(manifest), window, cx);
+        let claimed = match recovery::claim_recovery_slot(&pending) {
+            Ok(c) => c,
+            Err(err) => {
+                self.show_toast(SnackbarKind::Error, format!("Recovery failed: {err}"), cx);
+                self.sync_recovery_entries();
+                cx.notify();
+                return;
+            }
+        };
+        let pkg_path = claimed.package_path.clone();
+        self.start_background_load(pkg_path, Some(claimed), window, cx);
     }
 
-    fn sync_recovery_entry(&mut self) {
-        self.chrome.recovery_entry = recovery::check_pending_recovery()
-            .as_ref()
-            .map(recovery_recent_entry);
+    pub(crate) fn recover_slot_by_id(
+        &mut self,
+        slot_id: &str,
+        force_new_window: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.find_pending_recovery(slot_id) else {
+            self.sync_recovery_entries();
+            cx.notify();
+            return;
+        };
+        let claimed = match recovery::claim_recovery_slot(&pending) {
+            Ok(c) => c,
+            Err(err) => {
+                self.show_toast(SnackbarKind::Error, format!("Recovery failed: {err}"), cx);
+                self.sync_recovery_entries();
+                cx.notify();
+                return;
+            }
+        };
+        let open_in_place = !force_new_window && self.is_canvas_empty_and_clean();
+        if open_in_place {
+            self.chrome.recovery_modal_open = false;
+            let pkg_path = claimed.package_path.clone();
+            self.start_background_load(pkg_path, Some(claimed), window, cx);
+        } else if let Err(err) = crate::spawn_recovery_window(&claimed.slot_dir, Some(window.bounds()))
+        {
+            self.show_toast(SnackbarKind::Error, err, cx);
+        }
+        self.sync_recovery_entries();
+        cx.notify();
+    }
+
+    pub(crate) fn discard_slot_by_id(&mut self, slot_id: &str, cx: &mut Context<Self>) {
+        if let Some(pending) = self.find_pending_recovery(slot_id) {
+            recovery::clear_recovery_slot(&pending.slot_dir);
+        }
+        self.sync_recovery_entries();
+        cx.notify();
+    }
+
+    pub(crate) fn recover_all_pending_slots(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.recovery_modal_open = false;
+        let items = self.doc_io.pending_recoveries.clone();
+        let mut first_in_place: Option<PendingRecovery> = None;
+        let can_load_first_in_place = self.is_canvas_empty_and_clean();
+        let mut spawned_count = 0usize;
+        for (idx, pending) in items.into_iter().enumerate() {
+            let claimed = match recovery::claim_recovery_slot(&pending) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.show_toast(SnackbarKind::Error, format!("Recovery failed: {err}"), cx);
+                    continue;
+                }
+            };
+            if idx == 0 && can_load_first_in_place {
+                first_in_place = Some(claimed);
+            } else {
+                let cascade_origin = {
+                    let b = window.bounds();
+                    let offset = gpui::px(28.0 * spawned_count as f32);
+                    gpui::Bounds::new(gpui::point(b.origin.x + offset, b.origin.y + offset), b.size)
+                };
+                if let Err(err) =
+                    crate::spawn_recovery_window(&claimed.slot_dir, Some(cascade_origin))
+                {
+                    self.show_toast(SnackbarKind::Error, err, cx);
+                } else {
+                    spawned_count += 1;
+                }
+            }
+        }
+        if let Some(claimed) = first_in_place {
+            let pkg_path = claimed.package_path.clone();
+            self.start_background_load(pkg_path, Some(claimed), window, cx);
+        }
+        self.sync_recovery_entries();
+        cx.notify();
+    }
+
+    pub(crate) fn discard_all_pending_slots(&mut self, cx: &mut Context<Self>) {
+        let items = std::mem::take(&mut self.doc_io.pending_recoveries);
+        for pending in items {
+            recovery::clear_recovery_slot(&pending.slot_dir);
+        }
+        self.chrome.recovery_modal_open = false;
+        self.sync_recovery_entries();
+        cx.notify();
+    }
+
+    pub(crate) fn sync_recovery_entries(&mut self) {
+        let pending = recovery::list_pending_recoveries();
+        let now_unix = recovery::current_unix_secs();
+        let live_ids: HashSet<String> = pending.iter().map(|p| p.slot_id.clone()).collect();
+        self.doc_io
+            .seen_recovery_slots
+            .retain(|id| live_ids.contains(id));
+        self.chrome.recovery_entries = pending
+            .iter()
+            .map(|p| recovery_recent_entry(p, now_unix))
+            .collect();
+        self.doc_io.pending_recoveries = pending;
+        if self.chrome.recovery_modal_open && self.doc_io.pending_recoveries.is_empty() {
+            self.chrome.recovery_modal_open = false;
+        }
+    }
+
+    pub(crate) fn check_for_newly_orphaned_recoveries(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_recovery_entries();
+        let has_unseen = self
+            .doc_io
+            .pending_recoveries
+            .iter()
+            .any(|p| !self.doc_io.seen_recovery_slots.contains(&p.slot_id));
+        if !has_unseen || !self.can_present_recovery_prompt() {
+            return;
+        }
+        for p in &self.doc_io.pending_recoveries {
+            self.doc_io.seen_recovery_slots.insert(p.slot_id.clone());
+        }
+        self.present_recovery_prompt(window, cx);
+    }
+
+    fn present_recovery_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.doc_io.pending_recoveries.len() >= 2 {
+            self.chrome.recovery_modal_open = true;
+            cx.notify();
+            return;
+        }
+        let Some(pending) = self.doc_io.pending_recoveries.first().cloned() else {
+            return;
+        };
+        let in_place = self.is_canvas_empty_and_clean();
+        let primary_label = if in_place {
+            "Recover"
+        } else {
+            "Recover in New Window"
+        };
+        let message = if in_place {
+            "Duckx Canvas found an autosaved recovery copy from a previous session."
+        } else {
+            "Another Duckx Canvas window closed unexpectedly. Recover it in a new window without affecting your current canvas?"
+        };
+        self.doc_io.file_op = Some(FileOpKind::Confirming);
+        let title = format!(
+            "Recover unsaved changes for \"{}\"?",
+            pending.manifest.display_name
+        );
+        let rx = self.show_dialog(
+            DialogSpec::new(title)
+                .level(DialogLevel::Info)
+                .message(message)
+                .button(DialogButton::primary(primary_label))
+                .button(DialogButton::cancel("Later"))
+                .button(DialogButton::destructive("Discard"))
+                .default_button(0)
+                .cancel_button(1),
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = rx.await.unwrap_or(1);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.doc_io.file_op = None;
+                match answer {
+                    0 => {
+                        let claimed = match recovery::claim_recovery_slot(&pending) {
+                            Ok(c) => c,
+                            Err(err) => {
+                                this.show_toast(
+                                    SnackbarKind::Error,
+                                    format!("Recovery failed: {err}"),
+                                    cx,
+                                );
+                                this.sync_recovery_entries();
+                                cx.notify();
+                                return;
+                            }
+                        };
+                        if in_place {
+                            let pkg_path = claimed.package_path.clone();
+                            this.start_background_load(pkg_path, Some(claimed), window, cx);
+                        } else {
+                            if let Err(err) = crate::spawn_recovery_window(
+                                &claimed.slot_dir,
+                                Some(window.bounds()),
+                            ) {
+                                this.show_toast(SnackbarKind::Error, err, cx);
+                            }
+                            this.sync_recovery_entries();
+                            cx.notify();
+                        }
+                    }
+                    2 => {
+                        recovery::clear_recovery_slot(&pending.slot_dir);
+                        this.sync_recovery_entries();
+                        cx.notify();
+                    }
+                    _ => {
+                        this.sync_recovery_entries();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn prompt_open_unchecked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -536,8 +865,9 @@ impl Editor {
                         this.note_recent_document(&path);
                         this.doc_io.status = None;
                         this.doc_io.last_autosaved_epoch = save_epoch;
+                        this.doc_io.last_autosave_at = Some(Instant::now());
                         recovery::clear_recovery();
-                        this.sync_recovery_entry();
+                        this.sync_recovery_entries();
                         this.show_toast(
                             SnackbarKind::Success,
                             format!("Saved {}", file_display_name(&path)),
@@ -564,7 +894,7 @@ impl Editor {
     fn start_background_load(
         &mut self,
         path: PathBuf,
-        recovery_manifest: Option<RecoveryManifest>,
+        pending_recovery: Option<PendingRecovery>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -605,7 +935,7 @@ impl Editor {
                 match result {
                     Ok(package) => {
                         this.tasks.complete(task_id, None);
-                        this.install_loaded_package(package, path, recovery_manifest, window, cx);
+                        this.install_loaded_package(package, path, pending_recovery, window, cx);
                     }
                     Err(err) => {
                         this.tasks.fail(task_id, err.clone());
@@ -625,7 +955,7 @@ impl Editor {
         &mut self,
         package: LoadedPackage,
         path: PathBuf,
-        recovery_manifest: Option<RecoveryManifest>,
+        pending_recovery: Option<PendingRecovery>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -657,11 +987,15 @@ impl Editor {
         self.doc_io.status = None;
         let package_recovery = package.recovery;
 
-        if let Some(manifest) = recovery_manifest {
+        if let Some(pending) = pending_recovery {
+            let manifest = pending.manifest;
+            recovery::clear_recovery_slot(&pending.slot_dir);
+            self.sync_recovery_entries();
             self.session.mark_dirty();
             self.doc_io.path = manifest.original_path;
             self.doc_io.legacy_source_path = None;
             self.doc_io.last_autosaved_epoch = 0;
+            self.doc_io.last_autosave_at = None;
             self.show_toast(
                 SnackbarKind::Info,
                 format!("Recovered unsaved changes for {}", manifest.display_name),
@@ -675,12 +1009,13 @@ impl Editor {
         }
 
         self.doc_io.last_autosaved_epoch = 0;
+        self.doc_io.last_autosave_at = None;
         recovery::clear_recovery();
-        self.sync_recovery_entry();
+        self.sync_recovery_entries();
         self.note_recent_document(&path);
 
         match package.origin {
-            PackageOrigin::V3 | PackageOrigin::V2 => {
+            PackageOrigin::V4 | PackageOrigin::V3 | PackageOrigin::V2 => {
                 self.doc_io.path = Some(path);
                 self.doc_io.legacy_source_path = None;
             }
@@ -711,37 +1046,55 @@ impl Editor {
             return;
         }
         self.doc_io.startup_checked = true;
+        if let Some(slot_dir) = self.doc_io.recover_slot.take() {
+            if let Some(pending) = recovery::load_recovery_slot(&slot_dir) {
+                let pkg_path = pending.package_path.clone();
+                self.start_background_load(pkg_path, Some(pending), window, cx);
+            } else {
+                self.show_toast(
+                    SnackbarKind::Warning,
+                    "Recovery snapshot is no longer available.",
+                    cx,
+                );
+            }
+            return;
+        }
         if let Some(path) = self.doc_io.initial_path.take() {
             self.start_background_load(path, None, window, cx);
             return;
         }
-        let Some(manifest) = recovery::check_pending_recovery() else {
+        if self.doc_io.is_new_window {
+            self.sync_recovery_entries();
+            for p in &self.doc_io.pending_recoveries {
+                self.doc_io.seen_recovery_slots.insert(p.slot_id.clone());
+            }
+            return;
+        }
+        self.check_for_newly_orphaned_recoveries(window, cx);
+    }
+
+    pub(crate) fn flush_autosave_now(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.sync_all_pip_states_to_document(cx);
+        let Some((epoch, snapshot, manifest)) = self.prepare_autosave_job() else {
             return;
         };
-        self.doc_io.file_op = Some(FileOpKind::Confirming);
-        let title = format!("Recover unsaved changes for \"{}\"?", manifest.display_name);
-        let rx = self.show_dialog(
-            DialogSpec::new(title)
-                .level(DialogLevel::Info)
-                .message("Duckx Canvas found an autosaved recovery copy from a previous session.")
-                .button(DialogButton::primary("Recover"))
-                .button(DialogButton::destructive("Discard"))
-                .default_button(0)
-                .cancel_button(1),
-            window,
-            cx,
-        );
         cx.spawn_in(window, async move |this, cx| {
-            let answer = rx.await.unwrap_or(1);
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.doc_io.file_op = None;
-                if answer == 0 {
-                    let pkg_path = recovery::recovery_package_path();
-                    this.start_background_load(pkg_path, Some(manifest), window, cx);
-                } else {
-                    recovery::clear_recovery();
-                    this.sync_recovery_entry();
-                    cx.notify();
+            let result = cx
+                .background_executor()
+                .spawn(async move { recovery::write_recovery_snapshot(&snapshot, &manifest) })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.doc_io.autosave_in_flight = false;
+                match result {
+                    Ok(()) => {
+                        this.doc_io.last_autosaved_epoch = epoch;
+                        this.doc_io.last_autosave_at = Some(Instant::now());
+                        this.sync_recovery_entries();
+                        if this.chrome.new_doc_modal_open || this.chrome.recovery_modal_open {
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => log::warn!("Autosave recovery failed: {err}"),
                 }
             });
         })
@@ -749,6 +1102,11 @@ impl Editor {
     }
 
     pub(crate) fn ensure_autosave_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current_epoch = self.session.epoch();
+        if current_epoch != self.doc_io.last_observed_epoch {
+            self.doc_io.last_observed_epoch = current_epoch;
+            self.doc_io.last_edit_at = Some(Instant::now());
+        }
         if self.doc_io.autosave_started {
             return;
         }
@@ -756,16 +1114,37 @@ impl Editor {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_secs(AUTOSAVE_INTERVAL_SECS))
+                    .timer(Duration::from_secs(AUTOSAVE_POLL_SECS))
                     .await;
                 let job = this
-                    .update_in(cx, |this, _window, cx| {
+                    .update_in(cx, |this, window, cx| {
+                        let epoch = this.session.epoch();
+                        if epoch != this.doc_io.last_observed_epoch {
+                            this.doc_io.last_observed_epoch = epoch;
+                            this.doc_io.last_edit_at = Some(Instant::now());
+                        }
+                        if window.is_window_active() {
+                            this.check_for_newly_orphaned_recoveries(window, cx);
+                        }
+                        let idle_due = this
+                            .doc_io
+                            .last_edit_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(AUTOSAVE_IDLE_SECS));
+                        let max_due = this.doc_io.last_autosave_at.is_none_or(|t| {
+                            t.elapsed() >= Duration::from_secs(AUTOSAVE_MAX_INTERVAL_SECS)
+                        });
+                        if !idle_due && !max_due {
+                            return None;
+                        }
                         this.sync_all_pip_states_to_document(cx);
                         this.prepare_autosave_job()
                     })
                     .ok()
                     .flatten();
                 let Some((epoch, snapshot, manifest)) = job else {
+                    if this.update(cx, |_, _| ()).is_err() {
+                        break;
+                    }
                     continue;
                 };
                 let result = cx
@@ -773,14 +1152,17 @@ impl Editor {
                     .spawn(async move { recovery::write_recovery_snapshot(&snapshot, &manifest) })
                     .await;
                 let keep_going = this
-                    .update_in(cx, |this, _window, _cx| {
+                    .update_in(cx, |this, _window, cx| {
                         this.doc_io.autosave_in_flight = false;
                         match result {
                             Ok(()) => {
                                 this.doc_io.last_autosaved_epoch = epoch;
-                                this.sync_recovery_entry();
-                                if this.chrome.new_doc_modal_open {
-                                    _cx.notify();
+                                this.doc_io.last_autosave_at = Some(Instant::now());
+                                this.sync_recovery_entries();
+                                if this.chrome.new_doc_modal_open
+                                    || this.chrome.recovery_modal_open
+                                {
+                                    cx.notify();
                                 }
                             }
                             Err(err) => log::warn!("Autosave recovery failed: {err}"),
@@ -814,6 +1196,7 @@ impl Editor {
             original_path: self.doc_io.path.clone(),
             display_name: self.document_title(),
             saved_at_unix: recovery::current_unix_secs(),
+            pid: Some(std::process::id()),
         };
         Some((epoch, snapshot, manifest))
     }
@@ -915,9 +1298,123 @@ impl Editor {
                 .into_any_element(),
         )
     }
+    pub(crate) fn recovery_modal_overlay(
+        &self,
+        theme: &Theme,
+        density: Density,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.chrome.recovery_modal_open || self.doc_io.pending_recoveries.is_empty() {
+            return None;
+        }
+        let now_unix = recovery::current_unix_secs();
+        let in_place = self.is_canvas_empty_and_clean();
+        let entries: Vec<RecoveryModalEntry> = self
+            .doc_io
+            .pending_recoveries
+            .iter()
+            .map(|p| {
+                let name = {
+                    let trimmed = p.manifest.display_name.trim();
+                    if trimmed.is_empty() {
+                        "Untitled".to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
+                let detail = p
+                    .manifest
+                    .original_path
+                    .as_deref()
+                    .map(crate::recent_docs::display_path)
+                    .filter(|path| !path.trim().is_empty())
+                    .unwrap_or_else(|| "Unsaved canvas".to_string());
+                let mut entry = RecoveryModalEntry::new(p.slot_id.clone(), name, detail);
+                if let Some(rel) = format_relative_age(p.manifest.saved_at_unix, now_unix) {
+                    entry = entry.timestamp(rel);
+                }
+                entry
+            })
+            .collect();
+
+        let is_single = self.doc_io.pending_recoveries.len() == 1;
+        let view = cx.entity();
+        Some(
+            RecoveryModal::new(entries)
+                .recover_label(if in_place {
+                    "Recover"
+                } else {
+                    "New Window"
+                })
+                .recover_all_label(match (is_single, in_place) {
+                    (true, true) => "Recover",
+                    (true, false) => "Recover in New Window",
+                    (false, true) => "Recover All",
+                    (false, false) => "Open All in New Windows",
+                })
+                .scroll_handle(self.chrome.recovery_modal_scroll.clone())
+                .on_recover_one({
+                    let view = view.clone();
+                    move |slot_id, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.recover_slot_by_id(slot_id.as_ref(), false, window, cx);
+                        });
+                    }
+                })
+                .on_discard_one({
+                    let view = view.clone();
+                    move |slot_id, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.discard_slot_by_id(slot_id.as_ref(), cx);
+                        });
+                    }
+                })
+                .on_recover_all({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| this.recover_all_pending_slots(window, cx));
+                    }
+                })
+                .on_discard_all({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| this.discard_all_pending_slots(cx));
+                    }
+                })
+                .on_later(move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.chrome.recovery_modal_open = false;
+                        cx.notify();
+                    });
+                })
+                .theme(theme.clone())
+                .density(density)
+                .into_any_element(),
+        )
+    }
 }
 
-pub(crate) fn recovery_recent_entry(manifest: &RecoveryManifest) -> RecentDocumentEntry {
+pub(crate) fn format_relative_age(saved_at_unix: u64, now_unix: u64) -> Option<String> {
+    if saved_at_unix == 0 || now_unix < saved_at_unix {
+        return None;
+    }
+    let delta = now_unix - saved_at_unix;
+    if delta < 60 {
+        Some("just now".to_string())
+    } else if delta < 3600 {
+        Some(format!("{}m ago", delta / 60))
+    } else if delta < 86_400 {
+        Some(format!("{}h ago", delta / 3600))
+    } else {
+        Some(format!("{}d ago", delta / 86_400))
+    }
+}
+
+pub(crate) fn recovery_recent_entry(
+    pending: &PendingRecovery,
+    now_unix: u64,
+) -> RecentDocumentEntry {
+    let manifest = &pending.manifest;
     let name = {
         let trimmed = manifest.display_name.trim();
         if trimmed.is_empty() {
@@ -932,7 +1429,11 @@ pub(crate) fn recovery_recent_entry(manifest: &RecoveryManifest) -> RecentDocume
         .map(crate::recent_docs::display_path)
         .filter(|path| !path.trim().is_empty())
         .unwrap_or_else(|| "Unsaved recovery from a previous session".to_string());
-    RecentDocumentEntry::new(RECOVERY_RECENT_ID, name, detail).badge("Recovery")
+    let badge = match format_relative_age(manifest.saved_at_unix, now_unix) {
+        Some(age) => format!("Recovery · {age}"),
+        None => "Recovery".to_string(),
+    };
+    RecentDocumentEntry::new(recovery_entry_id(&pending.slot_id), name, detail).badge(badge)
 }
 
 pub(crate) fn file_display_name(path: &Path) -> String {
@@ -986,12 +1487,19 @@ mod tests {
 
     #[test]
     fn recovery_recent_entry_lists_untitled_and_saved_paths() {
-        let untitled = recovery_recent_entry(&RecoveryManifest {
-            original_path: None,
-            display_name: "  ".into(),
-            saved_at_unix: 0,
-        });
-        assert_eq!(untitled.id.as_ref(), RECOVERY_RECENT_ID);
+        let untitled_pending = PendingRecovery {
+            slot_id: "pid-10".to_string(),
+            manifest: RecoveryManifest {
+                original_path: None,
+                display_name: "  ".into(),
+                saved_at_unix: 0,
+                pid: None,
+            },
+            package_path: PathBuf::from("autosave.duckx"),
+            slot_dir: PathBuf::from("pid-10"),
+        };
+        let untitled = recovery_recent_entry(&untitled_pending, 1_000);
+        assert_eq!(untitled.id.as_ref(), "duckx-recovery://pid-10");
         assert_eq!(untitled.name.as_ref(), "Untitled");
         assert_eq!(
             untitled.detail.as_ref(),
@@ -1000,17 +1508,25 @@ mod tests {
         assert_eq!(untitled.badge.as_deref(), Some("Recovery"));
         assert!(!untitled.missing);
 
-        let named = recovery_recent_entry(&RecoveryManifest {
-            original_path: Some(PathBuf::from(r"E:\Work\Duckx Canvas\The Canvas.duckx")),
-            display_name: "The Canvas.duckx".into(),
-            saved_at_unix: 1,
-        });
+        let named_pending = PendingRecovery {
+            slot_id: "pid-42".to_string(),
+            manifest: RecoveryManifest {
+                original_path: Some(PathBuf::from(r"E:\Work\Duckx Canvas\The Canvas.duckx")),
+                display_name: "The Canvas.duckx".into(),
+                saved_at_unix: 940,
+                pid: Some(42),
+            },
+            package_path: PathBuf::from("autosave.duckx"),
+            slot_dir: PathBuf::from("pid-42"),
+        };
+        let named = recovery_recent_entry(&named_pending, 1_060);
+        assert_eq!(named.id.as_ref(), "duckx-recovery://pid-42");
         assert_eq!(named.name.as_ref(), "The Canvas.duckx");
         assert_eq!(
             named.detail.as_ref(),
             r"E:\Work\Duckx Canvas\The Canvas.duckx"
         );
-        assert_eq!(named.badge.as_deref(), Some("Recovery"));
+        assert_eq!(named.badge.as_deref(), Some("Recovery · 2m ago"));
     }
 
     #[test]

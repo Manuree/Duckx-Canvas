@@ -1640,7 +1640,7 @@ impl Editor {
         let mut primary_sec = Vec::new();
         if !multi && matches!(payload, Some(Payload::Frame(_))) {
             primary_sec.push(
-                ContextMenuItem::action("rename_frame", "Rename Frame")
+                ContextMenuItem::action("rename_frame", "Rename Container")
                     .with_icon("pencil")
                     .with_shortcut("F2"),
             );

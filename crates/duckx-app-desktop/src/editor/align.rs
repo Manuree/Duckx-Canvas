@@ -122,7 +122,7 @@ impl Editor {
         } else if let Some(fid) = common_frame
             && (!multi || self.align.prefer_frame)
         {
-            format!("Align to Frame: {}", short_object_label(self, fid, "Frame"))
+            format!("Align to Container: {}", short_object_label(self, fid, "Container"))
         } else {
             "Click a selected object again to set Key Object".to_string()
         };
@@ -183,7 +183,7 @@ impl Editor {
         } else if let Some(fid) = common_frame
             && (!multi || self.align.prefer_frame)
         {
-            let label = format!("Frame: {}", short_object_label(self, fid, "Frame"));
+            let label = format!("Container: {}", short_object_label(self, fid, "Container"));
             let text = if multi {
                 UiText::new(label).xs().primary().theme(theme.clone())
             } else {
@@ -193,7 +193,7 @@ impl Editor {
                 .gap_small()
                 .theme(theme.clone())
                 .density(density)
-                .child(Icon::new("frame").size(px(12.0)).theme(theme.clone()))
+                .child(Icon::new("package").size(px(12.0)).theme(theme.clone()))
                 .child(text)
                 .into_any_element()
         } else {
@@ -298,7 +298,7 @@ impl Editor {
             bottom_row = bottom_row
                 .child(Divider::vertical().length(divider_h).theme(theme.clone()))
                 .child(
-                    Button::icon_square("frame")
+                    Button::icon_square("package")
                         .id("align-to-frame-toggle")
                         .small()
                         .selected(prefer_frame)

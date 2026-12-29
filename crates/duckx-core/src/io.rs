@@ -132,6 +132,7 @@ fn plural_count(count: usize, singular: &str) -> String {
 /// Format origin reported by [`load_duckx_package`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PackageOrigin {
+    V4,
     V3,
     V2,
     LegacyV4(LegacyReport),
@@ -326,14 +327,21 @@ fn fill_missing_original_names(document: &mut Document) {
     }
 }
 
-/// Reads a version-3, version-2, or legacy version-4 `.duckx` archive.
+/// Reads a version-4, version-3, version-2, or legacy version-4 `.duckx` archive.
 pub fn load_duckx_package(bytes: &[u8]) -> Result<LoadedPackage, IoError> {
     let mut recovery = crate::recovery::RecoveryReport::default();
     let scanned = crate::recovery::scan_zip_package(bytes, &mut recovery)?;
-    if scanned.files.contains_key(MANIFEST_PATH) || crate::recovery::looks_like_v3(&scanned.files) || crate::recovery::looks_like_v2(&scanned.files)
+    if scanned.files.contains_key(MANIFEST_PATH)
+        || crate::recovery::looks_like_v4(&scanned.files)
+        || crate::recovery::looks_like_v3(&scanned.files)
+        || crate::recovery::looks_like_v2(&scanned.files)
     {
         let version = detect_package_version(&scanned, &mut recovery)?;
         let (mut document, view, selection, meta, origin) = match version {
+            4 => {
+                let (document, view, selection, meta) = read_v3_archive(&scanned, &mut recovery)?;
+                (document, view, selection, meta, PackageOrigin::V4)
+            }
             3 => {
                 let (document, view, selection, meta) = read_v3_archive(&scanned, &mut recovery)?;
                 (document, view, selection, meta, PackageOrigin::V3)
@@ -342,7 +350,7 @@ pub fn load_duckx_package(bytes: &[u8]) -> Result<LoadedPackage, IoError> {
                 let (document, view, selection, meta) = read_v2_archive(&scanned, &mut recovery)?;
                 (document, view, selection, meta, PackageOrigin::V2)
             }
-            other if other > 3 => return Err(IoError::Invalid("unsupported version")),
+            other if other > 4 => return Err(IoError::Invalid("unsupported version")),
             _ => return Err(IoError::Invalid("unsupported version")),
         };
         fill_missing_original_names(&mut document);
@@ -399,10 +407,10 @@ fn detect_package_version(
                 }
                 if let Some(version) = value.get("version").and_then(|v| v.as_u64()) {
                     let version = version as u32;
-                    if version > 3 {
+                    if version > 4 {
                         return Err(IoError::Invalid("unsupported version"));
                     }
-                    if version == 2 || version == 3 {
+                    if matches!(version, 2 | 3 | 4) {
                         return Ok(version);
                     }
                 }
@@ -427,7 +435,9 @@ fn detect_package_version(
                 .with_path(MANIFEST_PATH),
         );
     }
-    if crate::recovery::looks_like_v3(&scanned.files) {
+    if crate::recovery::looks_like_v4(&scanned.files) {
+        Ok(4)
+    } else if crate::recovery::looks_like_v3(&scanned.files) {
         Ok(3)
     } else if crate::recovery::looks_like_v2(&scanned.files) {
         Ok(2)
@@ -847,6 +857,7 @@ pub(crate) enum FilePayload {
         root: FileComicNode,
         next_node_id: u32,
     },
+    #[serde(alias = "container")]
     Frame {
         width: f32,
         height: f32,
@@ -4142,7 +4153,7 @@ mod tests {
         .unwrap();
 
         let loaded = load_duckx_package(&bytes).unwrap();
-        assert_eq!(loaded.origin, PackageOrigin::V3);
+        assert_eq!(loaded.origin, PackageOrigin::V4);
         assert_eq!(
             loaded.view,
             Some(LoadedView::WorldCenter(SavedView {
@@ -5422,7 +5433,7 @@ mod tests {
         let image_key = doc.object(image).unwrap().key().to_string();
         let saved = save_duckx(&doc).unwrap();
         let loaded = load_duckx_package(&saved).unwrap();
-        assert_eq!(loaded.origin, PackageOrigin::V3);
+        assert_eq!(loaded.origin, PackageOrigin::V4);
         assert_eq!(
             loaded.document.object_by_key(&frame_key).map(|id| loaded
                 .document
@@ -5445,7 +5456,7 @@ mod tests {
             let mut archive = ZipArchive::new(Cursor::new(&saved)).unwrap();
             serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap()
         };
-        assert_eq!(manifest["version"], 3);
+        assert_eq!(manifest["version"], 4);
         assert_eq!(manifest["format"], "duckx");
     }
 
@@ -5467,11 +5478,11 @@ mod tests {
         save_duckx_to_path(&path, &loaded.document, SaveOptions::default()).unwrap();
         let saved = std::fs::read(&path).unwrap();
         let reloaded = load_duckx_package(&saved).unwrap();
-        assert_eq!(reloaded.origin, PackageOrigin::V3);
+        assert_eq!(reloaded.origin, PackageOrigin::V4);
         let mut archive = ZipArchive::new(Cursor::new(&saved)).unwrap();
         let manifest: serde_json::Value =
             serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
-        assert_eq!(manifest["version"], 3);
+        assert_eq!(manifest["version"], 4);
 
         let save_as = dir.join("copy.duckx");
         std::fs::write(&path, &v2).unwrap();
@@ -5482,7 +5493,7 @@ mod tests {
             load_duckx_package(&std::fs::read(&save_as).unwrap())
                 .unwrap()
                 .origin,
-            PackageOrigin::V3
+            PackageOrigin::V4
         );
     }
 
@@ -6053,14 +6064,132 @@ mod tests {
     }
 
     #[test]
-    fn newer_than_v3_still_fails() {
+    fn newer_than_v4_still_fails() {
         let (doc, _, _) = sample();
         let saved = save_duckx(&doc).unwrap();
         let edited = rewrite_v2_json(&saved, "manifest.json", |value| {
-            value["version"] = serde_json::json!(4);
+            value["version"] = serde_json::json!(5);
         });
         let err = load_duckx_package(&edited).unwrap_err();
         assert_eq!(err.to_string(), "unsupported version");
+    }
+
+    #[test]
+    fn v4_container_uses_nested_folder_local_coords_and_internal_flow() {
+        let mut doc = Document::new();
+        let c = doc
+            .add_frame(
+                "My Flow",
+                Frame::new(500.0, 300.0),
+                Transform2D {
+                    translation: Vec2::new(100.0, 200.0),
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+        let a = doc
+            .add_path(
+                "A",
+                VectorPath::rectangle(80.0, 40.0, 4.0),
+                Transform2D {
+                    translation: Vec2::new(120.0, 230.0),
+                    ..Transform2D::IDENTITY
+                },
+                Some(c),
+            )
+            .unwrap();
+        let b = doc
+            .add_path(
+                "B",
+                VectorPath::rectangle(80.0, 40.0, 4.0),
+                Transform2D {
+                    translation: Vec2::new(320.0, 230.0),
+                    ..Transform2D::IDENTITY
+                },
+                Some(c),
+            )
+            .unwrap();
+        let internal_flow = doc
+            .add_flow(
+                "Link",
+                crate::data::Flow::new(
+                    crate::data::FlowEnd::Object {
+                        target: a,
+                        anchor: crate::data::FlowAnchor::default(),
+                        pointer: None,
+                    },
+                    crate::data::FlowEnd::Object {
+                        target: b,
+                        anchor: crate::data::FlowAnchor::default(),
+                        pointer: None,
+                    },
+                ),
+            )
+            .unwrap();
+        doc.set_parent(internal_flow, Some(c)).unwrap();
+
+        let outside = doc
+            .add_path(
+                "Outside",
+                VectorPath::rectangle(50.0, 50.0, 0.0),
+                Transform2D {
+                    translation: Vec2::new(900.0, 900.0),
+                    ..Transform2D::IDENTITY
+                },
+                None,
+            )
+            .unwrap();
+        let cross_flow = doc
+            .add_flow(
+                "Cross",
+                crate::data::Flow::new(
+                    crate::data::FlowEnd::Object {
+                        target: a,
+                        anchor: crate::data::FlowAnchor::default(),
+                        pointer: None,
+                    },
+                    crate::data::FlowEnd::Object {
+                        target: outside,
+                        anchor: crate::data::FlowAnchor::default(),
+                        pointer: None,
+                    },
+                ),
+            )
+            .unwrap();
+        assert!(doc.set_parent(cross_flow, Some(c)).is_err());
+
+        let saved = save_duckx(&doc).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(&saved)).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
+            .collect();
+        let c_key = doc.object(c).unwrap().key().to_string();
+        let container_dir = format!("containers/My Flow_{c_key}");
+        assert!(names.contains(&format!("{container_dir}/container.json")), "{names:?}");
+        assert!(
+            names.iter().any(|n| n.starts_with(&format!("{container_dir}/objects/flow_"))),
+            "internal flow must live inside container folder: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.starts_with("objects/flow_Cross_")),
+            "cross-boundary flow must stay at root: {names:?}"
+        );
+
+        let loaded = load_duckx_package(&saved).unwrap();
+        assert_eq!(loaded.origin, PackageOrigin::V4);
+        assert!(loaded.recovery.is_clean(), "{:?}", loaded.recovery);
+
+        let la = find_by_name(&loaded.document, "A");
+        let l_pos = loaded.document.object(la).unwrap().transform().translation;
+        assert!((l_pos.x - 120.0).abs() < 1e-3 && (l_pos.y - 230.0).abs() < 1e-3);
+
+        let lf = find_by_name(&loaded.document, "Link");
+        let lc = find_by_name(&loaded.document, "My Flow");
+        assert_eq!(loaded.document.object(lf).unwrap().parent(), Some(lc));
+
+        let lcross = find_by_name(&loaded.document, "Cross");
+        assert_eq!(loaded.document.object(lcross).unwrap().parent(), None);
     }
 
     #[test]

@@ -1,11 +1,11 @@
 ---
 name: duckx-headless
-description: Create, edit, lay out, lint, render, and export Duckx Canvas (.duckx v3) documents and image-processing node graphs headlessly via the `duckx-cli` CLI and stdio MCP server. Use whenever automating diagrams, UI cards/frames, image pipelines, or `.duckx` packages without opening the desktop GUI.
+description: Create, edit, lay out, lint, render, and export Duckx Canvas (.duckx v4) documents and image-processing node graphs headlessly via the `duckx-cli` CLI and stdio MCP server. Use whenever automating diagrams, UI cards/containers, image pipelines, or `.duckx` packages without opening the desktop GUI.
 ---
 
 # Duckx Headless — CLI & MCP Workflow
 
-`duckx-cli` manipulates `.duckx` v3 packages directly through `duckx-core`, `duckx-render`, and `duckx-services` with zero GPU/GUI dependency. Version-2 files still open; saving writes v3. Damaged packages open through the same recovery loader as the desktop app: `inspect --json` and MCP `document.open` include a `recovery` report, and Save keeps unrecovered bytes under `recovery/`.
+`duckx-cli` manipulates `.duckx` v4 packages directly through `duckx-core`, `duckx-render`, and `duckx-services` with zero GPU/GUI dependency. Version-4 stores each Container (`Frame`) as a nested `containers/<slug>_<key>/` folder using local coordinates (`container.json`, `objects/`, `graph/nodes.json`, `graph/wires.json`) while keeping deduplicated `assets/` and `cache/` shared at root. Version-2 and version-3 files still open; saving writes v4. Damaged packages open through the same recovery loader as the desktop app: `inspect --json` and MCP `document.open` include a `recovery` report, and Save keeps unrecovered bytes under `recovery/`.
 
 ## 1. Interfaces
 
@@ -34,7 +34,7 @@ Exposed tools (8 tools total):
 - `exec` — `{ commands, atomic?, sync_metrics?, lint?, strict?, text?, save?, allow_recovery?, preview?, label?, agent_name?, color?, instant? }`: execute a JSON command batch (with `"as"` / `"$alias"` bindings and unique `ref` selectors like `"Parent/Child"`, `"Name"`, or `"Name#key"`, including `import_share_code`), optionally sync text metrics, lint layout, save `.duckx`, and return an inline PNG image block in **one turn** (`preview` works in both headless and live attached modes via `LiveRequest::Export`). Every `exec` returns bound `"aliases"` (when non-empty), a compact delta `observation` (`+`/`~`/`-` + `unchanged(N)` + signed parent-frame margins `T,R,B,L`, using exact tight curve bounds) and a zero-token-when-clean `critique` field when errors/warnings exist. Pass `strict: true` to atomically roll back on lint errors/warnings (works in both headless and live modes), and `text: true` to return raw compact text without a JSON wrapper. When attached to a desktop window, optional `label` appears on the derived AI cursor badge (0 extra motion tokens), optional `color` sets the cursor/badge fill (hex or preset name; border is automatically white on Light / black on Dark, and badge text contrast is auto-selected), and `instant: true` skips playback animation. Returns `created_bounds` (tight curve bounds) and `sync` (`epoch`, `dirty`, `stale_render`).
 - `inspect` — `{ mode?: "observe" | "spatial" | "map" | "summary" | "full" | "context" | "get" | "query" | "lint" | "schema" | "sockets" | "flows" | "share_encode" | "share_decode", ref?, tree?, keys?, kind?, cmd?, name?, parent?, in_rect?, width?, height?, full?, sockets?, text?, code?, keep_local_paths? }`: inspect document state (optionally scoped by `ref`: `"file.duckx/Parent/Object"` or `"Name#key"`, with `tree: true` to include descendants in `get`; `sockets` defaults to `false` so only nodes and wired objects emit socket lists), emit a compact non-vision spatial overview (`observe`, or `text: true` on `summary`/`context`/`get`/`query`/`lint` for raw unescaped lines including parent margins and `off_view` flags), compute the 2D spatial relation/occlusion graph (`spatial`: containment margins, z-ordered `OCCLUDES_TEXT`/`OVERLAPS`, and nearest `RIGHT_OF`/`BELOW` gaps & alignment), render a semantic ASCII minimap (`map`, optional `width`/`height` grid dims and `in_rect`, with `!` overlap markers and tag-to-key legend), read live desktop editor context (`context`: viewport, user selection, tool, mode, `object_count`, playback queue), run the deterministic 2D/graph linter, fetch command/node schemas (pass `kind` or `cmd` to filter a single command), inspect sockets (`mode: "sockets"` accepts `ref`, `name`, or `keys` in both headless and live modes in addition to `kind`), read the flow relationship graph (`flows`; `text: true` returns one line per edge), or encode/decode node share codes.
 - `tx` — `{ action: "undo" | "redo" | "checkpoint" | "rollback" | "list_checkpoints", tag? }`: instant undo/redo or named `.duckx` snapshots before exploratory edits (works in both headless and live attached modes).
-- `export` (`render` feature) — `{ out?, paths?, ref?, frame?, keys?, scale?, padding?, bg?, inline_image? }`: rasterize canvas objects, an object `ref` (automatically including internal flows whose endpoints both lie inside the subtree), or a `Frame` to PNG/JPG/WebP/BMP/TGA/QOI/TIFF/SVG files and/or an inline MCP image block (works in both headless and live attached modes via `LiveRequest::Export`).
+- `export` (`render` feature) — `{ out?, paths?, ref?, container?, frame?, keys?, scale?, padding?, bg?, inline_image? }`: rasterize canvas objects, an object `ref` (automatically including internal flows whose endpoints both lie inside the subtree), or a `Container` (`container`, alias `frame`) to PNG/JPG/WebP/BMP/TGA/QOI/TIFF/SVG files and/or an inline MCP image block (works in both headless and live attached modes via `LiveRequest::Export`).
 - `render_node` (`render` feature) — `{ sink?, out?, format?, max_edge?, plugins_dir?, models_dir?, inline_image? }`: evaluate an `ImageOutput` node graph (works in both headless and live attached modes via `LiveRequest::RenderNode`, including Python plugin nodes and `noise` nodes), and emit an inline image, channel metadata (`channels`, `has_alpha`, `custom_channels`), and/or file output (`png`, `jpeg`, `tiff`, `exr`, `webp`, `bmp`, `tga`, `qoi`, `hdr`, `pnm`). Pass `max_edge` (e.g. `1024`) for fast iterative previews.
 - `plugins` (`plugins` feature) — `{ action: "list" | "enable" | "disable" | "remove" | "check" | "run" | "run_script" | "dispatch_events" | "import", id?, target_kind?: "node" | "tool" | "object" | "script" | "ui_event", file?, importer?, inputs?, params?, full?, plugins_dir?, models_dir? }`: manage and run Python add-on nodes, tools, `duckx.Object` renderers, `duckx.Script` canvas scripting actions (`ctx.doc` + `ctx.exec(...)` applied atomically in 1 undo step), `addon.on_event` `SessionEvent` hooks, `duckx.Importer` format plugins, and declarative `ui_event` handlers.
 - `presets` (`plugins` feature) — `{ action: "list" | "save" | "apply" | "remove", id?, name?, tool_id?, keys?, dir?, x?, y? }`: manage and stamp reusable Workflow Tool Presets into the live MCP session.
@@ -54,7 +54,7 @@ duckx-cli map [<file.duckx>[/<object>]] [--width 56] [--height 20] [--in-rect x,
 duckx-cli get [<file.duckx>[/<object>]] [--ref <selector> | --keys k1,k2 | --names n1,n2] [--tree] [--sockets] [--text] [--live] [--live-target|--target|-t <id|file>] --json
 duckx-cli flows [<file.duckx>[/<object>]] [--ref <selector>] [--text] [--live] [--live-target|--target|-t <id|file>]
 duckx-cli query [<file.duckx>] [--kind frame] [--name <substr>] [--parent <key|root>] [--in-rect x,y,w,h] [--full] [--sockets] [--text] [--live] [--live-target|--target|-t <id|file>] --json
-duckx-cli export [<file.duckx>[/<object>]] --out header.png [--ref <selector>] [--frame Card] [--padding 16] [--bg "#ffffff"] [--live] [--live-target|--target|-t <id|file>]
+duckx-cli export [<file.duckx>[/<object>]] --out header.png [--ref <selector>] [--container|--frame Card] [--padding 16] [--bg "#ffffff"] [--live] [--live-target|--target|-t <id|file>]
 duckx-cli import board.duckx --from input.dxtxt [--out updated.duckx] [--params <json>] [--plugins-dir <dir>] [--no-fs | --allow-dir <dir>] [--json]
 duckx-cli image extract-frame board.duckx --key <anim-key> [--frame 0] [--out updated.duckx] [--json]
 duckx-cli render-node [<file.duckx>] [--sink <key-or-name>] --out output.tif [--format tiff|exr|tga|qoi|hdr|pnm] [--max-edge <px>] [--plugins-dir <dir>] [--models-dir <dir>] [--live] [--live-target|--target|-t <id|file>] [--json]
@@ -95,15 +95,17 @@ duckx-cli presets <list|save|apply|remove> [...] [--json]
 
 ## 3. Verified Recipes
 
-### UI Card Frame (`stack_layout` + `fit_frame` + `place_relative`)
+### UI Card Container (`add_container` + `stack_layout` + `fit_container` + `place_relative`)
+
+> Backward-compatibility aliases: `add_frame`, `"kind": "frame"`, `--frame`, `frame_key`, and `fit_frame` remain fully accepted everywhere.
 
 ```json
 [
-  { "cmd": "add_frame", "name": "Card", "x": 40, "y": 40, "width": 200, "height": 100, "corner_radius": 12, "fill": { "r": 0.98, "g": 0.98, "b": 0.99, "a": 1.0 }, "as": "card" },
+  { "cmd": "add_container", "name": "Card", "x": 40, "y": 40, "width": 200, "height": 100, "corner_radius": 12, "fill": { "r": 0.98, "g": 0.98, "b": 0.99, "a": 1.0 }, "as": "card" },
   { "cmd": "add_text", "name": "Title", "text": "Release Checklist", "width": 260, "font_size": 22, "parent_key": "$card", "as": "title" },
   { "cmd": "add_rect", "name": "Banner", "width": 260, "height": 80, "corner_radius": 8, "fill": { "r": 0.16, "g": 0.45, "b": 0.92, "a": 1.0 }, "parent_key": "$card", "as": "banner" },
   { "cmd": "add_text", "name": "CtaText", "text": "Ship v2", "width": 120, "font_size": 16, "color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 }, "parent_key": "$card", "as": "cta" },
-  { "cmd": "stack_layout", "keys": ["$title", "$banner"], "direction": "column", "gap": 12, "padding": 20, "frame_key": "$card", "fit_frame": true },
+  { "cmd": "stack_layout", "keys": ["$title", "$banner"], "direction": "column", "gap": 12, "padding": 20, "container_key": "$card", "fit_container": true },
   { "cmd": "place_relative", "key": "$cta", "anchor_key": "$banner", "relation": "inside_center" }
 ]
 ```
@@ -267,7 +269,7 @@ duckx-cli render-node board.duckx --sink Out --out tiled.png
 
 ### Diagram Flows (`add_flow` + `flows`)
 
-Flows are smooth connectors drawn above every object. Each end attaches to an object with an `anchor` (`"auto4"` default, `"auto8"`, a side `n|ne|e|se|s|sw|w|nw`, or `"free:u,v"` / `{ "free": [u, v] }` on the edge) and an optional `pointer` `{ u, v, note }` that targets a spot inside the object (for example one button in a screenshot). `{ "point": [x, y] }` leaves an end loose on the canvas.
+Flows are smooth connectors drawn above every object. A Flow whose attached target endpoints all reside inside the same Container (`Frame`) may live inside that Container's nested `containers/<slug>_<key>/` folder; cross-boundary Flows stay at the document root. Each end attaches to an object with an `anchor` (`"auto4"` default, `"auto8"`, a side `n|ne|e|se|s|sw|w|nw`, or `"free:u,v"` / `{ "free": [u, v] }` on the edge) and an optional `pointer` `{ u, v, note }` that targets a spot inside the object (for example one button in a screenshot). `{ "point": [x, y] }` leaves an end loose on the canvas.
 
 ```json
 [

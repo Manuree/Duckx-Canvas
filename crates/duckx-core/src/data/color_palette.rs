@@ -285,6 +285,24 @@ impl ColorPalette {
         true
     }
 
+    /// Moves the swatch with `swatch_id` to insertion slot `to_index` (`0..=swatches.len()`).
+    pub fn move_swatch_to_index(&mut self, swatch_id: u64, to_index: usize) -> bool {
+        let Some(from_index) = self.swatches.iter().position(|s| s.id == swatch_id) else {
+            return false;
+        };
+        let mut insert_at = to_index;
+        if insert_at > from_index {
+            insert_at -= 1;
+        }
+        insert_at = insert_at.min(self.swatches.len().saturating_sub(1));
+        if from_index == insert_at {
+            return false;
+        }
+        let swatch = self.swatches.remove(from_index);
+        self.swatches.insert(insert_at, swatch);
+        true
+    }
+
     /// Updates the palette title. Returns `true` if changed.
     pub fn set_title(&mut self, title: impl Into<Arc<str>>) -> bool {
         let t = title.into();
@@ -358,6 +376,47 @@ mod tests {
             assert_eq!(doc.eval_color_output(id, def.key), Some(expected[i]));
         }
         assert!(sockets.iter().all(|s| s.ty != SocketType::Text));
+    }
+
+    #[test]
+    fn move_swatch_to_index_and_rename_behave_cleanly() {
+        let mut pal = ColorPalette::new();
+        let ids: Vec<u64> = pal.swatches.iter().map(|s| s.id).collect();
+        assert_eq!(ids.len(), 5);
+
+        // No-op when inserting at current slot or immediately after it.
+        assert!(!pal.move_swatch_to_index(ids[1], 1));
+        assert!(!pal.move_swatch_to_index(ids[1], 2));
+        // Unknown id returns false.
+        assert!(!pal.move_swatch_to_index(9999, 0));
+
+        // Move right: [0,1,2,3,4] -> move id[1] to slot 4 => [0,2,3,1,4].
+        assert!(pal.move_swatch_to_index(ids[1], 4));
+        assert_eq!(
+            pal.swatches.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![ids[0], ids[2], ids[3], ids[1], ids[4]]
+        );
+
+        // Move left: move id[1] (now at 3) to slot 0 => [1,0,2,3,4].
+        assert!(pal.move_swatch_to_index(ids[1], 0));
+        assert_eq!(
+            pal.swatches.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![ids[1], ids[0], ids[2], ids[3], ids[4]]
+        );
+
+        // Clamping beyond len moves to the end.
+        assert!(pal.move_swatch_to_index(ids[1], 99));
+        assert_eq!(
+            pal.swatches.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![ids[0], ids[2], ids[3], ids[4], ids[1]]
+        );
+
+        // Rename trims whitespace, supports UTF-8/Thai, and falls back on empty.
+        assert!(pal.update_swatch(ids[0], Some(Arc::from("  สีม่วงพาสเทล  ")), None));
+        assert_eq!(pal.swatches[0].name.as_ref(), "สีม่วงพาสเทล");
+        assert!(!pal.update_swatch(ids[0], Some(Arc::from("สีม่วงพาสเทล")), None));
+        assert!(pal.update_swatch(ids[0], Some(Arc::from("   ")), None));
+        assert_eq!(pal.swatches[0].name.as_ref(), "Color");
     }
 }
 

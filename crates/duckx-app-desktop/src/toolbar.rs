@@ -389,7 +389,7 @@ impl Editor {
                 .section([ObjectBarItem::button("frame-append", "Append")
                     .icon("package-import")
                     .tooltip("Append")
-                    .tooltip_description("Append frames from another .duckx file")
+                    .tooltip_description("Append containers from another .duckx file")
                     .on_click(move |window, cx| {
                         view.update(cx, |this, cx| this.append_frames_from_file(window, cx));
                     })])
@@ -3300,7 +3300,7 @@ impl Editor {
             .section([
                 ObjectBarItem::icon_button("frame-update-from", "refresh")
                     .tooltip("Update from")
-                    .tooltip_description("Update this frame from its source .duckx file")
+                    .tooltip_description("Update this container from its source .duckx file")
                     .on_click({
                         let view = view.clone();
                         move |window, cx| {
@@ -3311,7 +3311,7 @@ impl Editor {
                     }),
                 ObjectBarItem::icon_button("frame-update-to", "package-export")
                     .tooltip("Update to")
-                    .tooltip_description("Write this frame to its linked .duckx file")
+                    .tooltip_description("Write this container to its linked .duckx file")
                     .on_click({
                         let view = view.clone();
                         move |window, cx| {
@@ -3406,6 +3406,37 @@ impl Editor {
                                 if let Some(active) = next_active {
                                     this.color_palette_ui.active_swatch = active;
                                 }
+                            });
+                        }
+                    })
+                    .into(),
+            );
+        }
+        if pal.swatches.len() > 1 {
+            let reorder_active = self.color_palette_ui.reorder_mode == Some(id);
+            actions.push(
+                ObjectBarItem::icon_button("palette-reorder", "arrows-exchange")
+                    .selected(reorder_active)
+                    .tooltip(if reorder_active {
+                        "Done reordering swatches"
+                    } else {
+                        "Reorder swatches"
+                    })
+                    .tooltip_description("Drag swatches to change their order only")
+                    .on_click({
+                        let view = view.clone();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.picker = None;
+                                if this.inline_edit.target.is_some() {
+                                    this.finish_text_edit(window, cx);
+                                }
+                                if this.color_palette_ui.reorder_mode == Some(id) {
+                                    this.color_palette_ui.reorder_mode = None;
+                                } else {
+                                    this.color_palette_ui.reorder_mode = Some(id);
+                                }
+                                cx.notify();
                             });
                         }
                     })

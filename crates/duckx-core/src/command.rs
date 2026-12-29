@@ -438,6 +438,7 @@ pub enum Command {
         #[serde(rename = "as", default)]
         as_ref: Option<String>,
     },
+    #[serde(rename = "add_container", alias = "add_frame")]
     AddFrame {
         name: String,
         #[serde(default)]
@@ -831,9 +832,9 @@ pub enum Command {
         align: CrossAlign,
         #[serde(default)]
         padding: f32,
-        #[serde(default)]
+        #[serde(default, rename = "container_key", alias = "frame_key")]
         frame_key: Option<String>,
-        #[serde(default)]
+        #[serde(default, rename = "fit_container", alias = "fit_frame")]
         fit_frame: bool,
     },
     ImportShareCode {

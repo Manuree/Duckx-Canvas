@@ -480,13 +480,13 @@ pub fn lint_document(doc: &Document, opts: &LintOptions) -> LintReport {
             if overflows {
                 let frame_obj = doc.object(parent_id);
                 let frame_key = frame_obj.map(|o| o.key().to_string()).unwrap_or_default();
-                let frame_name = frame_obj.map(|o| o.name()).unwrap_or("Frame");
+                let frame_name = frame_obj.map(|o| o.name()).unwrap_or("Container");
                 findings.push(LintFinding {
                     code: LintCode::OverflowFrame,
                     severity: LintSeverity::Warning,
                     keys: vec![key.clone(), frame_key],
                     message: format!(
-                        "Object `{}` extends outside parent Frame `{}`",
+                        "Object `{}` extends outside parent Container `{}`",
                         obj.name(),
                         frame_name
                     ),

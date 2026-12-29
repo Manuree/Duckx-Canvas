@@ -338,7 +338,7 @@ impl ToolDock {
 
     fn utility_tool_item() -> ToolItem {
         ToolItem::new("utility", "Utility", "tools").submenu(vec![
-            SubmenuItem::action("frame", "Frame").icon("frame"),
+            SubmenuItem::action("frame", "Container").icon("package"),
             SubmenuItem::action("todo", "Todo List").icon("list-check"),
             SubmenuItem::action("color_palette", "Color Palette").icon("palette"),
             SubmenuItem::action("scheduled_tasks", "Scheduled Tasks").icon("calendar"),
@@ -421,7 +421,7 @@ impl ToolDock {
                 ToolGroup::new(
                     "utilities",
                     vec![
-                        ToolItem::new("frame", "Frame", "frame"),
+                        ToolItem::new("frame", "Container", "package"),
                         ToolItem::new("todo", "Todo List", "list-check"),
                         ToolItem::new("ascii", "ASCII Artboard", "terminal-2"),
                     ],

@@ -132,7 +132,7 @@ use crate::images::{ImageGallery, image_label, is_image_path};
 use crate::platform_host::{GpuiClipboardHost, GpuiTextMeasurer};
 use crate::project::{
     DocumentViewState, ascii_artboard_layout_for, ascii_title_paint, attach_path_stroke_outline,
-    bookmark_paint, code_body_paint, color_palette_layout_for, color_palette_swatch_label_paint,
+    bookmark_paint, code_body_paint, color_palette_layout_for,
     color_palette_title_paint, copy_files_label_paint, copy_files_layout_for,
     document_filename_paint, markdown_body_paint, path_outline, project_bounds,
     project_with_documents, resolved_path_outline, scheduled_tasks_layout_for,
@@ -198,6 +198,8 @@ pub(crate) enum Drag {
     TodoTaskReorder(TodoTaskReorderDrag),
     /// Dragging a color swatch from a Color Palette card onto canvas objects or color inputs.
     PaletteSwatchColor(PaletteSwatchColorDrag),
+    /// Reordering a color swatch within a Color Palette card while reorder mode is enabled.
+    PaletteSwatchReorder(PaletteSwatchReorderDrag),
     /// Moving or resizing a Gantt bar inside a Scheduled Tasks card.
     ScheduledBar(ScheduledBarDrag),
     /// Dragging the horizontal scrollbar thumb inside a Scheduled Tasks card.
@@ -322,6 +324,14 @@ pub(crate) struct PaletteSwatchColorDrag {
     pub(crate) angle_rad: f32,
     pub(crate) angular_vel: f32,
     pub(crate) last_step: Instant,
+    pub(crate) active: bool,
+    pub(crate) from_label: bool,
+}
+
+pub(crate) struct PaletteSwatchReorderDrag {
+    pub(crate) palette_id: ObjectId,
+    pub(crate) swatch_id: u64,
+    pub(crate) origin_screen: Vec2,
     pub(crate) active: bool,
 }
 
@@ -878,7 +888,9 @@ pub(crate) struct ChromeModalsState {
     open_doc_recent_scroll: ScrollHandle,
     pub(crate) recent_documents: Vec<PathBuf>,
     recent_exists: Vec<bool>,
-    pub(crate) recovery_entry: Option<RecentDocumentEntry>,
+    pub(crate) recovery_entries: Vec<RecentDocumentEntry>,
+    pub(crate) recovery_modal_open: bool,
+    pub(crate) recovery_modal_scroll: ScrollHandle,
     assets_open: bool,
     assets_tab: AssetsTab,
     toast: Option<EditorToast>,
@@ -898,7 +910,9 @@ impl ChromeModalsState {
             open_doc_recent_scroll: ScrollHandle::new(),
             recent_documents,
             recent_exists,
-            recovery_entry: None,
+            recovery_entries: Vec::new(),
+            recovery_modal_open: false,
+            recovery_modal_scroll: ScrollHandle::new(),
             assets_open: false,
             assets_tab: AssetsTab::Assets,
             toast: None,
@@ -913,6 +927,7 @@ impl ChromeModalsState {
         }
         self.new_doc_modal_open = false;
         self.open_doc_modal_open = false;
+        self.recovery_modal_open = false;
         self.settings_open = true;
     }
 
@@ -920,10 +935,19 @@ impl ChromeModalsState {
         self.recent_exists = self.recent_documents.iter().map(|p| p.exists()).collect();
     }
 
+    pub(crate) fn reload_recent_documents(&mut self) -> bool {
+        let next = recent_docs::load_recent_documents();
+        let next_exists: Vec<bool> = next.iter().map(|p| p.exists()).collect();
+        let changed = self.recent_documents != next || self.recent_exists != next_exists;
+        self.recent_documents = next;
+        self.recent_exists = next_exists;
+        changed
+    }
+
     pub(crate) fn new_document_entries(&self) -> Vec<RecentDocumentEntry> {
         let mut entries = self.recent_modal_entries();
-        if let Some(recovery) = self.recovery_entry.clone() {
-            entries.insert(0, recovery);
+        for recovery in self.recovery_entries.iter().rev() {
+            entries.insert(0, recovery.clone());
         }
         entries
     }
@@ -1297,7 +1321,13 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(initial_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        initial_path: Option<PathBuf>,
+        is_new_window: bool,
+        recover_slot: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let themes = ThemeHost::load();
         gpui_duckx::init_with(cx, themes.theme.clone(), Density::Desktop);
         gpui_duckx::apply_motion_preference(cx, themes.motion_preference);
@@ -1336,7 +1366,7 @@ impl Editor {
             plugin_ui: plugin_ui::PluginUiRuntime::default(),
             image_saves: image_save::ImageSaveRuntime::default(),
             focus: cx.focus_handle(),
-            doc_io: DocumentIoState::new(initial_path),
+            doc_io: DocumentIoState::new(initial_path, is_new_window, recover_slot),
             themes,
             chrome: ChromeModalsState::load(),
             images: ImageGallery::new(),
@@ -1388,7 +1418,9 @@ impl Editor {
         editor.register_close_handler(window, cx);
         editor.register_window_activation_handler(window, cx);
         editor.start_live_bridge(cx);
-        editor.start_startup_update_check(cx);
+        if !is_new_window {
+            editor.start_startup_update_check(cx);
+        }
         if editor.ai.plugin_schemas_stale() {
             editor.spawn_plugin_schema_sync(None, cx);
         }
@@ -1707,9 +1739,20 @@ impl Editor {
     }
 
     pub(crate) fn note_recent_document(&mut self, path: &Path) {
-        recent_docs::record_recent_path(&mut self.chrome.recent_documents, path);
+        self.chrome.recent_documents = recent_docs::record_and_save_recent_path(path);
         self.chrome.refresh_recent_existence();
-        recent_docs::save_recent_documents(&self.chrome.recent_documents);
+    }
+
+    pub(crate) fn open_new_window(
+        &mut self,
+        path: Option<PathBuf>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_autosave_now(window, cx);
+        if let Err(err) = crate::spawn_new_window(path.as_deref(), Some(window.bounds())) {
+            self.show_toast(SnackbarKind::Error, err, cx);
+        }
     }
 
     fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1870,6 +1913,7 @@ impl Editor {
             if tool != ToolKind::Select {
                 self.exit_ascii_edit_mode();
                 self.exit_comic_edit_mode();
+                self.color_palette_ui.reorder_mode = None;
             }
         }
         cx.notify();
@@ -2471,7 +2515,9 @@ mod tests {
             open_doc_recent_scroll: ScrollHandle::new(),
             recent_documents: Vec::new(),
             recent_exists: Vec::new(),
-            recovery_entry: None,
+            recovery_entries: Vec::new(),
+            recovery_modal_open: false,
+            recovery_modal_scroll: ScrollHandle::new(),
             assets_open: false,
             assets_tab: AssetsTab::Assets,
             toast: None,

@@ -32,6 +32,17 @@ impl Render for Editor {
         {
             self.exit_comic_edit_mode();
         }
+        if let Some(pal_id) = self.color_palette_ui.reorder_mode {
+            let keep = self.session.selection().len() == 1
+                && self.session.selection().contains(pal_id)
+                && matches!(
+                    self.session.document().object_payload_ref(pal_id),
+                    Some(Payload::ColorPalette(pal)) if pal.swatches.len() > 1
+                );
+            if !keep {
+                self.color_palette_ui.reorder_mode = None;
+            }
+        }
         let doc_epoch = self.session.epoch();
         let modal_structure_dirty = self.session.modal_affects_structure_or_payload();
         let modal_geometry_dirty = self.session.modal_affects_geometry();
@@ -261,6 +272,7 @@ impl Render for Editor {
                 _ => None,
             },
             hovered_palette_swatch: self.color_palette_ui.hovered,
+            hovered_palette_swatch_label: self.color_palette_ui.hovered_label,
             hovered_palette_add: self.color_palette_ui.hovered_add,
             copied_palette_swatch: self.color_palette_ui.copied,
             editing_palette_title: self
@@ -271,6 +283,13 @@ impl Render for Editor {
                 .inline_edit
                 .target
                 .and_then(EditTarget::color_palette_swatch_name_id),
+            reorder_palette_id: self.color_palette_ui.reorder_mode,
+            dragging_palette_swatch: match &self.drag {
+                Some(Drag::PaletteSwatchReorder(drag)) if drag.active => {
+                    Some((drag.palette_id, drag.swatch_id))
+                }
+                _ => None,
+            },
             editing_scheduled_title: self
                 .inline_edit
                 .target
@@ -754,10 +773,23 @@ impl Render for Editor {
                     view.update(cx, |this, cx| this.open_new_modal(window, cx));
                 }
             })
+            .on_new_window({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| this.open_new_window(None, window, cx));
+                }
+            })
             .on_open({
                 let view = cx.entity();
                 move |window, cx| {
                     view.update(cx, |this, cx| this.open_open_modal(window, cx));
+                }
+            })
+            .recovery_count(self.doc_io.pending_recoveries.len())
+            .on_open_recovery({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| this.open_recovery_modal(window, cx));
                 }
             })
             .on_open_recent({
@@ -765,6 +797,14 @@ impl Render for Editor {
                 move |id, window, cx| {
                     view.update(cx, |this, cx| {
                         this.open_recent_path(PathBuf::from(id.as_ref()), window, cx);
+                    });
+                }
+            })
+            .on_open_recent_in_new_window({
+                let view = cx.entity();
+                move |id, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_new_window(Some(PathBuf::from(id.as_ref())), window, cx);
                     });
                 }
             })
@@ -851,6 +891,7 @@ impl Render for Editor {
         if let Some(target) = self.inline_edit.target {
             let id = target.object_id();
             let zoom = self.session.context().viewport().zoom();
+            let mut palette_rename_pill: Option<(Bounds<Pixels>, Rgba)> = None;
             let overlay_spec = project_bounds(&self.session, id).and_then(|bounds| {
                 let payload = self.session.document().object_payload(id)?;
                 match (target, payload) {
@@ -905,18 +946,12 @@ impl Render for Editor {
                         Payload::ColorPalette(pal),
                     ) => {
                         let layout = color_palette_layout_for(&self.session, id, &pal)?;
-                        let swatch = pal.swatches.iter().find(|s| s.id == swatch_id)?;
-                        let slot = layout.swatches.iter().find(|s| s.swatch_id == swatch_id)?;
-                        let mut paint = color_palette_swatch_label_paint(
-                            &pal,
-                            zoom,
-                            ui_color(swatch.contrasting_text_color()),
-                        );
-                        paint.padding_x = px(4.0 * zoom);
-                        paint.padding_y = ((slot.label_bounds.size.height - paint.line_height)
-                            * 0.5)
-                            .max(px(0.0));
-                        Some((slot.label_bounds, paint))
+                        let (pill_bounds, text_bounds, swatch_color, paint) =
+                            color_palette::color_palette_swatch_name_edit_spec(
+                                &layout, swatch_id, &pal, zoom, &theme,
+                            )?;
+                        palette_rename_pill = Some((pill_bounds, swatch_color));
+                        Some((text_bounds, paint))
                     }
                     (EditTarget::TodoTaskLabel(_, task_id), Payload::TodoList(todo)) => {
                         let layout = todo_list_layout_for(&self.session, id, &todo)?;
@@ -1009,7 +1044,47 @@ impl Render for Editor {
                     session.frame = frame;
                     session.appearance = appearance;
                 });
-                extra_stage_overlay = Some(session.into_any_element());
+                extra_stage_overlay = if let Some((pill_bounds, swatch_color)) = palette_rename_pill
+                {
+                    let dot_top = ((f32::from(pill_bounds.size.height) - 8.0) * 0.5).max(0.0);
+                    Some(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(pill_bounds.origin.x)
+                                    .top(pill_bounds.origin.y)
+                                    .w(pill_bounds.size.width)
+                                    .h(pill_bounds.size.height)
+                                    .rounded(px(theme.frame.radius(FrameTier::Small)))
+                                    .bg(to_hsla(theme.field.bg))
+                                    .border_1()
+                                    .border_color(to_hsla(theme.accent))
+                                    .shadow(elevation_shadows(&theme, Elevation::Floating))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(6.0))
+                                            .top(px(dot_top))
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .rounded(px(2.5))
+                                            .bg(to_hsla(ui_color(swatch_color)))
+                                            .border_1()
+                                            .border_color(to_hsla(Color::rgba8(0, 0, 0, 0.16))),
+                                    ),
+                            )
+                            .child(session)
+                            .into_any_element(),
+                    )
+                } else {
+                    Some(session.into_any_element())
+                };
             } else {
                 self.drop_text_edit();
             }
@@ -1298,6 +1373,8 @@ impl Render for Editor {
             self.crop_overlay(window.viewport_size(), &theme, density, window, cx)
         {
             workspace = workspace.overlay(crop_modal);
+        } else if let Some(recovery_modal) = self.recovery_modal_overlay(&theme, density, cx) {
+            workspace = workspace.overlay(recovery_modal);
         } else if self.chrome.new_doc_modal_open {
             let entries = self.chrome.new_document_entries();
             workspace = workspace.overlay(
@@ -1319,11 +1396,41 @@ impl Render for Editor {
                             view.update(cx, |this, cx| this.request_new_document(window, cx));
                         }
                     })
+                    .on_new_window({
+                        let view = cx.entity();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.chrome.new_doc_modal_open = false;
+                                this.open_new_window(None, window, cx);
+                                cx.notify();
+                            });
+                        }
+                    })
                     .on_open_recent({
                         let view = cx.entity();
                         move |id, window, cx| {
                             view.update(cx, |this, cx| {
                                 this.open_recent_or_recovery(id, window, cx);
+                            });
+                        }
+                    })
+                    .on_open_recent_in_new_window({
+                        let view = cx.entity();
+                        move |id, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.chrome.new_doc_modal_open = false;
+                                if let Some(slot_id) =
+                                    crate::file_ops::parse_recovery_entry_id(id.as_ref())
+                                {
+                                    this.recover_slot_by_id(slot_id, true, window, cx);
+                                } else {
+                                    this.open_new_window(
+                                        Some(PathBuf::from(id.as_ref())),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }
                             });
                         }
                     })
@@ -1351,11 +1458,32 @@ impl Render for Editor {
                             view.update(cx, |this, cx| this.request_open_from_disk(window, cx));
                         }
                     })
+                    .recovery_count(self.doc_io.pending_recoveries.len())
+                    .on_open_recovery({
+                        let view = cx.entity();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| this.open_recovery_modal(window, cx));
+                        }
+                    })
                     .on_open_recent({
                         let view = cx.entity();
                         move |id, window, cx| {
                             view.update(cx, |this, cx| {
                                 this.open_recent_path(PathBuf::from(id.as_ref()), window, cx);
+                            });
+                        }
+                    })
+                    .on_open_recent_in_new_window({
+                        let view = cx.entity();
+                        move |id, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.chrome.open_doc_modal_open = false;
+                                this.open_new_window(
+                                    Some(PathBuf::from(id.as_ref())),
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
                             });
                         }
                     })

@@ -102,7 +102,7 @@ impl ToolKind {
             "copy_files" => Some(Self::CopyFiles),
             "ascii" => Some(Self::AsciiArtboard),
             "comic_grid" => Some(Self::ComicGrid),
-            "frame" => Some(Self::Frame),
+            "frame" | "container" => Some(Self::Frame),
             "draw" => Some(Self::Draw),
             "line" => Some(Self::Line),
             "arrow" => Some(Self::Arrow),

@@ -11,7 +11,8 @@ use crate::AssetId;
 use crate::ObjectId;
 use crate::context::Context;
 use crate::data::{
-    Document, DocumentError, Frame, FrameSource, Payload, SocketKey, frame_members, is_frame,
+    Document, DocumentError, FlowEnd, Frame, FrameSource, Payload, SocketKey, enclosing_frame,
+    flow_can_belong_to_container, frame_members, is_frame,
 };
 use crate::math::{Transform2D, Vec2};
 use crate::ops::history::ObjectDelta;
@@ -60,6 +61,8 @@ pub struct FrameSnapshot {
     pub members: Vec<FrameMember>,
     /// Wires whose endpoints are both members.
     pub wires: Vec<FrameWire>,
+    /// Flow member key -> `(start_target_key, end_target_key)` for remapping on sync.
+    pub flow_targets: std::collections::BTreeMap<String, (Option<String>, Option<String>)>,
     /// Deduplicated asset bytes referenced by the frame payload or a member.
     pub assets: Vec<(AssetId, Arc<[u8]>)>,
 }
@@ -87,13 +90,24 @@ impl FrameSnapshot {
 
         let mut members = Vec::with_capacity(member_ids.len());
         let mut key_of: HashMap<ObjectId, String> = HashMap::with_capacity(member_ids.len());
+        let mut flow_targets = std::collections::BTreeMap::new();
         for id in member_ids {
             let member = document.object(id)?;
             let payload = document.object_payload(id)?;
             note_frame_assets(document, &payload, &mut seen_assets, &mut assets);
-            key_of.insert(id, member.key().to_string());
+            let key = member.key().to_string();
+            if let Payload::Flow(flow) = &payload {
+                let target_key = |end: &FlowEnd| match end {
+                    FlowEnd::Object { target, .. } => {
+                        document.object(*target).map(|o| o.key().to_string())
+                    }
+                    FlowEnd::Canvas(_) => None,
+                };
+                flow_targets.insert(key.clone(), (target_key(&flow.start), target_key(&flow.end)));
+            }
+            key_of.insert(id, key.clone());
             members.push(FrameMember {
-                key: member.key().to_string(),
+                key,
                 name: member.name().to_string(),
                 transform: member.transform(),
                 payload,
@@ -129,6 +143,7 @@ impl FrameSnapshot {
             frame_transform: object.transform(),
             members,
             wires,
+            flow_targets,
             assets,
         })
     }
@@ -224,9 +239,14 @@ pub(crate) fn merge_snapshot_into(
         }
     }
 
-    // 2. Refresh matched members, append the ones the target is missing.
+    // 2. Refresh matched non-flow members first, then flows so flow targets can remap through `key_to_id`.
     let mut key_to_id: HashMap<String, ObjectId> = HashMap::with_capacity(snapshot.members.len());
-    for member in &snapshot.members {
+    let (non_flow_members, flow_members): (Vec<&FrameMember>, Vec<&FrameMember>) = snapshot
+        .members
+        .iter()
+        .partition(|m| !matches!(m.payload, Payload::Flow(_)));
+
+    for member in non_flow_members {
         let mut transform = member.transform;
         transform.translation.x += shift.x;
         transform.translation.y += shift.y;
@@ -270,6 +290,80 @@ pub(crate) fn merge_snapshot_into(
                     member.name.clone(),
                     member.key.clone(),
                     member.payload.clone(),
+                    transform,
+                    Some(frame_id),
+                ) {
+                    Ok(id) => id,
+                    Err(_) => continue,
+                };
+                if let Some(state) = document.snapshot(id) {
+                    if record {
+                        document.retain_payload(&state.payload);
+                    }
+                    deltas.push(ObjectDelta::Add { id, state });
+                }
+                key_to_id.insert(member.key.clone(), id);
+            }
+        }
+    }
+
+    for member in flow_members {
+        let mut transform = member.transform;
+        transform.translation.x += shift.x;
+        transform.translation.y += shift.y;
+        let remapped_payload = match &member.payload {
+            Payload::Flow(flow) => {
+                let mut next = flow.clone();
+                let (start_key, end_key) = snapshot
+                    .flow_targets
+                    .get(&member.key)
+                    .map(|(s, e)| (s.as_deref(), e.as_deref()))
+                    .unwrap_or((None, None));
+                next.start = remap_synced_flow_end(&next.start, start_key, shift, &key_to_id);
+                next.end = remap_synced_flow_end(&next.end, end_key, shift, &key_to_id);
+                Payload::Flow(next)
+            }
+            other => other.clone(),
+        };
+        match existing_by_key.get(&member.key).copied() {
+            Some(existing_id) => {
+                key_to_id.insert(member.key.clone(), existing_id);
+                if mode != FrameSyncMode::UpdateAll {
+                    continue;
+                }
+                let Some(state) = document.snapshot(existing_id) else {
+                    continue;
+                };
+                if state.payload != remapped_payload {
+                    if record {
+                        document.retain_payload(&state.payload);
+                        document.retain_payload(&remapped_payload);
+                    }
+                    if document.replace_payload(existing_id, remapped_payload.clone()) {
+                        deltas.push(ObjectDelta::Payload {
+                            id: existing_id,
+                            before: state.payload.clone(),
+                            after: remapped_payload,
+                        });
+                    } else if record {
+                        document.release_payload(&state.payload);
+                        document.release_payload(&remapped_payload);
+                    }
+                }
+                if state.transform != transform {
+                    document.set_transform(existing_id, transform);
+                    deltas.push(ObjectDelta::Transform {
+                        id: existing_id,
+                        before: state.transform,
+                        after: transform,
+                    });
+                }
+            }
+            None => {
+                let id = match document.insert_cloned_with_payload_keyed(
+                    member.name.clone(),
+                    member.key.clone(),
+                    remapped_payload,
                     transform,
                     Some(frame_id),
                 ) {
@@ -625,7 +719,11 @@ impl OneShot for MergeFrameFrom {
     }
 }
 
-/// Sets the parent of each object. A parent must be a frame, and a frame cannot be parented.
+/// Sets the parent of each object. A parent must be a Container/Frame or Group, and Containers cannot be parented.
+///
+/// Flows can be parented to a Container only when all of their attached target endpoints
+/// reside inside that Container after applying the batch. Any existing Flow whose target
+/// leaves its Container is automatically detached back to the document root.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetParents {
     pub changes: Vec<(ObjectId, Option<ObjectId>)>,
@@ -635,34 +733,75 @@ impl OneShot for SetParents {
     type Output = usize;
 
     fn poll(&self, document: &Document, _context: &Context) -> bool {
+        let overrides = parent_overrides(&self.changes);
         self.changes.iter().any(|(id, parent)| {
             document.object(*id).is_some()
                 && document.object(*id).and_then(|object| object.parent()) != *parent
-                && parent_is_allowed(document, *id, *parent)
+                && parent_is_allowed_with_overrides(document, *id, *parent, &overrides)
         })
     }
 
     fn execute(self, session: &mut Session) -> OpResult<usize> {
-        let mut deltas = Vec::new();
-        for (id, parent) in &self.changes {
-            if !parent_is_allowed(&session.document, *id, *parent) {
+        let overrides = parent_overrides(&self.changes);
+        let (non_flow, flow): (Vec<_>, Vec<_>) = self.changes.into_iter().partition(|(id, _)| {
+            !matches!(session.document.object_payload(*id), Some(Payload::Flow(_)))
+        });
+
+        for (id, parent) in non_flow.iter().chain(flow.iter()) {
+            if !parent_is_allowed_with_overrides(&session.document, *id, *parent, &overrides) {
                 return OpResult::Rejected(OpReject::PollFailed);
             }
-            let Some(before) = session.document.object(*id).map(|object| object.parent()) else {
+        }
+
+        let mut deltas = Vec::new();
+        for (id, parent) in non_flow.into_iter().chain(flow.into_iter()) {
+            let Some(before) = session.document.object(id).map(|object| object.parent()) else {
                 return OpResult::Rejected(OpReject::PollFailed);
             };
-            if before == *parent {
+            if before == parent {
                 continue;
             }
-            if session.document.set_parent(*id, *parent).is_err() {
+            if session.document.set_parent(id, parent).is_err() {
                 return OpResult::Rejected(OpReject::PollFailed);
             }
             deltas.push(ObjectDelta::Parent {
-                id: *id,
+                id,
                 before,
-                after: *parent,
+                after: parent,
             });
         }
+
+        // Auto-detach any Flow whose attached target no longer lives inside its Container.
+        let invalid_flows: Vec<(ObjectId, ObjectId)> = session
+            .document
+            .iter_objects()
+            .filter_map(|(id, obj)| {
+                let parent = obj.parent()?;
+                if !matches!(session.document.object_payload(id), Some(Payload::Flow(_))) {
+                    return None;
+                }
+                (!flow_can_belong_to_container(&session.document, id, parent))
+                    .then_some((id, parent))
+            })
+            .collect();
+        let mut auto_detach_deltas = Vec::new();
+        for (flow_id, before_parent) in invalid_flows {
+            if session.document.set_parent(flow_id, None).is_ok() {
+                auto_detach_deltas.push(ObjectDelta::Parent {
+                    id: flow_id,
+                    before: Some(before_parent),
+                    after: None,
+                });
+            }
+        }
+        // Place auto-detach deltas BEFORE the object reparent deltas so that:
+        // - Redo detaches the flow first, then moves the target out.
+        // - Undo (reverse order) restores the target first, then re-attaches the flow.
+        if !auto_detach_deltas.is_empty() {
+            auto_detach_deltas.extend(deltas);
+            deltas = auto_detach_deltas;
+        }
+
         let count = deltas.len();
         if count == 0 {
             return OpResult::Done(0);
@@ -672,9 +811,78 @@ impl OneShot for SetParents {
     }
 }
 
-fn parent_is_allowed(document: &Document, id: ObjectId, parent: Option<ObjectId>) -> bool {
+fn remap_synced_flow_end(
+    end: &FlowEnd,
+    target_key: Option<&str>,
+    shift: Vec2,
+    key_to_id: &HashMap<String, ObjectId>,
+) -> FlowEnd {
+    match end {
+        FlowEnd::Canvas(pt) => FlowEnd::Canvas(Vec2::new(pt.x + shift.x, pt.y + shift.y)),
+        FlowEnd::Object {
+            target,
+            anchor,
+            pointer,
+        } => {
+            let mapped = target_key
+                .and_then(|key| key_to_id.get(key).copied())
+                .unwrap_or(*target);
+            FlowEnd::Object {
+                target: mapped,
+                anchor: *anchor,
+                pointer: pointer.clone(),
+            }
+        }
+    }
+}
+
+fn parent_overrides(changes: &[(ObjectId, Option<ObjectId>)]) -> HashMap<ObjectId, Option<ObjectId>> {
+    changes.iter().copied().collect()
+}
+
+fn enclosing_frame_with_overrides(
+    document: &Document,
+    id: ObjectId,
+    overrides: &HashMap<ObjectId, Option<ObjectId>>,
+) -> Option<ObjectId> {
+    let mut current = overrides
+        .get(&id)
+        .copied()
+        .unwrap_or_else(|| document.object(id).and_then(|obj| obj.parent()));
+    for _ in 0..64 {
+        let parent = current?;
+        if is_frame(document, parent) {
+            return Some(parent);
+        }
+        current = overrides
+            .get(&parent)
+            .copied()
+            .unwrap_or_else(|| document.object(parent).and_then(|obj| obj.parent()));
+    }
+    let _ = enclosing_frame;
+    None
+}
+
+fn parent_is_allowed_with_overrides(
+    document: &Document,
+    id: ObjectId,
+    parent: Option<ObjectId>,
+    overrides: &HashMap<ObjectId, Option<ObjectId>>,
+) -> bool {
     if document.object(id).is_none() || is_frame(document, id) {
         return false;
+    }
+    if let Some(Payload::Flow(flow)) = document.object_payload(id) {
+        return match parent {
+            None => true,
+            Some(container_id) => {
+                is_frame(document, container_id)
+                    && flow.targets().all(|target| {
+                        enclosing_frame_with_overrides(document, target, overrides)
+                            == Some(container_id)
+                    })
+            }
+        };
     }
     match parent {
         Some(parent) => {
@@ -1004,6 +1212,161 @@ mod tests {
             package.object(written).unwrap().key(),
             snapshot.frame_key,
             "the frame keeps its own key and link"
+        );
+    }
+
+    #[test]
+    fn flow_batch_adopt_cross_reject_auto_detach_undo_and_snapshot_remap() {
+        use crate::data::{Flow, FlowAnchor, FlowEnd};
+        use crate::ops::AddFlow;
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(container) = session.exec(AddObject {
+            name: "Container".into(),
+            object: NewObject::Frame(Frame::new(400.0, 300.0)),
+            transform: place(0.0, 0.0),
+            parent: None,
+        }) else {
+            panic!("container");
+        };
+        let OpResult::Done(rect_a) = session.exec(AddObject {
+            name: "A".into(),
+            object: NewObject::Path(crate::data::VectorPath::rectangle(60.0, 40.0, 0.0)),
+            transform: place(20.0, 20.0),
+            parent: None,
+        }) else {
+            panic!("rect_a");
+        };
+        let OpResult::Done(rect_b) = session.exec(AddObject {
+            name: "B".into(),
+            object: NewObject::Path(crate::data::VectorPath::rectangle(60.0, 40.0, 0.0)),
+            transform: place(200.0, 20.0),
+            parent: None,
+        }) else {
+            panic!("rect_b");
+        };
+        let OpResult::Done(outside) = session.exec(AddObject {
+            name: "Outside".into(),
+            object: NewObject::Path(crate::data::VectorPath::rectangle(40.0, 40.0, 0.0)),
+            transform: place(600.0, 400.0),
+            parent: None,
+        }) else {
+            panic!("outside");
+        };
+        let OpResult::Done(internal_flow) = session.exec(AddFlow {
+            name: "Internal".into(),
+            flow: Flow::new(
+                FlowEnd::Object {
+                    target: rect_a,
+                    anchor: FlowAnchor::default(),
+                    pointer: None,
+                },
+                FlowEnd::Object {
+                    target: rect_b,
+                    anchor: FlowAnchor::default(),
+                    pointer: None,
+                },
+            ),
+        }) else {
+            panic!("internal_flow");
+        };
+        let OpResult::Done(cross_flow) = session.exec(AddFlow {
+            name: "Cross".into(),
+            flow: Flow::new(
+                FlowEnd::Object {
+                    target: rect_a,
+                    anchor: FlowAnchor::default(),
+                    pointer: None,
+                },
+                FlowEnd::Object {
+                    target: outside,
+                    anchor: FlowAnchor::default(),
+                    pointer: None,
+                },
+            ),
+        }) else {
+            panic!("cross_flow");
+        };
+
+        // Cross-boundary flow cannot be parented into container.
+        assert!(matches!(
+            session.exec(SetParents {
+                changes: vec![(cross_flow, Some(container))],
+            }),
+            OpResult::Rejected(_)
+        ));
+        assert_eq!(
+            session.document().object(cross_flow).unwrap().parent(),
+            None
+        );
+
+        // Batch-adopting A, B, and their internal flow succeeds even if listed in any order.
+        assert!(
+            session
+                .exec(SetParents {
+                    changes: vec![
+                        (internal_flow, Some(container)),
+                        (rect_a, Some(container)),
+                        (rect_b, Some(container)),
+                    ],
+                })
+                .is_done()
+        );
+        assert_eq!(
+            session.document().object(internal_flow).unwrap().parent(),
+            Some(container)
+        );
+
+        // Capture snapshot and append into a second document; internal flow endpoints remap.
+        let snapshot = FrameSnapshot::capture(session.document(), container).expect("capture");
+        let mut dest = Document::new();
+        let dest_container = append_frame_snapshot(&mut dest, &snapshot, Vec2::ZERO, None)
+            .expect("append container");
+        let dest_members = frame_members(&dest, dest_container);
+        assert_eq!(dest_members.len(), 3);
+        let dest_flow = dest_members
+            .iter()
+            .copied()
+            .find(|&id| matches!(dest.object_payload(id), Some(Payload::Flow(_))))
+            .expect("synced flow");
+        let dest_a = dest_members
+            .iter()
+            .copied()
+            .find(|&id| dest.object(id).unwrap().name() == "A")
+            .expect("synced A");
+        let dest_b = dest_members
+            .iter()
+            .copied()
+            .find(|&id| dest.object(id).unwrap().name() == "B")
+            .expect("synced B");
+        let Some(Payload::Flow(df)) = dest.object_payload(dest_flow) else {
+            panic!("expected flow");
+        };
+        assert_eq!(df.targets().collect::<Vec<_>>(), vec![dest_a, dest_b]);
+
+        // Moving rect_a out auto-detaches internal_flow in the same undo step.
+        assert!(
+            session
+                .exec(SetParents {
+                    changes: vec![(rect_a, None)],
+                })
+                .is_done()
+        );
+        assert_eq!(session.document().object(rect_a).unwrap().parent(), None);
+        assert_eq!(
+            session.document().object(internal_flow).unwrap().parent(),
+            None
+        );
+
+        // Undo restores both rect_a and internal_flow back inside container.
+        assert!(session.undo());
+        assert_eq!(
+            session.document().object(rect_a).unwrap().parent(),
+            Some(container)
+        );
+        assert_eq!(
+            session.document().object(internal_flow).unwrap().parent(),
+            Some(container)
         );
     }
 }

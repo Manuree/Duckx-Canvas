@@ -142,6 +142,8 @@ pub fn default_shortcuts() -> Vec<ShortcutEntry> {
             .description("Select entire grid in ASCII edit mode"),
         // File
         ShortcutEntry::new("File", "New Document", "Ctrl+N"),
+        ShortcutEntry::new("File", "New Window", "Ctrl+Shift+N")
+            .description("Open a new Duckx Canvas window"),
         ShortcutEntry::new("File", "Open Document", "Ctrl+O"),
         ShortcutEntry::new("File", "Save", "Ctrl+S"),
         ShortcutEntry::new("File", "Save As", "Ctrl+Shift+S"),

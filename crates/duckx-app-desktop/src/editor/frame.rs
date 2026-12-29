@@ -94,7 +94,7 @@ impl Editor {
                     .object(id)
                     .map(|object| object.name().trim().to_string())
                     .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| "Frame".to_string());
+                    .unwrap_or_else(|| "Container".to_string());
                 (id, name)
             })
             .collect();
@@ -283,7 +283,7 @@ impl Editor {
             } else {
                 let trimmed = object.name().trim();
                 let display_name = if trimmed.is_empty() {
-                    "Frame".to_string()
+                    "Container".to_string()
                 } else {
                     trimmed.to_string()
                 };
@@ -440,7 +440,7 @@ pub(crate) fn frame_name_edit_spec(
 
 fn next_frame_name(document: &duckx_core::Document) -> String {
     for n in 1..10_000 {
-        let name = format!("Frame {n}");
+        let name = format!("Container {n}");
         let taken = document
             .iter_objects()
             .any(|(_, object)| object.name() == name);
@@ -448,7 +448,7 @@ fn next_frame_name(document: &duckx_core::Document) -> String {
             return name;
         }
     }
-    format!("Frame {}", document.object_count() + 1)
+    format!("Container {}", document.object_count() + 1)
 }
 
 #[cfg(test)]

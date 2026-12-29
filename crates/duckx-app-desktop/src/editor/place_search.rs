@@ -220,8 +220,8 @@ const CANVAS_PLACEABLES: &[CanvasPlaceable] = &[
     },
     CanvasPlaceable {
         id: "frame",
-        label: "Frame",
-        icon: "frame",
+        label: "Container",
+        icon: "package",
         group: "Utility",
         coming_soon: false,
     },

@@ -143,8 +143,8 @@ fn command_catalog() -> Vec<CommandDoc> {
             ],
         },
         CommandDoc {
-            cmd: "add_frame",
-            summary: "Create a Frame container.",
+            cmd: "add_container",
+            summary: "Create a Container (alias `add_frame`; stored as a nested `containers/<slug>_<key>/` folder in `.duckx` v4).",
             required: &["name"],
             optional: &[
                 "x",
@@ -254,7 +254,7 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "set_parents",
-            summary: "Reparent objects to frames or root.",
+            summary: "Reparent objects to containers, groups, or root. Flows can be parented to a Container only when all attached targets reside inside it.",
             required: &["changes"],
             optional: &[],
         },
@@ -506,9 +506,9 @@ fn command_catalog() -> Vec<CommandDoc> {
         },
         CommandDoc {
             cmd: "stack_layout",
-            summary: "Arrange objects in a row or column with uniform gap, cross-axis align, and optional parent Frame fit.",
+            summary: "Arrange objects in a row or column with uniform gap, cross-axis align, and optional parent Container fit.",
             required: &["keys", "direction"],
-            optional: &["gap", "align", "padding", "frame_key", "fit_frame"],
+            optional: &["gap", "align", "padding", "container_key", "fit_container", "frame_key", "fit_frame"],
         },
         CommandDoc {
             cmd: "import_share_code",
@@ -844,7 +844,12 @@ pub(crate) fn cmd_schema(args: &[String]) -> Result<String, CliError> {
     }
 
     if let Some(cmd_name) = cmd {
-        let needle = cmd_name.trim();
+        let raw = cmd_name.trim();
+        let needle = if raw.eq_ignore_ascii_case("add_frame") {
+            "add_container"
+        } else {
+            raw
+        };
         let entry = command_catalog()
             .into_iter()
             .find(|doc| doc.cmd.eq_ignore_ascii_case(needle))

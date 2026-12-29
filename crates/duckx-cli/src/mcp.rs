@@ -1620,7 +1620,10 @@ impl McpServer {
     fn resolve_export_targets(&self, args: &Value) -> Result<Vec<ObjectId>, String> {
         let mut target_ids = Vec::new();
         let ref_sel = args.get("ref").and_then(Value::as_str);
-        let frame_sel = args.get("frame").and_then(Value::as_str);
+        let frame_sel = args
+            .get("container")
+            .or_else(|| args.get("frame"))
+            .and_then(Value::as_str);
         let keys = args.get("keys").and_then(Value::as_array);
         let selector_count =
             usize::from(ref_sel.is_some()) + usize::from(frame_sel.is_some()) + usize::from(keys.is_some());
@@ -1833,7 +1836,11 @@ impl McpServer {
         default_inline: bool,
     ) -> Result<(Value, Option<InlineImage>), String> {
         let ref_selector = args.get("ref").and_then(Value::as_str).map(String::from);
-        let frame_selector = args.get("frame").and_then(Value::as_str).map(String::from);
+        let frame_selector = args
+            .get("container")
+            .or_else(|| args.get("frame"))
+            .and_then(Value::as_str)
+            .map(String::from);
         let keys: Vec<String> = args
             .get("keys")
             .and_then(Value::as_array)
@@ -2923,7 +2930,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "exec",
-            "description": "Execute JSON command batch with $alias and ref selectors (`Parent/Child`, unique `Name`, `Name#key`); returns `aliases` (when bound), compact delta `observation`, and zero-token-when-clean `critique` (`strict: true` auto-rolls back lint warnings/errors; `text: true` returns raw text without JSON wrapper).\nKey cmds: add_frame, add_path, add_rect, add_ellipse, add_text, add_line, add_node (kind noise is a procedural image), add_object, patch_object, place_relative(key,anchor_key,relation,gap,align), stack_layout(keys,direction,gap,padding,frame_key,fit_frame), connect_by_keys. Bind with \"as\":\"a\", ref with \"$a\".",
+            "description": "Execute JSON command batch with $alias and ref selectors (`Parent/Child`, unique `Name`, `Name#key`); returns `aliases` (when bound), compact delta `observation`, and zero-token-when-clean `critique` (`strict: true` auto-rolls back lint warnings/errors; `text: true` returns raw text without JSON wrapper).\nKey cmds: add_container (alias add_frame), add_path, add_rect, add_ellipse, add_text, add_line, add_node (kind noise is a procedural image), add_object, patch_object, place_relative(key,anchor_key,relation,gap,align), stack_layout(keys,direction,gap,padding,container_key/frame_key,fit_container/fit_frame), connect_by_keys. Bind with \"as\":\"a\", ref with \"$a\".",
             "inputSchema": {
                 "type": "object",
                 "required": ["commands"],
@@ -2994,13 +3001,14 @@ fn tool_definitions() -> Vec<Value> {
     {
         tools.push(json!({
             "name": "export",
-            "description": "Render canvas, object `ref`, or Frame to PNG/JPG/WebP/BMP/TGA/QOI/TIFF/SVG file(s) and/or inline base64 image block. Internal flows whose endpoints both lie inside the exported subtree are included automatically. A Noise node in the document does not block this. Render the noise image with render_node.",
+            "description": "Render canvas, object `ref`, or Container (`container` / alias `frame`) to PNG/JPG/WebP/BMP/TGA/QOI/TIFF/SVG file(s) and/or inline base64 image block. Internal flows whose endpoints both lie inside the exported subtree are included automatically. A Noise node in the document does not block this. Render the noise image with render_node.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "out": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string" } },
                     "ref": { "type": "string" },
+                    "container": { "type": "string" },
                     "frame": { "type": "string" },
                     "keys": { "type": "array", "items": { "type": "string" } },
                     "scale": { "type": "number" },
@@ -3530,7 +3538,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|i| i["kind"].as_str() != Some("frame"))
+                .filter(|i| i["kind"].as_str() != Some("container"))
                 .all(|i| i.get("sockets").is_some())
         );
     }

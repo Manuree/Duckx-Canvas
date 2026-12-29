@@ -156,7 +156,7 @@ impl Editor {
                     files: true,
                     directories: false,
                     multiple: false,
-                    prompt: Some("Append frames from .duckx".into()),
+                    prompt: Some("Append containers from .duckx".into()),
                 })
             }) {
                 Ok(rx) => picker_outcome(rx.await),
@@ -257,7 +257,7 @@ impl Editor {
             .filter_map(|id| FrameSnapshot::capture(&package.document, *id))
             .collect();
         if snapshots.is_empty() {
-            self.show_toast(SnackbarKind::Warning, "No frames found", cx);
+            self.show_toast(SnackbarKind::Warning, "No containers found", cx);
             return;
         }
         self.frame_sync.pending_append = Some(PendingFrameAppend::new(path, snapshots));
@@ -348,7 +348,7 @@ impl Editor {
         self.show_toast(
             SnackbarKind::Info,
             format!(
-                "Appended {count} frame{}",
+                "Appended {count} container{}",
                 if count == 1 { "" } else { "s" }
             ),
             cx,
@@ -373,7 +373,7 @@ impl Editor {
         let epoch = self.frame_sync.epoch;
         let rx = self.show_dialog(
             DialogSpec::new("Update From")
-                .message("Update this frame from its source .duckx file?")
+                .message("Update this container from its source .duckx file?")
                 .level(DialogLevel::Info)
                 .button(DialogButton::primary("Update All"))
                 .button(DialogButton::secondary("New Objects"))
@@ -431,7 +431,7 @@ impl Editor {
                     files: true,
                     directories: false,
                     multiple: false,
-                    prompt: Some("Frame source .duckx".into()),
+                    prompt: Some("Container source .duckx".into()),
                 })
             }) {
                 Ok(rx) => picker_outcome(rx.await),
@@ -515,11 +515,11 @@ impl Editor {
                     }
                 };
                 let Some(source_id) = find_frame(&package.document, frame_key.as_deref()) else {
-                    this.show_toast(SnackbarKind::Warning, "No frames found", cx);
+                    this.show_toast(SnackbarKind::Warning, "No containers found", cx);
                     return;
                 };
                 let Some(snapshot) = FrameSnapshot::capture(&package.document, source_id) else {
-                    this.show_toast(SnackbarKind::Warning, "No frames found", cx);
+                    this.show_toast(SnackbarKind::Warning, "No containers found", cx);
                     return;
                 };
                 let source = Some(FrameSource {
@@ -538,7 +538,7 @@ impl Editor {
                 this.show_toast(
                     SnackbarKind::Info,
                     format!(
-                        "Frame updated ({count} change{})",
+                        "Container updated ({count} change{})",
                         if count == 1 { "" } else { "s" }
                     ),
                     cx,
@@ -566,7 +566,7 @@ impl Editor {
         let epoch = self.frame_sync.epoch;
         let rx = self.show_dialog(
             DialogSpec::new("Update To")
-                .message("Update the linked .duckx file from this frame?")
+                .message("Update the linked .duckx file from this container?")
                 .level(DialogLevel::Info)
                 .button(DialogButton::primary("Update All"))
                 .button(DialogButton::secondary("New Objects"))
@@ -624,7 +624,7 @@ impl Editor {
                     files: true,
                     directories: false,
                     multiple: false,
-                    prompt: Some("Write frame to .duckx".into()),
+                    prompt: Some("Write container to .duckx".into()),
                 })
             }) {
                 Ok(rx) => picker_outcome(rx.await),
@@ -732,7 +732,7 @@ impl Editor {
                             frame_key: local_key,
                         });
                         let _ = this.session.exec(SetFrameSource { frame_id, source });
-                        this.show_toast(SnackbarKind::Info, "Frame written", cx);
+                        this.show_toast(SnackbarKind::Info, "Container written", cx);
                     }
                     Err(err) => {
                         this.tasks.fail(task_id, err.clone());
@@ -769,7 +769,7 @@ impl Editor {
         let view = cx.entity();
 
         let select_all_label = if total == 1 {
-            "Select frame".to_string()
+            "Select container".to_string()
         } else {
             format!("Select all ({selected_count}/{total})")
         };
@@ -803,7 +803,7 @@ impl Editor {
             let checked = pending.selected.get(ix).copied().unwrap_or(false);
             let trimmed_name = snapshot.frame_name.trim();
             let title = if trimmed_name.is_empty() {
-                format!("Frame {}", ix + 1)
+                format!("Container {}", ix + 1)
             } else {
                 trimmed_name.to_string()
             };
@@ -851,7 +851,7 @@ impl Editor {
                         .theme(theme.clone())
                         .child(check)
                         .child(
-                            Icon::new("frame")
+                            Icon::new("package")
                                 .size(px(sizes.icon_small))
                                 .color(theme.text.secondary)
                                 .theme(theme.clone()),
@@ -912,8 +912,8 @@ impl Editor {
 
         let confirm_label = match selected_count {
             0 => "Append".to_string(),
-            1 => "Append 1 Frame".to_string(),
-            n => format!("Append {n} Frames"),
+            1 => "Append 1 Container".to_string(),
+            n => format!("Append {n} Containers"),
         };
         let confirm_btn = Button::new(confirm_label)
             .id("frame-append-confirm")
@@ -928,7 +928,7 @@ impl Editor {
                 }
             });
 
-        let modal = Modal::new("Append Frames")
+        let modal = Modal::new("Append Containers")
             .id("frame-append-modal")
             .icon("package-import")
             .subtitle(file_display_name(&pending.source_path))
@@ -970,6 +970,7 @@ mod tests {
             frame_transform: Transform2D::default(),
             members: Vec::new(),
             wires: Vec::new(),
+            flow_targets: std::collections::BTreeMap::new(),
             assets: Vec::new(),
         }
     }

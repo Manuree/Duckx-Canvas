@@ -187,13 +187,19 @@ impl Editor {
     ) {
         let sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.flush_autosave_now(window, cx);
                 return;
             }
+            let mut changed = this.chrome.reload_recent_documents();
+            this.check_for_newly_orphaned_recoveries(window, cx);
             if this.chrome.settings_open
                 && this.themes.settings_tab == gpui_duckx::SettingsTab::Addons
                 && !this.ai.models_plugins.builtin_updating
                 && this.refresh_addons_from_disk(cx)
             {
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
         });

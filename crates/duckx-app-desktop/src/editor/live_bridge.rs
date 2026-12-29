@@ -1926,13 +1926,13 @@ impl Editor {
                     0 => {
                         return LiveHandleResult::Ready(LiveResponse::err(
                             "not_found",
-                            format!("Frame `{sel}` not found"),
+                            format!("Container `{sel}` not found"),
                         ));
                     }
                     n => {
                         return LiveHandleResult::Ready(LiveResponse::err(
                             "usage",
-                            format!("Frame name `{sel}` is ambiguous ({n} matches); pass its key"),
+                            format!("Container name `{sel}` is ambiguous ({n} matches); pass its key"),
                         ));
                     }
                 }
@@ -2954,7 +2954,7 @@ mod tests {
                 highlight_bounds: Some(bounds),
                 object_id: Some(id),
                 is_created: true,
-                action_label: "Create Frame".into(),
+                action_label: "Create Container".into(),
                 batch_label: None,
                 gesture: DrawGesture::BoxDraft { bounds },
             }],

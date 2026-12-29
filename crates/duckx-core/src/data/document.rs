@@ -71,6 +71,8 @@ fn ensure_raster_extent(mut aabb: Aabb, min_extent: f32) -> Aabb {
 pub enum DocumentError {
     /// `parent` is not a live object.
     MissingParent(ObjectId),
+    /// `parent` cannot accept this child (for example a Flow with cross-boundary targets).
+    InvalidParent(ObjectId),
     /// The object id is stale or was never inserted.
     MissingObject(ObjectId),
     /// Parenting would create a cycle.
@@ -101,6 +103,9 @@ impl fmt::Display for DocumentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DocumentError::MissingParent(id) => write!(f, "missing parent {id:?}"),
+            DocumentError::InvalidParent(id) => {
+                write!(f, "parent {id:?} cannot accept this child")
+            }
             DocumentError::MissingObject(id) => write!(f, "missing object {id:?}"),
             DocumentError::ParentCycle(id) => write!(f, "parent cycle at {id:?}"),
             DocumentError::UnknownSocket => write!(f, "unknown socket"),
@@ -1507,10 +1512,18 @@ impl Document {
             return Err(DocumentError::MissingObject(id));
         }
         self.require_parent(parent)?;
-        if let Some(parent_id) = parent
-            && self.creates_cycle(id, parent_id)
-        {
-            return Err(DocumentError::ParentCycle(id));
+        if let Some(parent_id) = parent {
+            if matches!(self.object_payload(parent_id), Some(Payload::Flow(_))) {
+                return Err(DocumentError::InvalidParent(parent_id));
+            }
+            if matches!(self.object_payload(id), Some(Payload::Flow(_)))
+                && !crate::data::flow_can_belong_to_container(self, id, parent_id)
+            {
+                return Err(DocumentError::InvalidParent(parent_id));
+            }
+            if self.creates_cycle(id, parent_id) {
+                return Err(DocumentError::ParentCycle(id));
+            }
         }
         self.objects.get_mut(id).unwrap().set_parent(parent);
         Ok(())
@@ -1524,6 +1537,11 @@ impl Document {
         parent: Option<ObjectId>,
     ) -> Result<ObjectId, DocumentError> {
         self.require_parent(parent)?;
+        if let Some(parent_id) = parent
+            && matches!(self.object_payload(parent_id), Some(Payload::Flow(_)))
+        {
+            return Err(DocumentError::InvalidParent(parent_id));
+        }
         let payload_id = self.payloads.insert(payload);
         let z_index = self.alloc_z();
         let object = Object::new(name, parent, transform, z_index, payload_id);

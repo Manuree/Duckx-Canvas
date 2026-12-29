@@ -72,6 +72,11 @@ pub(crate) fn load_v3_recovered(
             && name != "objects/_index.json"
             && !name["objects/".len()..].contains('/')
     });
+    let container_manifests = collect_named(scanned, |name| {
+        name.starts_with("containers/")
+            && name.ends_with("/container.json")
+            && name["containers/".len()..].matches('/').count() == 1
+    });
     let objects_expected = manifest
         .as_ref()
         .is_some_and(|manifest| manifest.counts.objects > 0)
@@ -80,7 +85,7 @@ pub(crate) fn load_v3_recovered(
                 !String::from_utf8_lossy(bytes).contains(key)
             })
         });
-    if object_files.is_empty() && objects_expected {
+    if object_files.is_empty() && container_manifests.is_empty() && objects_expected {
         report.push(RecoveryIssue::new(
             "objects_missing",
             "No object files were found",
@@ -120,6 +125,210 @@ pub(crate) fn load_v3_recovered(
         }
     }
 
+    let mut wires = parse_wires(scanned, report, &mut recovery_raw);
+
+    // Load `.duckx` v4 nested container folders (`containers/<slug>_<key>/`).
+    let mut container_dirs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (path, bytes) in container_manifests {
+        if let Some(dir) = path.strip_suffix("/container.json") {
+            container_dirs.insert(dir.to_string(), bytes);
+        }
+    }
+    for (dir, manifest_bytes) in container_dirs {
+        let manifest_path = format!("{dir}/container.json");
+        let parsed = serde_json::from_slice::<serde_json::Value>(&manifest_bytes);
+        let (container_key, origin, is_local, declared_order) = match parsed {
+            Ok(mut value) => {
+                let is_local = value
+                    .get("coordinate_space")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|s| s == "local");
+                let declared_order: Vec<String> = value
+                    .get("order")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(map) = value.as_object_mut() {
+                    map.remove("coordinate_space");
+                    map.remove("order");
+                    if map.get("kind").and_then(|v| v.as_str()) == Some("container") {
+                        map.insert("kind".into(), serde_json::Value::String("frame".into()));
+                    }
+                }
+                let origin = value
+                    .get("transform")
+                    .and_then(|t| t.get("position"))
+                    .and_then(|p| p.as_array())
+                    .filter(|arr| arr.len() == 2)
+                    .map(|arr| {
+                        Vec2::new(
+                            arr[0].as_f64().unwrap_or(0.0) as f32,
+                            arr[1].as_f64().unwrap_or(0.0) as f32,
+                        )
+                    })
+                    .unwrap_or(Vec2::ZERO);
+                let key = flatten_v3_value(
+                    value,
+                    &manifest_path,
+                    &blobs_by_filename,
+                    &blobs_by_id,
+                    &mut records,
+                    &mut children_of,
+                    report,
+                    &mut recovery_raw,
+                );
+                (key, origin, is_local, declared_order)
+            }
+            Err(_) => {
+                let key = key_from_container_dir(&dir).unwrap_or_else(new_object_key);
+                stash_recovery(&mut recovery_raw, &manifest_path, &manifest_bytes);
+                report.push(
+                    RecoveryIssue::new(
+                        "object_unreadable",
+                        format!("Container file `{manifest_path}` cannot be read"),
+                    )
+                    .with_key(key.clone())
+                    .with_path(manifest_path.clone()),
+                );
+                insert_placeholder(
+                    &mut records,
+                    key.clone(),
+                    "Damaged container",
+                    "container",
+                    Some(crate::recovery::recovery_path_for(&manifest_path)),
+                    report,
+                );
+                (key, Vec2::ZERO, false, Vec::new())
+            }
+        };
+        if !declared_order.is_empty() {
+            children_of.insert(container_key.clone(), declared_order);
+        }
+
+        let obj_prefix = format!("{dir}/objects/");
+        let c_objects = collect_named(scanned, |name| {
+            name.starts_with(&obj_prefix)
+                && name.ends_with(".json")
+                && !name[obj_prefix.len()..].contains('/')
+        });
+        for (path, bytes) in c_objects {
+            match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(mut value) => {
+                    if is_local {
+                        shift_v3_json_value(&mut value, origin.x, origin.y);
+                    }
+                    let child_key = flatten_v3_value(
+                        value,
+                        &path,
+                        &blobs_by_filename,
+                        &blobs_by_id,
+                        &mut records,
+                        &mut children_of,
+                        report,
+                        &mut recovery_raw,
+                    );
+                    if let Some(rec) = records.get_mut(&child_key)
+                        && rec.parent.is_none()
+                    {
+                        rec.parent = Some(container_key.clone());
+                        rec.place_beside = false;
+                    }
+                }
+                Err(_) => {
+                    let key = key_from_object_path(&path).unwrap_or_else(new_object_key);
+                    stash_recovery(&mut recovery_raw, &path, &bytes);
+                    report.push(
+                        RecoveryIssue::new(
+                            "object_unreadable",
+                            format!("Object file `{path}` cannot be read"),
+                        )
+                        .with_key(key.clone())
+                        .with_path(path.clone()),
+                    );
+                    insert_placeholder(
+                        &mut records,
+                        key,
+                        "Damaged object",
+                        "unknown",
+                        Some(crate::recovery::recovery_path_for(&path)),
+                        report,
+                    );
+                }
+            }
+        }
+
+        let c_nodes_path = format!("{dir}/graph/nodes.json");
+        if let Some(node_bytes) = scanned.files.get(&c_nodes_path) {
+            match serde_json::from_slice::<Vec<serde_json::Value>>(node_bytes) {
+                Ok(items) => {
+                    let mut c_nodes = Vec::new();
+                    for item in items {
+                        match serde_json::from_value::<V3Node>(item) {
+                            Ok(mut node) => {
+                                if is_local {
+                                    node.position[0] += origin.x;
+                                    node.position[1] += origin.y;
+                                }
+                                if node.parent.is_none() {
+                                    node.parent = Some(container_key.clone());
+                                }
+                                c_nodes.push(node);
+                            }
+                            Err(_) => {
+                                report.push(
+                                    RecoveryIssue::new(
+                                        "node_unreadable",
+                                        format!("A node in `{c_nodes_path}` cannot be read"),
+                                    )
+                                    .with_path(c_nodes_path.clone()),
+                                );
+                            }
+                        }
+                    }
+                    ingest_nodes(
+                        c_nodes,
+                        &blobs_by_filename,
+                        &mut records,
+                        report,
+                        &mut recovery_raw,
+                        true,
+                    );
+                }
+                Err(_) => {
+                    stash_recovery(&mut recovery_raw, &c_nodes_path, node_bytes);
+                    report.push(
+                        RecoveryIssue::new(
+                            "nodes_unreadable",
+                            format!("`{c_nodes_path}` cannot be read"),
+                        )
+                        .with_path(c_nodes_path.clone()),
+                    );
+                }
+            }
+        }
+
+        let c_wires_path = format!("{dir}/graph/wires.json");
+        if let Some(wire_bytes) = scanned.files.get(&c_wires_path) {
+            match serde_json::from_slice::<Vec<V2Wire>>(wire_bytes) {
+                Ok(c_wires) => wires.extend(c_wires),
+                Err(_) => {
+                    stash_recovery(&mut recovery_raw, &c_wires_path, wire_bytes);
+                    report.push(
+                        RecoveryIssue::new(
+                            "wires_unreadable",
+                            format!("`{c_wires_path}` cannot be read"),
+                        )
+                        .with_path(c_wires_path.clone()),
+                    );
+                }
+            }
+        }
+    }
+
     let nodes = parse_nodes_v3(scanned, report, &mut recovery_raw, &mut records);
     ingest_nodes(
         nodes,
@@ -154,7 +363,6 @@ pub(crate) fn load_v3_recovered(
     }
 
     place_missing_order_placeholders(&canvas.order, &mut records, report);
-    let wires = parse_wires(scanned, report, &mut recovery_raw);
     place_missing_wire_placeholders(&wires, &mut records, report);
     place_loose_placeholders(&mut records);
     repair_parents(&mut records, report);
@@ -319,7 +527,7 @@ fn parse_v3_manifest(
             if manifest.format != FORMAT {
                 return Err(IoError::Invalid("unsupported format"));
             }
-            if manifest.version > 3 {
+            if manifest.version > 4 {
                 return Err(IoError::Invalid("unsupported version"));
             }
             Ok(Some(manifest))
@@ -1938,7 +2146,9 @@ fn repair_parents(records: &mut HashMap<String, Pending>, report: &mut RecoveryR
 
 fn parent_accepts(parent: Option<&Payload>, child: Option<&Payload>) -> bool {
     match (parent, child) {
-        (Some(Payload::Flow(_)), _) | (_, Some(Payload::Flow(_))) => false,
+        (Some(Payload::Flow(_)), _) => false,
+        (Some(Payload::Frame(_)), Some(Payload::Flow(_))) => true,
+        (_, Some(Payload::Flow(_))) => false,
         (Some(_), Some(_)) => true,
         _ => false,
     }
@@ -2045,6 +2255,28 @@ fn finish_load(
 
     resolve_pending_flows(&mut document, pending_flows, &key_to_obj, report);
     resolve_flows(&mut document, report);
+    // Validate that any Flow parented to a Container keeps all attached targets inside it.
+    let invalid_flow_parents: Vec<(ObjectId, String)> = document
+        .iter_objects()
+        .filter_map(|(id, obj)| {
+            let parent = obj.parent()?;
+            if !matches!(document.object_payload(id), Some(Payload::Flow(_))) {
+                return None;
+            }
+            (!crate::data::flow_can_belong_to_container(&document, id, parent))
+                .then(|| (id, obj.key().to_string()))
+        })
+        .collect();
+    for (flow_id, key) in invalid_flow_parents {
+        let _ = document.set_parent(flow_id, None);
+        report.push(
+            RecoveryIssue::new(
+                "parent_rejected",
+                format!("Flow `{key}` has targets outside its Container; it was moved to the top level"),
+            )
+            .with_key(key),
+        );
+    }
     connect_wires(&mut document, wires, &key_to_obj, report);
     report_persisted_placeholders(&document, report);
 
@@ -2484,10 +2716,60 @@ fn is_core_path(path: &str) -> bool {
         path,
         MANIFEST_PATH | CANVAS_PATH | OBJECTS_PATH | NODES_PATH | WIRES_PATH
     ) || path.starts_with("objects/")
+        || path.starts_with("containers/")
         || path.starts_with("assets/")
         || path.starts_with("cache/")
         || path.starts_with("graph/")
         || path.starts_with("recovery/")
+}
+
+fn key_from_container_dir(dir: &str) -> Option<String> {
+    let name = dir.rsplit('/').next()?;
+    let key = name.rsplit('_').next()?;
+    if key.starts_with('k') {
+        Some(key.to_string())
+    } else {
+        None
+    }
+}
+
+fn shift_v3_json_value(value: &mut serde_json::Value, dx: f32, dy: f32) {
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(pos) = map
+        .get_mut("transform")
+        .and_then(|t| t.as_object_mut())
+        .and_then(|t| t.get_mut("position"))
+        .and_then(|p| p.as_array_mut())
+        && pos.len() == 2
+        && let (Some(x), Some(y)) = (pos[0].as_f64(), pos[1].as_f64())
+    {
+        pos[0] = serde_json::json!(x + dx as f64);
+        pos[1] = serde_json::json!(y + dy as f64);
+    }
+    if map.get("kind").and_then(|v| v.as_str()) == Some("flow")
+        && let Some(data) = map.get_mut("data").and_then(|d| d.as_object_mut())
+    {
+        for end_key in ["start", "end"] {
+            if let Some(pt) = data
+                .get_mut(end_key)
+                .and_then(|v| v.as_object_mut())
+                .and_then(|m| m.get_mut("point"))
+                .and_then(|v| v.as_array_mut())
+                && pt.len() == 2
+                && let (Some(x), Some(y)) = (pt[0].as_f64(), pt[1].as_f64())
+            {
+                pt[0] = serde_json::json!(x + dx as f64);
+                pt[1] = serde_json::json!(y + dy as f64);
+            }
+        }
+    }
+    if let Some(children) = map.get_mut("children").and_then(|c| c.as_array_mut()) {
+        for child in children {
+            shift_v3_json_value(child, dx, dy);
+        }
+    }
 }
 
 fn key_from_object_path(path: &str) -> Option<String> {

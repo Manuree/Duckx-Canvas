@@ -369,7 +369,7 @@ pub enum LiveRequest {
     Export {
         #[serde(default)]
         ref_selector: Option<String>,
-        #[serde(default)]
+        #[serde(default, rename = "container", alias = "frame")]
         frame: Option<String>,
         #[serde(default)]
         keys: Vec<String>,
@@ -490,7 +490,7 @@ fn object_center_and_bounds(doc: &Document, key: &str) -> Option<(String, Vec2, 
 
 fn kind_display_name(kind: &str) -> String {
     match kind {
-        "frame" => "Frame".to_string(),
+        "container" | "frame" => "Container".to_string(),
         "text" => "Text".to_string(),
         "path" | "rect" | "rectangle" => "Shape".to_string(),
         "ellipse" => "Ellipse".to_string(),
@@ -522,7 +522,7 @@ fn command_create_label(cmd: &Command) -> String {
         Command::AddLine { .. } => "Create Line".to_string(),
         Command::AddFlow { .. } => "Connect Flow".to_string(),
         Command::AddText { .. } => "Create Text".to_string(),
-        Command::AddFrame { .. } => "Create Frame".to_string(),
+        Command::AddFrame { .. } => "Create Container".to_string(),
         Command::AddNode { kind, .. } => format!("Add {kind}"),
         Command::AddCustomNode { .. } => "Add Custom Node".to_string(),
         Command::AddImage { .. } => "Place Image".to_string(),
@@ -871,7 +871,7 @@ mod tests {
         let steps = extract_derived_cursor_steps(session.document(), &cmds, &results);
         assert_eq!(steps.len(), 2);
         assert!(steps[0].is_created);
-        assert_eq!(steps[0].action_label, "Create Frame");
+        assert_eq!(steps[0].action_label, "Create Container");
         assert!((steps[0].target_world.x - 200.0).abs() < 1.0);
         assert!((steps[0].target_world.y - 110.0).abs() < 1.0);
         assert!(steps[1].is_created);

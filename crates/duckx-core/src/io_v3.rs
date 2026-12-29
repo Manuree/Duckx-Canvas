@@ -19,8 +19,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::data::{
-    Document, ImageInputSource, NodeKind, NodeParams, Payload, SocketKey, is_clip_group, is_frame,
-    is_group,
+    Document, ImageInputSource, NodeKind, NodeParams, Payload, SocketKey, enclosing_frame,
+    is_clip_group, is_frame, is_group,
 };
 use crate::io::{
     DocumentMeta, FilePayload, IoError, SaveOptions, SavedView, file_payload_into_payload,
@@ -33,7 +33,7 @@ use crate::io_v2::{
 use crate::math::{Transform2D, Vec2};
 use crate::{AssetId, ObjectId, content_digest};
 
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
 const MAX_SLUG_CHARS: usize = 80;
 const SHA256_16_LEN: usize = 16;
 
@@ -140,11 +140,44 @@ fn is_approx_one(value: &f32) -> bool {
     (*value - 1.0).abs() <= 1.0e-4
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct V4Container {
+    pub(crate) kind: String,
+    pub(crate) name: String,
+    pub(crate) key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) original_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) z: Option<i32>,
+    pub(crate) transform: V2Transform,
+    #[serde(default = "default_coordinate_space")]
+    pub(crate) coordinate_space: String,
+    pub(crate) data: serde_json::Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) meta: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) order: Vec<String>,
+}
+
+fn default_coordinate_space() -> String {
+    "local".to_string()
+}
+
+#[derive(Debug)]
+pub(crate) struct V4ContainerFolder {
+    pub(crate) dir: String,
+    pub(crate) manifest: V4Container,
+    pub(crate) objects: Vec<(String, V3Object)>,
+    pub(crate) nodes: Vec<V3Node>,
+    pub(crate) wires: Vec<V2Wire>,
+}
+
 #[derive(Debug)]
 pub(crate) struct V3SnapshotData {
     pub(crate) manifest: V3Manifest,
     pub(crate) canvas: V2Canvas,
     pub(crate) objects: Vec<(String, V3Object)>,
+    pub(crate) containers: Vec<V4ContainerFolder>,
     pub(crate) nodes: Vec<V3Node>,
     pub(crate) wires: Vec<V2Wire>,
     pub(crate) assets: Vec<(String, Arc<[u8]>)>,
@@ -471,7 +504,7 @@ fn stacking_order(
 }
 
 fn is_pack_container(document: &Document, id: ObjectId) -> bool {
-    is_group(document, id) || is_frame(document, id)
+    is_group(document, id)
 }
 
 fn packed_under_container(document: &Document, id: ObjectId) -> bool {
@@ -480,8 +513,11 @@ fn packed_under_container(document: &Document, id: ObjectId) -> bool {
         let Some(parent) = current else {
             return false;
         };
-        if is_pack_container(document, parent) {
+        if is_group(document, parent) {
             return true;
+        }
+        if is_frame(document, parent) {
+            return false;
         }
         current = document.object(parent).and_then(|object| object.parent());
     }
@@ -826,21 +862,106 @@ fn serialize_object(
     })
 }
 
+fn shift_v3_object(obj: &mut V3Object, dx: f32, dy: f32) {
+    obj.transform.position[0] += dx;
+    obj.transform.position[1] += dy;
+    if obj.kind == "flow"
+        && let Some(map) = obj.data.as_object_mut()
+    {
+        for end_key in ["start", "end"] {
+            if let Some(pt) = map
+                .get_mut(end_key)
+                .and_then(|v| v.as_object_mut())
+                .and_then(|m| m.get_mut("point"))
+                .and_then(|v| v.as_array_mut())
+                && pt.len() == 2
+                && let (Some(x), Some(y)) = (pt[0].as_f64(), pt[1].as_f64())
+            {
+                pt[0] = serde_json::json!(x + dx as f64);
+                pt[1] = serde_json::json!(y + dy as f64);
+            }
+        }
+    }
+    for child in &mut obj.children {
+        shift_v3_object(child, dx, dy);
+    }
+}
+
 pub(crate) fn build_v3_snapshot(document: &Document, options: SaveOptions) -> V3SnapshotData {
     let catalog = catalog_assets(document);
     let ordered_ids = document.stack_order();
 
     let mut objects = Vec::new();
+    let mut containers: Vec<V4ContainerFolder> = Vec::new();
+    let mut container_folder_idx: HashMap<ObjectId, usize> = HashMap::new();
     let mut nodes = Vec::new();
     let mut top_level_order = Vec::new();
+
+    // First create folder entries for every top-level Container (Payload::Frame).
+    for &id in &ordered_ids {
+        if !is_frame(document, id) {
+            continue;
+        }
+        let Some(object) = document.object(id) else {
+            continue;
+        };
+        let Some(mut serialized) = serialize_object(document, id, &catalog.filenames, false) else {
+            continue;
+        };
+        let slug = sanitize_slug(&serialized.name);
+        let dir = format!("containers/{slug}_{}", serialized.key);
+        serialized.kind = "container".to_string();
+        let origin = serialized.transform.position;
+        let child_order: Vec<String> = {
+            let mut kids: Vec<(i32, ObjectId, String)> = document
+                .children(id)
+                .into_iter()
+                .filter_map(|cid| {
+                    let co = document.object(cid)?;
+                    Some((co.z_index(), cid, co.key().to_string()))
+                })
+                .collect();
+            kids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.index().cmp(&b.1.index())));
+            kids.into_iter().map(|(_, _, k)| k).collect()
+        };
+        let folder = V4ContainerFolder {
+            dir,
+            manifest: V4Container {
+                kind: serialized.kind,
+                name: serialized.name,
+                key: serialized.key,
+                original_name: serialized.original_name,
+                z: serialized.z,
+                transform: V2Transform {
+                    position: origin,
+                    ..serialized.transform
+                },
+                coordinate_space: "local".to_string(),
+                data: serialized.data,
+                meta: serialized.meta,
+                order: child_order,
+            },
+            objects: Vec::new(),
+            nodes: Vec::new(),
+            wires: Vec::new(),
+        };
+        let idx = containers.len();
+        containers.push(folder);
+        container_folder_idx.insert(id, idx);
+        top_level_order.push(object.key().to_string());
+    }
 
     for &id in &ordered_ids {
         let Some(object) = document.object(id) else {
             continue;
         };
+        if is_frame(document, id) {
+            continue;
+        }
         let Some(payload) = document.payload(object.payload()) else {
             continue;
         };
+        let enc_container = enclosing_frame(document, id);
         match payload {
             Payload::Node(node) => {
                 let (kind, collapsed, mut params, output) = node_to_serde_parts(&node);
@@ -855,52 +976,92 @@ pub(crate) fn build_v3_snapshot(document: &Document, options: SaveOptions) -> V3
                 } else {
                     None
                 };
-                nodes.push(V3Node {
-                    kind,
-                    name: object.name().to_string(),
-                    key: object.key().to_string(),
-                    original_name: object.original_name().to_string(),
-                    parent,
-                    z: Some(object.z_index()),
-                    position: [
-                        object.transform().translation.x,
-                        object.transform().translation.y,
-                    ],
-                    collapsed,
-                    width: node.width_locked.then_some(node.width),
-                    height: node.height_locked.then_some(node.height),
-                    content_scale: node.content_scale,
-                    width_locked: node.width_locked,
-                    height_locked: node.height_locked,
-                    frame_locked: node.height_locked,
-                    params,
-                    output,
-                    preview_cache,
-                    meta: object.meta().clone(),
-                });
-                // Top-level nodes share canvas.order with top-level objects.
-                // Node Group members stay in nodes.json, structured by z.
-                if object.parent().is_none() {
-                    top_level_order.push(object.key().to_string());
+                let mut pos = [
+                    object.transform().translation.x,
+                    object.transform().translation.y,
+                ];
+                if let Some(cid) = enc_container
+                    && let Some(&idx) = container_folder_idx.get(&cid)
+                {
+                    let origin = containers[idx].manifest.transform.position;
+                    pos[0] -= origin[0];
+                    pos[1] -= origin[1];
+                    containers[idx].nodes.push(V3Node {
+                        kind,
+                        name: object.name().to_string(),
+                        key: object.key().to_string(),
+                        original_name: object.original_name().to_string(),
+                        parent,
+                        z: Some(object.z_index()),
+                        position: pos,
+                        collapsed,
+                        width: node.width_locked.then_some(node.width),
+                        height: node.height_locked.then_some(node.height),
+                        content_scale: node.content_scale,
+                        width_locked: node.width_locked,
+                        height_locked: node.height_locked,
+                        frame_locked: node.height_locked,
+                        params,
+                        output,
+                        preview_cache,
+                        meta: object.meta().clone(),
+                    });
+                } else {
+                    nodes.push(V3Node {
+                        kind,
+                        name: object.name().to_string(),
+                        key: object.key().to_string(),
+                        original_name: object.original_name().to_string(),
+                        parent,
+                        z: Some(object.z_index()),
+                        position: pos,
+                        collapsed,
+                        width: node.width_locked.then_some(node.width),
+                        height: node.height_locked.then_some(node.height),
+                        content_scale: node.content_scale,
+                        width_locked: node.width_locked,
+                        height_locked: node.height_locked,
+                        frame_locked: node.height_locked,
+                        params,
+                        output,
+                        preview_cache,
+                        meta: object.meta().clone(),
+                    });
+                    if object.parent().is_none() {
+                        top_level_order.push(object.key().to_string());
+                    }
                 }
             }
             _ => {
                 if packed_under_container(document, id) {
                     continue;
                 }
-                if let Some(serialized) = serialize_object(document, id, &catalog.filenames, true) {
+                if let Some(mut serialized) =
+                    serialize_object(document, id, &catalog.filenames, true)
+                {
                     let slug_src =
                         object_slug_source(&serialized.kind, &serialized.name, &serialized.data);
                     let slug = sanitize_slug(slug_src);
                     let path = object_filename(&serialized.kind, &slug, &serialized.key);
-                    objects.push((path, serialized));
-                    top_level_order.push(object.key().to_string());
+                    if let Some(cid) = enc_container
+                        && let Some(&idx) = container_folder_idx.get(&cid)
+                    {
+                        let origin = containers[idx].manifest.transform.position;
+                        shift_v3_object(&mut serialized, -origin[0], -origin[1]);
+                        containers[idx].objects.push((path, serialized));
+                    } else {
+                        objects.push((path, serialized));
+                        top_level_order.push(object.key().to_string());
+                    }
                 }
             }
         }
     }
 
     nodes.sort_by_key(|node| node.z.unwrap_or(0));
+    for folder in &mut containers {
+        folder.nodes.sort_by_key(|node| node.z.unwrap_or(0));
+    }
 
     let mut raw_conns: Vec<_> = document.iter_connections().collect();
     raw_conns.sort_by_key(|(cid, _)| (cid.index(), cid.generation()));
@@ -916,12 +1077,22 @@ pub(crate) fn build_v3_snapshot(document: &Document, options: SaveOptions) -> V3
         let Some(to_key) = document.object(conn.to_object).map(|o| o.key().to_string()) else {
             continue;
         };
-        wires.push(V2Wire {
+        let wire = V2Wire {
             id: format!("w{next_wire}"),
             from: format!("{from_key}.{}", conn.from_socket.as_str()),
             to: format!("{to_key}.{}", conn.to_socket.as_str()),
-        });
+        };
         next_wire += 1;
+        let from_c = enclosing_frame(document, conn.from_object);
+        let to_c = enclosing_frame(document, conn.to_object);
+        if let (Some(c1), Some(c2)) = (from_c, to_c)
+            && c1 == c2
+            && let Some(&idx) = container_folder_idx.get(&c1)
+        {
+            containers[idx].wires.push(wire);
+        } else {
+            wires.push(wire);
+        }
     }
 
     let view = options.view.filter(|v| {
@@ -935,7 +1106,13 @@ pub(crate) fn build_v3_snapshot(document: &Document, options: SaveOptions) -> V3
         .filter_map(|id| document.object(id).map(|o| o.key().to_string()))
         .collect();
 
-    let object_count = count_objects(&objects);
+    let object_count = count_objects(&objects)
+        + containers
+            .iter()
+            .map(|c| 1 + count_objects(&c.objects))
+            .sum::<usize>();
+    let node_count = nodes.len() + containers.iter().map(|c| c.nodes.len()).sum::<usize>();
+    let wire_count = wires.len() + containers.iter().map(|c| c.wires.len()).sum::<usize>();
     let saved_at = Local::now().to_rfc3339();
     let manifest = V3Manifest {
         format: FORMAT.to_string(),
@@ -945,8 +1122,8 @@ pub(crate) fn build_v3_snapshot(document: &Document, options: SaveOptions) -> V3
         saved_at,
         counts: V3Counts {
             objects: object_count,
-            nodes: nodes.len(),
-            wires: wires.len(),
+            nodes: node_count,
+            wires: wire_count,
             assets: catalog.assets.len(),
             cache: catalog.cache.len(),
         },
@@ -970,6 +1147,7 @@ pub(crate) fn build_v3_snapshot(document: &Document, options: SaveOptions) -> V3
         manifest,
         canvas,
         objects,
+        containers,
         nodes,
         wires,
         assets: catalog.assets,
@@ -1014,6 +1192,30 @@ pub(crate) fn write_v3_to<W: Write + std::io::Seek>(
         ];
         for (path, object) in &snapshot.objects {
             entries.push((path.clone(), serde_json::to_vec_pretty(object)?));
+        }
+        for container in &snapshot.containers {
+            entries.push((
+                format!("{}/container.json", container.dir),
+                serde_json::to_vec_pretty(&container.manifest)?,
+            ));
+            for (path, object) in &container.objects {
+                entries.push((
+                    format!("{}/{path}", container.dir),
+                    serde_json::to_vec_pretty(object)?,
+                ));
+            }
+            if !container.nodes.is_empty() {
+                entries.push((
+                    format!("{}/graph/nodes.json", container.dir),
+                    serde_json::to_vec_pretty(&container.nodes)?,
+                ));
+            }
+            if !container.wires.is_empty() {
+                entries.push((
+                    format!("{}/graph/wires.json", container.dir),
+                    serde_json::to_vec_pretty(&container.wires)?,
+                ));
+            }
         }
         entries
     };

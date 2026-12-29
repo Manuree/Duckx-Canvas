@@ -145,10 +145,13 @@ pub struct DocumentViewState<'a> {
     pub editing_todo_task_detail: Option<(ObjectId, u64)>,
     pub dragging_todo_task: Option<(ObjectId, u64)>,
     pub hovered_palette_swatch: Option<(ObjectId, u64)>,
+    pub hovered_palette_swatch_label: Option<(ObjectId, u64)>,
     pub hovered_palette_add: Option<ObjectId>,
     pub copied_palette_swatch: Option<(ObjectId, u64)>,
     pub editing_palette_title: Option<ObjectId>,
     pub editing_palette_swatch_name: Option<(ObjectId, u64)>,
+    pub reorder_palette_id: Option<ObjectId>,
+    pub dragging_palette_swatch: Option<(ObjectId, u64)>,
     pub editing_scheduled_title: Option<ObjectId>,
     pub editing_scheduled_task_name: Option<(ObjectId, u64)>,
     pub editing_scheduled_bar_name: Option<(ObjectId, u64, u64)>,
@@ -196,10 +199,13 @@ impl Default for DocumentViewState<'_> {
             editing_todo_task_detail: None,
             dragging_todo_task: None,
             hovered_palette_swatch: None,
+            hovered_palette_swatch_label: None,
             hovered_palette_add: None,
             copied_palette_swatch: None,
             editing_palette_title: None,
             editing_palette_swatch_name: None,
+            reorder_palette_id: None,
+            dragging_palette_swatch: None,
             editing_scheduled_title: None,
             editing_scheduled_task_name: None,
             editing_scheduled_bar_name: None,
@@ -1395,11 +1401,17 @@ pub fn project_with_documents(
                 let hovered_swatch_id = docs
                     .hovered_palette_swatch
                     .and_then(|(oid, sid)| (oid == id).then_some(sid));
+                let hovered_swatch_label_id = docs
+                    .hovered_palette_swatch_label
+                    .and_then(|(oid, sid)| (oid == id).then_some(sid));
                 let copied_swatch_id = docs
                     .copied_palette_swatch
                     .and_then(|(oid, sid)| (oid == id).then_some(sid));
                 let editing_swatch_name = docs
                     .editing_palette_swatch_name
+                    .and_then(|(oid, sid)| (oid == id).then_some(sid));
+                let dragging_swatch_id = docs
+                    .dragging_palette_swatch
                     .and_then(|(oid, sid)| (oid == id).then_some(sid));
                 Some(CanvasColorPalette {
                     title: SharedString::from(pal.title.as_ref()),
@@ -1414,11 +1426,14 @@ pub fn project_with_documents(
                     title_font_size: pal.title_font_size,
                     label_font_size: pal.label_font_size,
                     hovered_swatch_id,
+                    hovered_swatch_label_id,
                     copied_swatch_id,
                     editing_title: docs.editing_palette_title == Some(id),
                     editing_swatch_name,
                     selected: session.selection().contains(id),
                     hovered_add_button: docs.hovered_palette_add == Some(id),
+                    reorder_mode: docs.reorder_palette_id == Some(id),
+                    dragging_swatch_id,
                 })
             }
             _ => None,
@@ -2611,11 +2626,14 @@ pub fn color_palette_layout_for(
         title_font_size: pal.title_font_size,
         label_font_size: pal.label_font_size,
         hovered_swatch_id: None,
+        hovered_swatch_label_id: None,
         copied_swatch_id: None,
         editing_title: false,
         editing_swatch_name: None,
         selected: false,
         hovered_add_button: false,
+        reorder_mode: false,
+        dragging_swatch_id: None,
     };
     Some(ColorPaletteLayout::compute(
         f32::from(bounds.origin.x),
@@ -2635,24 +2653,6 @@ pub fn color_palette_title_paint(pal: &ColorPalette, zoom: f32, color: Color) ->
         line_height: px((pal.title_font_size * 1.25 * zoom).max(1.0)),
         color: gpui_duckx::to_hsla(color),
         weight: 600.0,
-        italic: false,
-        strikethrough: false,
-        align: gpui::TextAlign::Left,
-        padding_x: px(0.0),
-        padding_y: px(0.0),
-        spans: Vec::new(),
-    }
-}
-
-/// Screen-space typography for inline editing a [`ColorPalette`] swatch name.
-pub fn color_palette_swatch_label_paint(pal: &ColorPalette, zoom: f32, color: Color) -> TextPaint {
-    let zoom = zoom.max(0.05);
-    TextPaint {
-        font_family: SharedString::from(UI_FONT_FAMILY),
-        font_size: px((pal.label_font_size * zoom).max(1.0)),
-        line_height: px((pal.label_font_size * 1.25 * zoom).max(1.0)),
-        color: gpui_duckx::to_hsla(color),
-        weight: 500.0,
         italic: false,
         strikethrough: false,
         align: gpui::TextAlign::Left,

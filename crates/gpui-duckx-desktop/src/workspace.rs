@@ -154,6 +154,7 @@ pub struct CanvasWorkspace {
     on_tool: Option<RcTool>,
     on_bookmark_select: Option<RcTool>,
     on_open_recent: Option<RcTool>,
+    on_open_recent_in_new_window: Option<RcTool>,
     on_pointer_down: Option<RcPointer>,
     on_pointer_move: Option<RcPointer>,
     on_pointer_up: Option<RcPointer>,
@@ -186,7 +187,10 @@ pub struct CanvasWorkspace {
     on_undo: Option<RcAction>,
     on_redo: Option<RcAction>,
     on_new: Option<RcAction>,
+    on_new_window: Option<RcAction>,
     on_open: Option<RcAction>,
+    on_open_recovery: Option<RcAction>,
+    recovery_count: usize,
     on_save: Option<RcAction>,
     on_save_as: Option<RcAction>,
     on_settings: Option<RcAction>,
@@ -222,6 +226,7 @@ enum PageCommand {
     Undo,
     Redo,
     New,
+    NewWindow,
     Open,
     Save,
     SaveAs,
@@ -405,6 +410,7 @@ impl CanvasWorkspace {
             on_tool: None,
             on_bookmark_select: None,
             on_open_recent: None,
+            on_open_recent_in_new_window: None,
             on_pointer_down: None,
             on_pointer_move: None,
             on_pointer_up: None,
@@ -435,7 +441,10 @@ impl CanvasWorkspace {
             on_undo: None,
             on_redo: None,
             on_new: None,
+            on_new_window: None,
             on_open: None,
+            on_open_recovery: None,
+            recovery_count: 0,
             on_save: None,
             on_save_as: None,
             on_settings: None,
@@ -582,6 +591,14 @@ impl CanvasWorkspace {
         cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_open_recent = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    pub fn on_open_recent_in_new_window(
+        mut self,
+        cb: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_open_recent_in_new_window = Some(std::rc::Rc::new(cb));
         self
     }
 
@@ -791,8 +808,23 @@ impl CanvasWorkspace {
         self
     }
 
+    pub fn on_new_window(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_new_window = Some(std::rc::Rc::new(cb));
+        self
+    }
+
     pub fn on_open(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_open = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    pub fn on_open_recovery(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_open_recovery = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    pub fn recovery_count(mut self, count: usize) -> Self {
+        self.recovery_count = count;
         self
     }
 
@@ -931,6 +963,8 @@ impl RenderOnce for CanvasWorkspace {
         let title_pill_left = window.use_state::<Option<f32>>(cx, |_, _| None);
         let actions_right = window.use_state::<Option<f32>>(cx, |_, _| None);
         let recent_overflow_open = window.use_state(cx, |_, _| false);
+        let new_menu_open = window.use_state(cx, |_, _| false);
+        let open_menu_open = window.use_state(cx, |_, _| false);
         let save_menu_open = window.use_state(cx, |_, _| false);
         let title_pill_left_val = *title_pill_left.read(cx);
         let actions_right_val = *actions_right.read(cx);
@@ -1035,7 +1069,12 @@ impl RenderOnce for CanvasWorkspace {
                 file_drawer,
                 actions_right,
                 self.on_new.clone(),
+                self.on_new_window.clone(),
+                new_menu_open,
                 self.on_open.clone(),
+                self.on_open_recovery.clone(),
+                self.recovery_count,
+                open_menu_open,
                 self.on_save.clone(),
                 self.on_save_as.clone(),
                 save_menu_open,
@@ -1046,6 +1085,7 @@ impl RenderOnce for CanvasWorkspace {
                 strip_gap,
                 recent_overflow_open,
                 self.on_open_recent.clone(),
+                self.on_open_recent_in_new_window.clone(),
                 px(dock_w + layout::CHROME_GAP),
                 theme.clone(),
                 density,
@@ -1286,6 +1326,7 @@ impl RenderOnce for CanvasWorkspace {
             let on_undo = self.on_undo.clone();
             let on_redo = self.on_redo.clone();
             let on_new = self.on_new.clone();
+            let on_new_window = self.on_new_window.clone();
             let on_open = self.on_open.clone();
             let on_save = self.on_save.clone();
             let on_save_as = self.on_save_as.clone();
@@ -1454,6 +1495,7 @@ impl RenderOnce for CanvasWorkspace {
                         PageCommand::Undo => fire(&on_undo, window, cx),
                         PageCommand::Redo => fire(&on_redo, window, cx),
                         PageCommand::New => fire(&on_new, window, cx),
+                        PageCommand::NewWindow => fire(&on_new_window, window, cx),
                         PageCommand::Open => fire(&on_open, window, cx),
                         PageCommand::Save => fire(&on_save, window, cx),
                         PageCommand::SaveAs => fire(&on_save_as, window, cx),
@@ -1736,7 +1778,12 @@ fn title_bar_leading(
     drawer: Entity<bool>,
     actions_right: Entity<Option<f32>>,
     on_new: Option<RcAction>,
+    on_new_window: Option<RcAction>,
+    new_menu_open: Entity<bool>,
     on_open: Option<RcAction>,
+    on_open_recovery: Option<RcAction>,
+    recovery_count: usize,
+    open_menu_open: Entity<bool>,
     on_save: Option<RcAction>,
     on_save_as: Option<RcAction>,
     save_menu_open: Entity<bool>,
@@ -1747,6 +1794,7 @@ fn title_bar_leading(
     strip_gap: f32,
     recent_overflow_open: Entity<bool>,
     on_open_recent: Option<RcTool>,
+    on_open_recent_in_new_window: Option<RcTool>,
     dock_offset: Pixels,
     theme: Theme,
     density: Density,
@@ -1768,28 +1816,171 @@ fn title_bar_leading(
         cx,
     );
     if drawer_presence.is_visible() {
-        let mut new_btn = Button::icon_square("file")
-            .id("canvas-new")
-            .small()
-            .icon_variant(IconVariant::Filled)
-            .tooltip("New File")
-            .tooltip_shortcut("Ctrl+N")
-            .theme(theme.clone())
-            .density(density);
-        if let Some(cb) = on_new {
-            new_btn = new_btn.on_click(move |w, cx| cb(w, cx));
-        }
-        let mut open_btn = Button::icon_square("folder")
-            .id("canvas-open")
-            .small()
-            .icon_variant(IconVariant::Filled)
-            .tooltip("Open")
-            .tooltip_shortcut("Ctrl+O")
-            .theme(theme.clone())
-            .density(density);
-        if let Some(cb) = on_open {
-            open_btn = open_btn.on_click(move |w, cx| cb(w, cx));
-        }
+        let new_control: AnyElement = if on_new_window.is_some() {
+            let new_is_open = *new_menu_open.read(cx);
+            let mut new_btn = Button::icon_square("file")
+                .id("canvas-new")
+                .small()
+                .icon_variant(IconVariant::Filled)
+                .theme(theme.clone())
+                .density(density);
+            if !new_is_open {
+                new_btn = new_btn.tooltip("New").tooltip_shortcut("Ctrl+N");
+            }
+            {
+                let toggle = new_menu_open.clone();
+                let other_open = open_menu_open.clone();
+                let other = save_menu_open.clone();
+                new_btn = new_btn.on_click(move |_, cx| {
+                    other_open.update(cx, |open, _| *open = false);
+                    other.update(cx, |open, _| *open = false);
+                    toggle.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    });
+                });
+            }
+            let new_items = vec![
+                SubmenuItem::Action(
+                    SubmenuAction::new("new-file", "New File")
+                        .icon("file")
+                        .shortcut("Ctrl+N"),
+                ),
+                SubmenuItem::Action(
+                    SubmenuAction::new("new-window", "New Window")
+                        .icon("app-window")
+                        .shortcut("Ctrl+Shift+N"),
+                ),
+            ];
+            let close_on_select = new_menu_open.clone();
+            let close_on_dismiss = new_menu_open.clone();
+            Submenu::new("canvas-new-menu", new_items)
+                .trigger(new_btn)
+                .placement(PopoverPlacement::BottomLeft)
+                .open(new_is_open)
+                .on_select(move |id, window, cx| {
+                    close_on_select.update(cx, |open, cx| {
+                        *open = false;
+                        cx.notify();
+                    });
+                    let target = if id.as_ref() == "new-window" {
+                        &on_new_window
+                    } else {
+                        &on_new
+                    };
+                    if let Some(cb) = target {
+                        cb(window, cx);
+                    }
+                })
+                .on_close(move |_, cx| {
+                    close_on_dismiss.update(cx, |open, cx| {
+                        if *open {
+                            *open = false;
+                            cx.notify();
+                        }
+                    });
+                })
+                .theme(theme.clone())
+                .density(density)
+                .into_any_element()
+        } else {
+            let mut new_btn = Button::icon_square("file")
+                .id("canvas-new")
+                .small()
+                .icon_variant(IconVariant::Filled)
+                .tooltip("New File")
+                .tooltip_shortcut("Ctrl+N")
+                .theme(theme.clone())
+                .density(density);
+            if let Some(cb) = on_new {
+                new_btn = new_btn.on_click(move |w, cx| cb(w, cx));
+            }
+            new_btn.into_any_element()
+        };
+        let open_control: AnyElement = if on_open_recovery.is_some() {
+            let open_is_open = *open_menu_open.read(cx);
+            let mut open_btn = Button::icon_square("folder")
+                .id("canvas-open")
+                .small()
+                .icon_variant(IconVariant::Filled)
+                .theme(theme.clone())
+                .density(density);
+            if !open_is_open {
+                open_btn = open_btn.tooltip("Open").tooltip_shortcut("Ctrl+O");
+            }
+            {
+                let toggle = open_menu_open.clone();
+                let other_new = new_menu_open.clone();
+                let other_save = save_menu_open.clone();
+                open_btn = open_btn.on_click(move |_, cx| {
+                    other_new.update(cx, |open, _| *open = false);
+                    other_save.update(cx, |open, _| *open = false);
+                    toggle.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    });
+                });
+            }
+            let recovery_label = if recovery_count > 0 {
+                format!("Open Recovery ({recovery_count})")
+            } else {
+                "Open Recovery".to_string()
+            };
+            let open_items = vec![
+                SubmenuItem::Action(
+                    SubmenuAction::new("open-file", "Open File")
+                        .icon("folder")
+                        .shortcut("Ctrl+O"),
+                ),
+                SubmenuItem::Action(
+                    SubmenuAction::new("open-recovery", recovery_label).icon("history"),
+                ),
+            ];
+            let close_on_select = open_menu_open.clone();
+            let close_on_dismiss = open_menu_open.clone();
+            Submenu::new("canvas-open-menu", open_items)
+                .trigger(open_btn)
+                .placement(PopoverPlacement::BottomLeft)
+                .open(open_is_open)
+                .on_select(move |id, window, cx| {
+                    close_on_select.update(cx, |open, cx| {
+                        *open = false;
+                        cx.notify();
+                    });
+                    let target = if id.as_ref() == "open-recovery" {
+                        &on_open_recovery
+                    } else {
+                        &on_open
+                    };
+                    if let Some(cb) = target {
+                        cb(window, cx);
+                    }
+                })
+                .on_close(move |_, cx| {
+                    close_on_dismiss.update(cx, |open, cx| {
+                        if *open {
+                            *open = false;
+                            cx.notify();
+                        }
+                    });
+                })
+                .theme(theme.clone())
+                .density(density)
+                .into_any_element()
+        } else {
+            let mut open_btn = Button::icon_square("folder")
+                .id("canvas-open")
+                .small()
+                .icon_variant(IconVariant::Filled)
+                .tooltip("Open")
+                .tooltip_shortcut("Ctrl+O")
+                .theme(theme.clone())
+                .density(density);
+            if let Some(cb) = on_open {
+                open_btn = open_btn.on_click(move |w, cx| cb(w, cx));
+            }
+            open_btn.into_any_element()
+        };
         let save_is_open = *save_menu_open.read(cx);
         let mut save_btn = Button::icon_square("device-floppy")
             .id("canvas-save")
@@ -1802,7 +1993,11 @@ fn title_bar_leading(
         }
         {
             let toggle = save_menu_open.clone();
+            let other = new_menu_open.clone();
+            let other_open = open_menu_open.clone();
             save_btn = save_btn.on_click(move |_, cx| {
+                other.update(cx, |open, _| *open = false);
+                other_open.update(cx, |open, _| *open = false);
                 toggle.update(cx, |open, cx| {
                     *open = !*open;
                     cx.notify();
@@ -1857,8 +2052,8 @@ fn title_bar_leading(
             .align_center()
             .theme(theme.clone())
             .density(density)
-            .child(new_btn)
-            .child(open_btn)
+            .child(new_control)
+            .child(open_control)
             .child(save_menu);
         cluster = cluster.child(with_presence_motion(
             buttons,
@@ -1954,6 +2149,7 @@ fn title_bar_leading(
                 let name = entry.name;
                 let detail = entry.detail;
                 let cb = on_open_recent.clone();
+                let cb_new_win = on_open_recent_in_new_window.clone();
                 let tip_theme = theme.clone();
                 let group_name = SharedString::from(format!("topbar-recent-pill-grp-{idx}"));
 
@@ -2003,8 +2199,24 @@ fn title_bar_leading(
                             .into_view(cx)
                     });
                 }
-                if let Some(cb) = cb {
-                    pill = pill.on_click(move |_, window, cx| cb(id.clone(), window, cx));
+                if let Some(cb_new_win_mid) = cb_new_win.clone() {
+                    let mid_id = id.clone();
+                    pill = pill.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                        cx.stop_propagation();
+                        cb_new_win_mid(mid_id.clone(), window, cx);
+                    });
+                }
+                if cb.is_some() || cb_new_win.is_some() {
+                    pill = pill.on_click(move |ev, window, cx| {
+                        let mods = ev.modifiers();
+                        if (mods.control || mods.platform)
+                            && let Some(ref open_new) = cb_new_win
+                        {
+                            open_new(id.clone(), window, cx);
+                        } else if let Some(ref open_same) = cb {
+                            open_same(id.clone(), window, cx);
+                        }
+                    });
                 }
                 pill
             }));
@@ -2124,6 +2336,7 @@ impl PageCommand {
             Self::Undo
                 | Self::Redo
                 | Self::New
+                | Self::NewWindow
                 | Self::Open
                 | Self::Save
                 | Self::SaveAs
@@ -2211,8 +2424,12 @@ fn page_command_for(key: &str, mods: gpui::Modifiers) -> Option<PageCommand> {
         })
     } else if key.eq_ignore_ascii_case("y") && !mods.shift {
         Some(PageCommand::Redo)
-    } else if key.eq_ignore_ascii_case("n") && !mods.shift {
-        Some(PageCommand::New)
+    } else if key.eq_ignore_ascii_case("n") {
+        Some(if mods.shift {
+            PageCommand::NewWindow
+        } else {
+            PageCommand::New
+        })
     } else if key.eq_ignore_ascii_case("o") && !mods.shift {
         Some(PageCommand::Open)
     } else if key.eq_ignore_ascii_case("s") {
@@ -2792,8 +3009,19 @@ mod tests {
                     ..ctrl
                 }
             ),
-            None
+            Some(PageCommand::NewWindow)
         );
+        assert_eq!(
+            page_command_for(
+                "N",
+                gpui::Modifiers {
+                    shift: true,
+                    ..ctrl
+                }
+            ),
+            Some(PageCommand::NewWindow)
+        );
+        assert!(PageCommand::NewWindow.is_global_chord());
         for key in ["z", "y", "n", "o", "s", "0"] {
             let cmd = page_command_for(key, ctrl).expect("chord command");
             assert!(cmd.is_global_chord(), "ctrl-{key} should remain global");

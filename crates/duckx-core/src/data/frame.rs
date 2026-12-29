@@ -94,6 +94,37 @@ pub fn is_frame(document: &Document, id: ObjectId) -> bool {
     )
 }
 
+/// Returns the nearest ancestor Frame/Container enclosing `id`, if any.
+pub fn enclosing_frame(document: &Document, id: ObjectId) -> Option<ObjectId> {
+    let mut current = document.object(id)?.parent();
+    for _ in 0..64 {
+        let parent = current?;
+        if is_frame(document, parent) {
+            return Some(parent);
+        }
+        current = document.object(parent)?.parent();
+    }
+    None
+}
+
+/// Returns `true` when `flow_id` is a `Flow` object and all of its attached target
+/// endpoints live inside `container_id` (allowing the flow to be owned by that Container).
+/// Loose (`FlowEnd::Canvas`) endpoints do not block containment.
+pub fn flow_can_belong_to_container(
+    document: &Document,
+    flow_id: ObjectId,
+    container_id: ObjectId,
+) -> bool {
+    if !is_frame(document, container_id) {
+        return false;
+    }
+    let Some(crate::data::Payload::Flow(flow)) = document.object_payload(flow_id) else {
+        return false;
+    };
+    flow.targets()
+        .all(|target| enclosing_frame(document, target) == Some(container_id))
+}
+
 /// Direct children of `frame_id` in back-to-front order.
 ///
 /// Frames never nest, so members are exactly the non-frame objects parented to
@@ -143,10 +174,10 @@ pub fn selection_move_ids(document: &Document, selected: &[ObjectId]) -> Vec<Obj
         .collect()
 }
 
-/// Frames whose axis-aligned bounds fully contain `id`, front-most first.
+/// Frames/Containers whose axis-aligned bounds fully contain `id`, front-most first.
 ///
-/// Frames never contain other frames. Overlap that does not cover the whole
-/// object is ignored.
+/// Containers never contain other Containers. Cross-boundary Flows (whose targets
+/// are not all inside or contained by the candidate Container) are excluded.
 pub fn frames_fully_containing(document: &Document, id: ObjectId) -> Vec<ObjectId> {
     if is_frame(document, id) {
         return Vec::new();
@@ -154,19 +185,35 @@ pub fn frames_fully_containing(document: &Document, id: ObjectId) -> Vec<ObjectI
     let Some(inner) = document.world_aabb(id) else {
         return Vec::new();
     };
+    let flow_targets: Option<Vec<ObjectId>> = match document.object_payload(id) {
+        Some(crate::data::Payload::Flow(flow)) => Some(flow.targets().collect()),
+        _ => None,
+    };
     let mut frames: Vec<(i32, ObjectId)> = document
         .stack_order()
         .into_iter()
         .filter(|frame_id| *frame_id != id && is_frame(document, *frame_id))
         .filter_map(|frame_id| {
             let outer = document.world_aabb(frame_id)?;
-            aabb_contains(outer, inner).then(|| {
-                let z = document
-                    .object(frame_id)
-                    .map(|object| object.z_index())
-                    .unwrap_or(0);
-                (z, frame_id)
-            })
+            if !aabb_contains(outer, inner) {
+                return None;
+            }
+            if let Some(targets) = &flow_targets {
+                let all_fit = targets.iter().all(|&target| {
+                    enclosing_frame(document, target) == Some(frame_id)
+                        || document
+                            .world_aabb(target)
+                            .is_some_and(|tb| aabb_contains(outer, tb))
+                });
+                if !all_fit {
+                    return None;
+                }
+            }
+            let z = document
+                .object(frame_id)
+                .map(|object| object.z_index())
+                .unwrap_or(0);
+            Some((z, frame_id))
         })
         .collect();
     frames.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.index().cmp(&a.1.index())));

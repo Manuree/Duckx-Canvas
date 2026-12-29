@@ -1,6 +1,6 @@
 //! Headless CLI library for Duckx Canvas.
 //!
-//! Operates on `.duckx` v3 packages (v2 files still open) via [`duckx_core`], [`duckx_render`],
+//! Operates on `.duckx` v4 packages (v2/v3 files still open) via [`duckx_core`], [`duckx_render`],
 //! and [`duckx_services`] without any GUI/GPUI runtime dependency.
 
 #[cfg(feature = "render")]
@@ -164,7 +164,7 @@ pub struct InspectReport {
 }
 
 pub fn usage() -> &'static str {
-    "duckx-cli — headless Duckx Canvas tool (.duckx v3)
+    "duckx-cli — headless Duckx Canvas tool (.duckx v4)
 
 USAGE:
   duckx-cli init <file.duckx> [--force] [--json]
@@ -180,7 +180,7 @@ USAGE:
   duckx-cli exec [<file.duckx>] (--commands <commands.json|inline|-> | --commands-json <json>) [--out <out.duckx>] [--create] [--dry-run] [--atomic] [--sync-metrics] [--critique] [--strict] [--text] [--render <path.png>] [--render-bg <hex|transparent>] [--render-padding <f32>] [--render-scale <f32>] [--allow-recovery] [--live] [--live-target|--target|-t <id|file>] [--agent <name>] [--color <hex|name>] [--label <text>] [--instant] [--no-fs | --allow-dir <dir>] [--json]
   duckx-cli live <list|ping|context|flush|undo|redo|checkpoint|rollback|list-checkpoints|save> [...] [--target|--live-target|-t <id|file>] [--text] [--json]
   duckx-cli image <flip|crop|extract-frame> <file.duckx> --key <key> ... [--out <out.duckx>] [--json]
-  duckx-cli export [<file.duckx>[/<object>]] --out <path.png|jpg|webp|bmp|tga|qoi|tif|svg> [--out <path2>...] [--ref <selector>] [--keys k1,k2] [--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--live] [--live-target|--target|-t <id|file>] [--allow-dir <dir>] [--json]
+  duckx-cli export [<file.duckx>[/<object>]] --out <path.png|jpg|webp|bmp|tga|qoi|tif|svg> [--out <path2>...] [--ref <selector>] [--keys k1,k2] [--container|--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--live] [--live-target|--target|-t <id|file>] [--allow-dir <dir>] [--json]
   duckx-cli import <file.duckx> --from <input-file> [--out <out.duckx>] [--params <json>] [--plugins-dir <dir>] [--no-fs | --allow-dir <dir>] [--json]
   duckx-cli render-node [<file.duckx>] [--sink <key-or-name>] --out <path.png|jpg|tif|exr|webp|bmp|tga|qoi|hdr|pnm> [--format <png|jpeg|tiff|exr|webp|bmp|tga|qoi|hdr|pnm>] [--max-edge <px>] [--plugins-dir <dir>] [--models-dir <dir>] [--live] [--live-target|--target|-t <id|file>] [--json]
     A Noise node is add_node kind \"noise\". render-node evaluates it through an ImageOutput sink.
@@ -219,7 +219,7 @@ pub fn subcommand_usage(sub: &str) -> Option<&'static str> {
         "live" => "USAGE:\n  duckx-cli live <subcommand> [OPTIONS]\n\nSUBCOMMANDS:\n  list                          List running Duckx Canvas desktop instances.\n  ping                          Verify connectivity and epoch.\n  context                       Show viewport, selection, tool, mode, and object_count.\n  flush                         Finish queued AI playback animations immediately.\n  undo                          Undo the last edit on the live window.\n  redo                          Redo the last undone edit.\n  checkpoint <tag>              Save a named snapshot before risky edits.\n  rollback <tag>                Restore a named snapshot.\n  list-checkpoints              List available snapshot tags.\n  save [--out <path>]           Save the live document to disk.\n\nOPTIONS:\n  --target, --live-target, -t <id|file>  Target instance ID, PID, address, or filename.\n  --out, -o <path>              Destination path for `live save`.\n  --text                        Plain-text output (for `context`).\n  --json                        Pretty JSON output.\n",
         "image" => "USAGE:\n  duckx-cli image <flip|crop|extract-frame> <file.duckx> --key <key> ... [--out <out.duckx>] [--json]\n",
         "import" => "USAGE:\n  duckx-cli import <file.duckx> --from <input-file> [--out <out.duckx>] [--params <json>] [--plugins-dir <dir>] [--no-fs | --allow-dir <dir>] [--json]\n",
-        "export" => "USAGE:\n  duckx-cli export [<file.duckx>[/<object>]] --out <path> [--out <path2>...] [--ref <selector>] [--keys k1,k2] [--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--live] [--live-target|--target|-t <id|file>] [--allow-dir <dir>] [--json]\n",
+        "export" => "USAGE:\n  duckx-cli export [<file.duckx>[/<object>]] --out <path> [--out <path2>...] [--ref <selector>] [--keys k1,k2] [--container|--frame <key-or-name>] [--scale <f32>] [--padding <f32>] [--bg <hex|transparent>] [--live] [--live-target|--target|-t <id|file>] [--allow-dir <dir>] [--json]\n",
         "render-node" => "USAGE:\n  duckx-cli render-node [<file.duckx>] [--sink <key-or-name>] --out <path> [--format <png|jpeg|tiff|exr|webp|bmp|tga|qoi|hdr|pnm>] [--max-edge <px>] [--plugins-dir <dir>] [--models-dir <dir>] [--live] [--live-target|--target|-t <id|file>] [--json]\n",
         "share" => "USAGE:\n  duckx-cli share encode <file.duckx> [--keys k1,k2 | --all] [--keep-local-paths] [--json]\n  duckx-cli share decode <code> [--json]\n  duckx-cli share import <file.duckx> <code> [--x <f32>] [--y <f32>] [--out <out.duckx>] [--create] [--json]\n",
         "ocr" => "USAGE:\n  duckx-cli ocr <image-path> [--engine <auto|openthaiv2|ppocrv6|ocrs|ai>] [--provider <id>] [--model <id>] [--mode <plain|markdown>] [--prompt <text>] [--json]\n",
@@ -1722,7 +1722,7 @@ pub(crate) fn resolve_frame_selector(doc: &Document, selector: &str) -> Result<O
         if is_frame(doc, id) {
             return Ok(id);
         }
-        return Err(CliError::usage(format!("Object `{selector}` is not a Frame")));
+        return Err(CliError::usage(format!("Object `{selector}` is not a Container")));
     }
     for id in doc.objects_by_name(selector) {
         if is_frame(doc, id) {
@@ -1730,7 +1730,7 @@ pub(crate) fn resolve_frame_selector(doc: &Document, selector: &str) -> Result<O
         }
     }
     Err(CliError::not_found(format!(
-        "No Frame matching `{selector}`"
+        "No Container matching `{selector}`"
     )))
 }
 
@@ -1800,11 +1800,11 @@ fn cmd_export(args: &[String]) -> Result<String, CliError> {
                         .map(str::to_string),
                 );
             }
-            "--frame" => {
+            "--container" | "--frame" => {
                 i += 1;
                 let v = args
                     .get(i)
-                    .ok_or_else(|| CliError::usage("Missing value after `--frame`"))?;
+                    .ok_or_else(|| CliError::usage("Missing value after `--container`"))?;
                 frame_selector = Some(v.clone());
             }
             "--scale" => {
@@ -6526,7 +6526,7 @@ def main(addon: duckx.Addon):
         assert!(
             ws_items
                 .iter()
-                .filter(|v| v["kind"].as_str() != Some("frame"))
+                .filter(|v| v["kind"].as_str() != Some("container"))
                 .all(|v| v.get("sockets").is_some())
         );
 
@@ -6553,7 +6553,7 @@ def main(addon: duckx.Addon):
         assert!(
             get_sock
                 .iter()
-                .filter(|v| v["kind"].as_str() != Some("frame"))
+                .filter(|v| v["kind"].as_str() != Some("container"))
                 .all(|v| v.get("sockets").is_some())
         );
 
@@ -7544,6 +7544,92 @@ def main(addon: duckx.Addon):
             r##"{"cmd":"patch_object","key":"Mascot/Body","patch":{"fill":"#ff0000"}}"##.to_string(),
         ])
         .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_cli_aliases_and_v4_archive_layout() {
+        let dir = std::env::temp_dir().join(format!("duckx_cli_container_v4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("board.duckx");
+
+        run_args_structured(&[
+            "exec".to_string(),
+            doc_path.to_string_lossy().to_string(),
+            "--create".to_string(),
+            "--commands-json".to_string(),
+            r#"[
+              {"cmd":"add_container","name":"Card","x":10,"y":20,"width":200,"height":100,"as":"c"},
+              {"cmd":"add_rect","name":"Item1","width":80,"height":40,"parent_key":"$c","as":"r1"},
+              {"cmd":"add_rect","name":"Item2","width":80,"height":40,"parent_key":"$c","as":"r2"},
+              {"cmd":"stack_layout","keys":["$r1","$r2"],"direction":"row","gap":12,"padding":16,"container_key":"$c","fit_container":true}
+            ]"#
+            .to_string(),
+        ])
+        .unwrap();
+
+        // Both `container` and legacy `frame` query kinds return the container.
+        let q_container: serde_json::Value = serde_json::from_str(
+            &run_args_structured(&[
+                "query".to_string(),
+                doc_path.to_string_lossy().to_string(),
+                "--kind".to_string(),
+                "container".to_string(),
+                "--json".to_string(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let q_frame: serde_json::Value = serde_json::from_str(
+            &run_args_structured(&[
+                "query".to_string(),
+                doc_path.to_string_lossy().to_string(),
+                "--kind".to_string(),
+                "frame".to_string(),
+                "--json".to_string(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(q_container.as_array().unwrap().len(), 1);
+        assert_eq!(q_container, q_frame);
+
+        // Both `add_container` and `add_frame` schema lookups resolve to `add_container`.
+        let s_container: serde_json::Value = serde_json::from_str(
+            &run_args_structured(&[
+                "schema".to_string(),
+                "--cmd".to_string(),
+                "add_container".to_string(),
+                "--json".to_string(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let s_frame: serde_json::Value = serde_json::from_str(
+            &run_args_structured(&[
+                "schema".to_string(),
+                "--cmd".to_string(),
+                "add_frame".to_string(),
+                "--json".to_string(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s_container["cmd"], "add_container");
+        assert_eq!(s_frame["cmd"], "add_container");
+
+        // Verify saved package loads cleanly as v4 and contains a nested `containers/.../container.json` entry.
+        let bytes = std::fs::read(&doc_path).unwrap();
+        let loaded = duckx_core::load_duckx_package(&bytes).unwrap();
+        assert_eq!(loaded.origin, duckx_core::PackageOrigin::V4);
+        assert!(loaded.recovery.is_clean(), "{:?}", loaded.recovery);
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(
+            raw.contains("containers/") && raw.contains("/container.json"),
+            "expected nested container.json entry in v4 archive"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
