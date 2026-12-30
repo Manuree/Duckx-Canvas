@@ -3301,6 +3301,8 @@ mod tests {
         text_value: gpui::SharedString,
         card_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
         click_card: bool,
+        layers_card: bool,
+        uncontrolled_searchable: bool,
     }
 
     impl gpui::Render for DeleteWhileDropdownFocused {
@@ -3317,7 +3319,24 @@ mod tests {
 
             let deletes = self.deletes.clone();
             let card_bounds = self.card_bounds.clone();
-            let field = if self.click_card {
+            let field = if self.layers_card {
+                NodeCard::new("layers", "Layers")
+                    .width(px(260.0))
+                    .child(
+                        NodeField::dropdown(
+                            "layer-mode-0",
+                            vec![
+                                gpui_duckx_primitives::DropdownItem::option("multiply", "Multiply"),
+                                gpui_duckx_primitives::DropdownItem::option("normal", "Normal"),
+                            ],
+                            Some("multiply".into()),
+                        )
+                        .show_label(false)
+                        .searchable(true)
+                        .search_placeholder("Search blend mode…"),
+                    )
+                    .into_any_element()
+            } else if self.click_card {
                 NodeCard::new("filters", "Filters")
                     .width(px(260.0))
                     .child(
@@ -3332,6 +3351,18 @@ mod tests {
                         .label("Filter"),
                     )
                     .into_any_element()
+            } else if self.uncontrolled_searchable {
+                Dropdown::new(
+                    "blend",
+                    vec![
+                        DropdownOption::new("multiply", "Multiply"),
+                        DropdownOption::new("normal", "Normal"),
+                    ],
+                    Some("multiply".into()),
+                )
+                .focus_handle(self.dropdown_focus.clone())
+                .searchable(true)
+                .into_any_element()
             } else {
                 Dropdown::new(
                     "filter",
@@ -3392,6 +3423,21 @@ mod tests {
         std::rc::Rc<std::cell::Cell<usize>>,
         &mut gpui::VisualTestContext,
     ) {
+        mount_delete_focus_view_ex(cx, searchable, overlay, click_card, false, false)
+    }
+
+    fn mount_delete_focus_view_ex(
+        cx: &mut gpui::TestAppContext,
+        searchable: bool,
+        overlay: bool,
+        click_card: bool,
+        layers_card: bool,
+        uncontrolled_searchable: bool,
+    ) -> (
+        gpui::Entity<DeleteWhileDropdownFocused>,
+        std::rc::Rc<std::cell::Cell<usize>>,
+        &mut gpui::VisualTestContext,
+    ) {
         let deletes = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let deletes_view = deletes.clone();
         let (view, cx) = cx.add_window_view(move |_, cx| DeleteWhileDropdownFocused {
@@ -3404,6 +3450,8 @@ mod tests {
             text_value: "box".into(),
             card_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             click_card,
+            layers_card,
+            uncontrolled_searchable,
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         (view, deletes, cx)
@@ -3431,6 +3479,84 @@ mod tests {
                 "delete should restore canvas focus"
             );
         });
+    }
+
+    #[gpui::test]
+    fn x_deletes_after_selecting_searchable_blend_mode(cx: &mut gpui::TestAppContext) {
+        let (view, deletes, cx) = mount_delete_focus_view_ex(cx, false, false, false, false, true);
+        let (workspace_focus, dropdown_focus) = view.update(cx, |this, _| {
+            (this.workspace_focus.clone(), this.dropdown_focus.clone())
+        });
+        cx.update(|window, cx| {
+            dropdown_focus.focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, _| {
+            assert!(
+                dropdown_focus.is_focused(window),
+                "selecting a searchable blend mode should restore trigger focus"
+            );
+            assert!(
+                !workspace_focus.is_focused(window),
+                "the searchable Dropdown trigger should keep focus after a selection"
+            );
+        });
+        cx.simulate_keystrokes("x");
+        assert_eq!(
+            deletes.get(),
+            1,
+            "X should delete after selecting a searchable Layers blend mode"
+        );
+    }
+
+    #[gpui::test]
+    fn x_deletes_after_clicking_layers_blend_mode_dropdown(cx: &mut gpui::TestAppContext) {
+        let (view, deletes, cx) = mount_delete_focus_view_ex(cx, false, false, false, true, false);
+        let workspace_focus = view.update(cx, |this, _| this.workspace_focus.clone());
+        cx.update(|window, cx| {
+            workspace_focus.focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        let bounds = view
+            .read_with(cx, |this, _| this.card_bounds.get())
+            .expect("layers card bounds");
+        let click_at = gpui::point(
+            bounds.left() + gpui::px(180.0),
+            bounds.top() + gpui::px(52.0),
+        );
+        cx.simulate_mouse_down(
+            click_at,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            click_at,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| {
+            assert!(
+                workspace_focus.contains_focused(window, cx),
+                "choosing a Layers blend mode should leave focus inside the canvas"
+            );
+            assert!(
+                !workspace_focus.is_focused(window),
+                "the Layers blend-mode trigger should keep focus after the menu closes"
+            );
+        });
+        cx.simulate_keystrokes("x");
+        assert_eq!(
+            deletes.get(),
+            1,
+            "X should delete after choosing a Layers blend mode"
+        );
     }
 
     #[gpui::test]

@@ -182,6 +182,9 @@ impl SelectContext {
         if let Some(ref cb) = self.on_open_change {
             cb(false, window, cx);
         }
+        if let Some(ref focus) = self.trigger_focus {
+            window.focus(focus, cx);
+        }
     }
 
     fn choose(&self, value: SharedString, window: &mut Window, cx: &mut App) {
@@ -730,13 +733,22 @@ impl RenderOnce for Dropdown {
                         s.is_open = false;
                     }
                 });
-                if presence.is_visible() {
+                if is_open && presence.is_visible() {
                     st.read(cx)
                         .scroll_handle
                         .set_offset(point(px(0.0), px(0.0)));
                     if self.searchable {
                         let search_focus = st.read(cx).search_focus.clone();
                         window.focus(&search_focus, cx);
+                    }
+                } else if !is_open
+                    && self.searchable
+                    && let Some(handle) = active_focus.as_ref()
+                {
+                    // Keep the exiting search field from holding focus after close.
+                    let search_focus = st.read(cx).search_focus.clone();
+                    if search_focus.is_focused(window) {
+                        window.focus(handle, cx);
                     }
                 }
                 is_open
