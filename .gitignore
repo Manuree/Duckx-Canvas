@@ -28,3 +28,4 @@ __pycache__/
 
 # Local / non-Apache external add-ons (never commit to the Apache-2.0 repo)
 /external-plugins/
+ReportAndFeedback.duckx
