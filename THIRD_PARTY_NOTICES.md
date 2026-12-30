@@ -499,6 +499,7 @@ HierText dataset by Google Research. Licensed under CC BY-SA 4.0."
 
 ### Built-in Python Add-ons & user-supplied AI models
 
+- **PBRFusion4 built-in add-on (`built-in-plugins/pbrfusion4/`, Apache-2.0):** Ships Lotus-D inference and PBR map helpers adapted from [Night1099/COMFYUI-PBRFusion4](https://github.com/Night1099/COMFYUI-PBRFusion4) and [EnVision-Research/Lotus](https://github.com/EnVision-Research/Lotus). The Lotus pipeline is derived from Hugging Face Diffusers Stable Diffusion pipeline code (Apache-2.0). See `built-in-plugins/pbrfusion4/NOTICE`. **PBRFusion4 weights are not bundled** and are never auto-downloaded; users obtain `PBRFusion4.safetensors` from [NightRaven109/PBRFusion4](https://huggingface.co/NightRaven109/PBRFusion4) (Apache-2.0) and place it under `models/`.
 - **User-supplied AI model weights** (e.g. `.safetensors`, `.ckpt`, `.pt`) are **not bundled** and **never auto-downloaded** by Duckx Canvas. Users obtain them manually from their upstream sources and place them under `models/`.
 - **Optional Python packages** (declared by add-on `requirements.txt`, such as `torch`, `diffusers`, `safetensors`, `pillow`, `numpy`) are **not bundled** with the app and are installed into the user's local Python virtual environment only when triggered by the user.
 

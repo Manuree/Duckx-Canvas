@@ -1,0 +1,35 @@
+PBRFusion4 Built-in Add-on
+Copyright notices for third-party material adapted in this folder.
+
+This add-on ships inference code only. Model weights are not bundled.
+
+---
+
+PBRFusion4 packed-checkpoint loader and PBR map post-processing
+Adapted from Night1099/COMFYUI-PBRFusion4
+https://github.com/Night1099/COMFYUI-PBRFusion4
+https://huggingface.co/NightRaven109/PBRFusion4
+Licensed under the Apache License, Version 2.0.
+
+Modified for Duckx Canvas: removed ComfyUI imports, disabled automatic
+weight downloads, and wired duckx.Node inputs/outputs.
+
+---
+
+Lotus-D single-step dense-prediction runtime
+Adapted from EnVision-Research/Lotus
+https://github.com/EnVision-Research/Lotus
+and from the Lotus pipeline vendored by Night1099/COMFYUI-PBRFusion4.
+Licensed under the Apache License, Version 2.0.
+
+The Lotus pipeline is itself derived from Hugging Face Diffusers
+Stable Diffusion pipeline code (Apache-2.0).
+https://github.com/huggingface/diffusers
+
+Modified for Duckx Canvas: kept only the Lotus-D inference path needed
+to load a packed PBRFusion4 `.safetensors` file and predict a depth map.
+
+---
+
+You may obtain a copy of the Apache License, Version 2.0 at:
+http://www.apache.org/licenses/LICENSE-2.0

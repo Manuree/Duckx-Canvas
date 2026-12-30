@@ -10,6 +10,8 @@ Official Python add-ons maintained in this repository and synced into each user'
 
 On Windows `<config_dir>` is `%APPDATA%\Duckx\DuckxCanvas`.
 
+Official add-ons currently include `hello_plugin` (stdlib example) and `pbrfusion4` (image-to-PBR depth/normal maps; users download `PBRFusion4.safetensors` themselves).
+
 ## Adding a Built-in Plugin
 
 Create either:
