@@ -6,13 +6,15 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, CursorStyle, IntoElement, MouseButton, ParentElement, Pixels, Point,
-    RenderOnce, SharedString, Size, Styled, Window, canvas, div, px,
+    AnyElement, App, CursorStyle, Font, FontWeight, IntoElement, MouseButton, ParentElement,
+    Pixels, Point, RenderOnce, SharedString, Size, Styled, TextRun, Window, canvas, div, px,
 };
 use gpui_duckx_primitives::{
     Button, Icon, Text, Tooltip, elevation_shadows, resolve_theme, to_hsla,
 };
-use gpui_duckx_theme::{Color, Density, Elevation, FrameTier, Theme, layout};
+use gpui_duckx_theme::{
+    Color, Density, Elevation, FrameTier, TextSize, Theme, UI_FONT_FAMILY, layout,
+};
 
 use crate::node_fields::{
     ExposeSocketCallback, FieldContextMenuCallback, NodeFieldContext, NodeFieldContextMenu,
@@ -59,6 +61,22 @@ impl NodeFrameResize {
 
 const OUTPUT_RAIL_HIT_WIDTH: f32 = 10.0;
 const OUTPUT_RAIL_BAR_WIDTH: f32 = 3.0;
+/// Floor for the shared inline label column when every label is short.
+const NODE_LABEL_WIDTH_MIN: f32 = 76.0;
+/// Room reserved for the inline control when auto-fitting long labels.
+const NODE_LABEL_CONTROL_MIN: f32 = 72.0;
+
+/// How [`NodeCard`] sizes the shared inline label column.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum NodeCardLabelWidth {
+    /// Fit the longest visible inline label, at least [`NODE_LABEL_WIDTH_MIN`].
+    #[default]
+    Auto,
+    /// Caller-specified column width.
+    Fixed(Pixels),
+    /// Each label keeps its own content width.
+    Intrinsic,
+}
 
 /// Visual connection-flow state of a [`NodeCard`] on the canvas.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -84,7 +102,7 @@ pub struct NodeCard {
     height: Option<Pixels>,
     min_width: Option<Pixels>,
     max_width: Option<Pixels>,
-    label_width: Option<Pixels>,
+    label_width: NodeCardLabelWidth,
     selected: bool,
     collapsed: bool,
     bypassed: bool,
@@ -145,7 +163,7 @@ impl NodeCard {
             height: None,
             min_width: None,
             max_width: None,
-            label_width: Some(px(76.0)),
+            label_width: NodeCardLabelWidth::Auto,
             selected: false,
             collapsed: false,
             bypassed: false,
@@ -226,8 +244,16 @@ impl NodeCard {
         self
     }
 
+    /// Sets the shared inline label column.
+    ///
+    /// By default the column fits the longest visible inline label and stays at least
+    /// `76px`. `Some(width)` locks the column. `None` lets each label keep its own
+    /// content width.
     pub fn label_width(mut self, width: Option<Pixels>) -> Self {
-        self.label_width = width;
+        self.label_width = match width {
+            Some(width) => NodeCardLabelWidth::Fixed(width),
+            None => NodeCardLabelWidth::Intrinsic,
+        };
         self
     }
 
@@ -546,7 +572,7 @@ impl NodeCard {
 }
 
 impl RenderOnce for NodeCard {
-    fn render(mut self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (base_theme, density) = resolve_theme(cx, self.theme.take(), self.density);
         let floor = if self.zoom_floor.is_finite() && self.zoom_floor > 0.0 {
             self.zoom_floor
@@ -575,7 +601,14 @@ impl RenderOnce for NodeCard {
         let card_height = self.height.map(|h| h * z);
         let card_min_width = self.min_width.map(|w| w * z);
         let card_max_width = self.max_width.map(|w| w * z);
-        let scaled_label_width = self.label_width.map(|w| w * z);
+        let scaled_label_width = resolve_label_width(
+            self.label_width,
+            window,
+            &theme,
+            &self.items,
+            card_width.as_f32(),
+            z,
+        );
         let content_collapsed = self.collapsed || zoom_collapsed;
         let med_pad = theme.frame.padding(FrameTier::Medium);
         let med_gap = theme.frame.gap(FrameTier::Medium);
@@ -970,6 +1003,72 @@ impl RenderOnce for NodeCard {
     }
 }
 
+fn resolve_label_width(
+    mode: NodeCardLabelWidth,
+    window: &Window,
+    theme: &Theme,
+    items: &[NodeItem],
+    card_width: f32,
+    zoom: f32,
+) -> Option<Pixels> {
+    match mode {
+        NodeCardLabelWidth::Fixed(width) => Some(width * zoom),
+        NodeCardLabelWidth::Intrinsic => None,
+        NodeCardLabelWidth::Auto => Some(px(auto_inline_label_width(
+            window, theme, items, card_width, zoom,
+        ))),
+    }
+}
+
+fn auto_inline_label_width(
+    window: &Window,
+    theme: &Theme,
+    items: &[NodeItem],
+    card_width: f32,
+    zoom: f32,
+) -> f32 {
+    let mut labels = Vec::new();
+    for item in items {
+        item.collect_inline_shared_labels(&mut labels);
+    }
+    let mut fitted = NODE_LABEL_WIDTH_MIN * zoom;
+    for label in labels {
+        fitted = fitted.max(measure_inline_label_width(window, theme, label.as_ref()));
+    }
+    clamp_auto_label_width(fitted, card_width, theme, zoom)
+}
+
+fn measure_inline_label_width(window: &Window, theme: &Theme, label: &str) -> f32 {
+    let text: SharedString = label.to_owned().into();
+    let font_size = px(theme.typography.size(TextSize::Xs));
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            family: UI_FONT_FAMILY.into(),
+            weight: FontWeight::NORMAL,
+            ..Default::default()
+        },
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(text, font_size, &[run], None);
+    // Extra pixel keeps `.truncate()` from clipping the last glyph after rounding.
+    shaped.width.as_f32().ceil() + 1.0
+}
+
+fn clamp_auto_label_width(fitted: f32, card_width: f32, theme: &Theme, zoom: f32) -> f32 {
+    let min_w = NODE_LABEL_WIDTH_MIN * zoom;
+    let pad = theme.frame.padding(FrameTier::Medium);
+    let gap = theme.frame.gap(FrameTier::Small);
+    let content = (card_width - 2.0 - pad * 4.0).max(min_w);
+    let max_w = (content - gap - NODE_LABEL_CONTROL_MIN * zoom).max(min_w);
+    fitted.max(min_w).min(max_w)
+}
+
 fn node_frame_resize_grip(handle: ScaleHandle, on_resize: FrameResizeCallback) -> gpui::Div {
     let edge = px(layout::MODAL_EDGE_GRIP);
     let top_edge = px(layout::MODAL_TOP_EDGE_GRIP);
@@ -1011,7 +1110,19 @@ mod tests {
     fn node_card_defaults_and_output_rail_visibility() {
         let empty = NodeCard::new("n-empty", "Empty");
         assert_eq!(empty.width, px(240.0));
-        assert_eq!(empty.label_width, Some(px(76.0)));
+        assert_eq!(empty.label_width, NodeCardLabelWidth::Auto);
+        assert_eq!(
+            NodeCard::new("n-fixed", "Fixed")
+                .label_width(Some(px(76.0)))
+                .label_width,
+            NodeCardLabelWidth::Fixed(px(76.0))
+        );
+        assert_eq!(
+            NodeCard::new("n-intrinsic", "Intrinsic")
+                .label_width(None)
+                .label_width,
+            NodeCardLabelWidth::Intrinsic
+        );
         assert!(empty.show_socket_overlay);
         assert!(!empty.resolved_show_output_rail());
         assert!(!empty.clicks_pass_through);
@@ -1098,5 +1209,45 @@ mod tests {
             NodeCard::new("n", "Node").on_frame_resize(NodeFrameResize::Both, |_, _, _, _| {});
         assert!(both.on_frame_resize.is_some());
         assert_eq!(both.frame_resize, Some(NodeFrameResize::Both));
+    }
+
+    #[test]
+    fn node_card_collects_long_inline_labels_and_skips_stacked() {
+        let items = [
+            NodeItem::from(
+                NodeField::dropdown("weights", vec![], None).label("PBRFusion4 Weights"),
+            ),
+            NodeItem::from(
+                NodeField::float("sigma", 50.0, 1.0..=200.0).label("Bilateral Sigma Color"),
+            ),
+            NodeItem::from(NodeField::vec2("offset", [0.0, 0.0], -1.0..=1.0).label("Offset")),
+            NodeItem::from(
+                NodeField::int("hidden", 1, 0..=2)
+                    .label("Hidden Label")
+                    .visible(false),
+            ),
+        ];
+        let mut labels = Vec::new();
+        for item in &items {
+            item.collect_inline_shared_labels(&mut labels);
+        }
+        assert_eq!(
+            labels,
+            vec![
+                SharedString::from("PBRFusion4 Weights"),
+                SharedString::from("Bilateral Sigma Color"),
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_label_width_keeps_floor_and_leaves_room_for_controls() {
+        let theme = Theme::duckx_light();
+        assert_eq!(clamp_auto_label_width(40.0, 240.0, &theme, 1.0), 76.0);
+        let wide = clamp_auto_label_width(130.0, 240.0, &theme, 1.0);
+        assert!(wide >= 130.0);
+        let narrow = clamp_auto_label_width(180.0, 180.0, &theme, 1.0);
+        assert!(narrow < 180.0);
+        assert!(narrow >= 76.0);
     }
 }

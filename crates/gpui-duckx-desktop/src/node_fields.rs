@@ -170,6 +170,21 @@ struct FieldMeta {
 }
 
 impl FieldMeta {
+    /// Label that occupies the shared inline column on [`NodeCard`](crate::node_card::NodeCard).
+    fn shared_inline_label(&self, hide_outer: bool) -> Option<SharedString> {
+        if hide_outer || !self.visible || !self.show_label {
+            return None;
+        }
+        let label = self.label.as_ref()?;
+        if label.is_empty() {
+            return None;
+        }
+        match self.layout {
+            NodeFieldLayout::Stacked => None,
+            NodeFieldLayout::Inline | NodeFieldLayout::Embedded => Some(label.clone()),
+        }
+    }
+
     fn new(key: impl Into<SharedString>, default_layout: NodeFieldLayout) -> Self {
         let key: SharedString = key.into();
         Self {
@@ -911,6 +926,100 @@ impl NodeItem {
             NodeItem::Custom(item) => item.render_with_ctx(ctx),
         }
     }
+
+    /// Collects visible inline labels that share [`NodeCard`](crate::node_card::NodeCard) `label_width`.
+    pub(crate) fn collect_inline_shared_labels(&self, out: &mut Vec<SharedString>) {
+        match self {
+            NodeItem::Int(item) => {
+                if let Some(label) = item
+                    .meta
+                    .shared_inline_label(item.meta.layout == NodeFieldLayout::Embedded)
+                {
+                    out.push(label);
+                }
+            }
+            NodeItem::Float(item) => {
+                let hide_outer = item.meta.layout == NodeFieldLayout::Embedded
+                    && item.presentation != NodeFloatPresentation::Slider;
+                if let Some(label) = item.meta.shared_inline_label(hide_outer) {
+                    out.push(label);
+                }
+            }
+            NodeItem::String(item) => {
+                if let Some(label) = item.meta.shared_inline_label(false) {
+                    out.push(label);
+                }
+            }
+            NodeItem::Bool(item) => {
+                let hide_outer = item.style == NodeBoolStyle::ToggleButton
+                    && item.meta.layout == NodeFieldLayout::Embedded;
+                if let Some(label) = item.meta.shared_inline_label(hide_outer) {
+                    out.push(label);
+                }
+            }
+            NodeItem::Dropdown(item) => {
+                if let Some(label) = item.meta.shared_inline_label(false) {
+                    out.push(label);
+                }
+            }
+            NodeItem::Color(item) => {
+                let hide_outer =
+                    item.meta.layout == NodeFieldLayout::Embedded && !item.inline_panel;
+                if let Some(label) = item.meta.shared_inline_label(hide_outer) {
+                    out.push(label);
+                }
+            }
+            NodeItem::Vector(item) => {
+                if let Some(label) = item.meta.shared_inline_label(false) {
+                    out.push(label);
+                }
+            }
+            NodeItem::Segmented(item) => {
+                if let Some(label) = item.meta.shared_inline_label(false) {
+                    out.push(label);
+                }
+            }
+            NodeItem::Range(item) => {
+                if let Some(label) = item.meta.shared_inline_label(false) {
+                    out.push(label);
+                }
+            }
+            NodeItem::FilePath(item) => {
+                if let Some(label) = item.meta.shared_inline_label(false) {
+                    out.push(label);
+                }
+            }
+            NodeItem::Matrix(item) => {
+                if let Some(label) = item.meta.shared_inline_label(false) {
+                    out.push(label);
+                }
+            }
+            NodeItem::Display(item) => {
+                if item.visible
+                    && item.show_label
+                    && item.layout != NodeFieldLayout::Stacked
+                    && let Some(label) = item.label.as_ref()
+                    && !label.is_empty()
+                {
+                    out.push(label.clone());
+                }
+            }
+            NodeItem::Section(item) => {
+                if item.visible && (!item.show_header || !item.collapsed) {
+                    for child in &item.items {
+                        child.collect_inline_shared_labels(out);
+                    }
+                }
+            }
+            NodeItem::Button(_)
+            | NodeItem::Preview(_)
+            | NodeItem::Progress(_)
+            | NodeItem::Status(_)
+            | NodeItem::Row(_)
+            | NodeItem::Divider(_)
+            | NodeItem::Custom(_) => {}
+        }
+    }
 }
 
 macro_rules! impl_into_node_item {
@@ -1434,7 +1543,10 @@ impl NodeFloat {
         }
         let (tip_title, tip_desc) = match tip_override {
             Some(pair) => pair,
-            None => (self.meta.tooltip.clone(), self.meta.tooltip_description.clone()),
+            None => (
+                self.meta.tooltip.clone(),
+                self.meta.tooltip_description.clone(),
+            ),
         };
         if let Some(tip) = tip_title {
             num = num.tooltip(tip);
@@ -1545,13 +1657,8 @@ impl NodeFloat {
                 .build_slider(field_id, disabled, driven, interactive, ctx)
                 .into_any_element(),
             NodeFloatPresentation::SliderWithInput => {
-                let num = self.build_number_input(
-                    field_id.clone(),
-                    embedded_label,
-                    None,
-                    driven,
-                    ctx,
-                );
+                let num =
+                    self.build_number_input(field_id.clone(), embedded_label, None, driven, ctx);
                 let slider = self.build_slider(
                     SharedString::from(format!("{field_id}-slider")),
                     disabled,
@@ -4925,7 +5032,11 @@ mod tests {
         }
 
         impl gpui::Render for DropdownOverCanvas {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 let scrolls = self.canvas_scrolls.clone();
                 let selected_cb = self.selected.clone();
                 let card_bounds = self.card_bounds.clone();
@@ -4933,52 +5044,43 @@ mod tests {
                     .map(|i| DropdownOption::new(format!("opt-{i}"), format!("Option {i}")))
                     .collect();
 
-                let card = NodeCard::new("node-1", "Layers")
-                    .width(px(240.0))
-                    .child(
-                        NodeField::dropdown_options(
-                            "blend",
-                            options,
-                            Some(SharedString::from("opt-0")),
-                        )
-                        .show_label(false)
-                        .open(true)
-                        .max_menu_height(px(120.0))
-                        .on_select(move |val, _, _| {
-                            *selected_cb.borrow_mut() = Some(val);
-                        }),
-                    );
+                let card = NodeCard::new("node-1", "Layers").width(px(240.0)).child(
+                    NodeField::dropdown_options(
+                        "blend",
+                        options,
+                        Some(SharedString::from("opt-0")),
+                    )
+                    .show_label(false)
+                    .open(true)
+                    .max_menu_height(px(120.0))
+                    .on_select(move |val, _, _| {
+                        *selected_cb.borrow_mut() = Some(val);
+                    }),
+                );
 
                 div()
                     .relative()
                     .size_full()
+                    .child(CanvasStage::new(vec![]).on_scroll(move |_, _, _, _| {
+                        scrolls.set(scrolls.get() + 1);
+                    }))
                     .child(
-                        CanvasStage::new(vec![])
-                            .on_scroll(move |_, _, _, _| {
-                                scrolls.set(scrolls.get() + 1);
-                            }),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(40.0))
-                            .top(px(40.0))
-                            .child(
-                                div()
-                                    .relative()
-                                    .child(
-                                        canvas(
-                                            move |bounds, _, _| {
-                                                card_bounds.set(Some(bounds));
-                                                bounds
-                                            },
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .inset_0(),
+                        div().absolute().left(px(40.0)).top(px(40.0)).child(
+                            div()
+                                .relative()
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            card_bounds.set(Some(bounds));
+                                            bounds
+                                        },
+                                        |_, _, _, _| {},
                                     )
-                                    .child(card),
-                            ),
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .child(card),
+                        ),
                     )
             }
         }
@@ -5076,20 +5178,18 @@ mod tests {
                 let view = cx.entity();
                 let card_bounds = self.card_bounds.clone();
 
-                let card = NodeCard::new("node-color", "Color")
-                    .width(px(240.0))
-                    .child(
-                        NodeField::color_fill(key, current_fill)
-                            .state_key("fill")
-                            .label(label)
-                            .on_toggle_open(move |_, _| {
-                                toggles_ref.set(toggles_ref.get() + 1);
-                            })
-                            .on_fill_change(move |next, _, cx| {
-                                *fill_ref.borrow_mut() = next;
-                                view.update(cx, |_, cx| cx.notify());
-                            }),
-                    );
+                let card = NodeCard::new("node-color", "Color").width(px(240.0)).child(
+                    NodeField::color_fill(key, current_fill)
+                        .state_key("fill")
+                        .label(label)
+                        .on_toggle_open(move |_, _| {
+                            toggles_ref.set(toggles_ref.get() + 1);
+                        })
+                        .on_fill_change(move |next, _, cx| {
+                            *fill_ref.borrow_mut() = next;
+                            view.update(cx, |_, cx| cx.notify());
+                        }),
+                );
 
                 div()
                     .w(px(800.0))
