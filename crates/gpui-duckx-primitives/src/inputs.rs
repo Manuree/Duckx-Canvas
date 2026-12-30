@@ -1644,6 +1644,12 @@ fn handle_number_key_down(
             }
         });
     }
+
+    // Keep canvas Delete (`X`) from firing while this field is editing, even
+    // when the platform keystroke has no typed character.
+    if !primary_mod && !mods.alt && key.eq_ignore_ascii_case("x") {
+        cx.stop_propagation();
+    }
 }
 
 /// Draggable numeric field with optional `-`/`+` steppers, inline label, hover tooltip, and double-click typing (DESIGN.md §9.1).
@@ -3539,6 +3545,10 @@ impl RenderOnce for TextInput {
                 }
 
                 if on_change.is_none() {
+                    if !mods.control && !mods.platform && !mods.alt && key.eq_ignore_ascii_case("x")
+                    {
+                        cx.stop_propagation();
+                    }
                     return;
                 }
                 if !mods.control
@@ -3561,6 +3571,11 @@ impl RenderOnce for TextInput {
                         (next, LineEditSelection::default())
                     };
                     commit_edit(next, prev_sel, window, cx);
+                }
+                // Keep canvas Delete (`X`) from firing while this field is focused,
+                // even when the platform keystroke has no typed character.
+                if !mods.control && !mods.platform && !mods.alt && key.eq_ignore_ascii_case("x") {
+                    cx.stop_propagation();
                 }
             });
         }

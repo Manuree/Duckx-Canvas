@@ -701,6 +701,10 @@ impl CanvasWorkspace {
     }
 
     /// Delete, Backspace, and X while the page focus handle is focused.
+    ///
+    /// The same keys still delete when a focused child such as a Dropdown leaves
+    /// the keystroke unconsumed. Focused text fields keep the keys for editing.
+    /// An open overlay or dialog keeps this child-focus path from firing.
     pub fn on_delete(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_delete = Some(std::rc::Rc::new(cb));
         self
@@ -1356,6 +1360,7 @@ impl RenderOnce for CanvasWorkspace {
             let on_key_down = self.on_key_down.clone();
             let dock_submenu_key = dock_submenu.clone();
             let workspace_focus = focus.clone();
+            let block_child_delete = self.overlay.is_some() || self.dialog.is_some();
             page = page
                 .track_focus(&focus)
                 .on_key_down(move |ev: &KeyDownEvent, window, cx| {
@@ -1369,8 +1374,18 @@ impl RenderOnce for CanvasWorkspace {
                     let Some(command) = page_command(ev) else {
                         return;
                     };
+                    let child_holds_focus = !workspace_focus.is_focused(window)
+                        && workspace_focus.contains_focused(window, cx);
                     if !workspace_focus.is_focused(window) && !command.is_global_chord() {
-                        return;
+                        // Dropdown triggers take focus for arrow-key navigation, and they
+                        // leave Delete / Backspace / X unconsumed. Let those keys delete
+                        // the canvas selection unless a text field already handled them.
+                        let delete_from_unconsumed_child = matches!(command, PageCommand::Delete)
+                            && child_holds_focus
+                            && !block_child_delete;
+                        if !delete_from_unconsumed_child {
+                            return;
+                        }
                     }
                     let close_dock_submenu = |cx: &mut App| {
                         if dock_submenu_key.read(cx).is_some() {
@@ -1493,7 +1508,12 @@ impl RenderOnce for CanvasWorkspace {
                         PageCommand::DuplicateWithWires => {
                             fire(&on_duplicate_with_wires, window, cx)
                         }
-                        PageCommand::Delete => fire(&on_delete, window, cx),
+                        PageCommand::Delete => {
+                            fire(&on_delete, window, cx);
+                            if child_holds_focus {
+                                workspace_focus.focus(window, cx);
+                            }
+                        }
                         PageCommand::Escape => {
                             if close_dock_submenu(cx) {
                                 cx.stop_propagation();
@@ -3268,6 +3288,234 @@ mod tests {
         assert_eq!(
             super::partition_topbar_recent_pills(&widths, 0.5, gap, overflow_w),
             0
+        );
+    }
+
+    struct DeleteWhileDropdownFocused {
+        workspace_focus: gpui::FocusHandle,
+        dropdown_focus: gpui::FocusHandle,
+        text_focus: gpui::FocusHandle,
+        deletes: std::rc::Rc<std::cell::Cell<usize>>,
+        searchable: bool,
+        overlay: bool,
+        text_value: gpui::SharedString,
+        card_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+        click_card: bool,
+    }
+
+    impl gpui::Render for DeleteWhileDropdownFocused {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{IntoElement, ParentElement, Styled, canvas, div, px};
+            use gpui_duckx_primitives::{Dropdown, DropdownOption, TextInput};
+
+            use crate::node_card::NodeCard;
+            use crate::node_fields::NodeField;
+
+            let deletes = self.deletes.clone();
+            let card_bounds = self.card_bounds.clone();
+            let field = if self.click_card {
+                NodeCard::new("filters", "Filters")
+                    .width(px(260.0))
+                    .child(
+                        NodeField::dropdown_options(
+                            "filter",
+                            vec![
+                                DropdownOption::new("blur", "Gaussian Blur"),
+                                DropdownOption::new("sharpen", "Sharpen"),
+                            ],
+                            Some("blur".into()),
+                        )
+                        .label("Filter"),
+                    )
+                    .into_any_element()
+            } else {
+                Dropdown::new(
+                    "filter",
+                    vec![
+                        DropdownOption::new("blur", "Gaussian Blur"),
+                        DropdownOption::new("sharpen", "Sharpen"),
+                    ],
+                    Some("blur".into()),
+                )
+                .focus_handle(self.dropdown_focus.clone())
+                .searchable(self.searchable)
+                .open(self.searchable)
+                .into_any_element()
+            };
+            let mut workspace = super::CanvasWorkspace::new("Delete focus")
+                .focus(self.workspace_focus.clone())
+                .on_delete(move |_, _| {
+                    deletes.set(deletes.get() + 1);
+                })
+                .stage_overlay(
+                    div()
+                        .absolute()
+                        .left(px(160.0))
+                        .top(px(120.0))
+                        .w(px(260.0))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    card_bounds.set(Some(bounds));
+                                    bounds
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(field)
+                        .child(
+                            TextInput::new("note", self.text_value.clone())
+                                .focus_handle(self.text_focus.clone())
+                                .on_change(|_, _, _| {}),
+                        ),
+                );
+            if self.overlay {
+                workspace = workspace.overlay(div().absolute().inset_0());
+            }
+            workspace
+        }
+    }
+
+    fn mount_delete_focus_view(
+        cx: &mut gpui::TestAppContext,
+        searchable: bool,
+        overlay: bool,
+        click_card: bool,
+    ) -> (
+        gpui::Entity<DeleteWhileDropdownFocused>,
+        std::rc::Rc<std::cell::Cell<usize>>,
+        &mut gpui::VisualTestContext,
+    ) {
+        let deletes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let deletes_view = deletes.clone();
+        let (view, cx) = cx.add_window_view(move |_, cx| DeleteWhileDropdownFocused {
+            workspace_focus: cx.focus_handle(),
+            dropdown_focus: cx.focus_handle(),
+            text_focus: cx.focus_handle(),
+            deletes: deletes_view,
+            searchable,
+            overlay,
+            text_value: "box".into(),
+            card_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            click_card,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        (view, deletes, cx)
+    }
+
+    #[gpui::test]
+    fn x_deletes_while_dropdown_trigger_is_focused(cx: &mut gpui::TestAppContext) {
+        let (view, deletes, cx) = mount_delete_focus_view(cx, false, false, false);
+        let (workspace_focus, dropdown_focus) = view.update(cx, |this, _| {
+            (this.workspace_focus.clone(), this.dropdown_focus.clone())
+        });
+        cx.update(|window, cx| {
+            dropdown_focus.focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("x");
+        assert_eq!(
+            deletes.get(),
+            1,
+            "X should delete while a Dropdown is focused"
+        );
+        cx.update(|window, _| {
+            assert!(
+                workspace_focus.is_focused(window),
+                "delete should restore canvas focus"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn x_deletes_after_clicking_node_filter_dropdown(cx: &mut gpui::TestAppContext) {
+        let (view, deletes, cx) = mount_delete_focus_view(cx, false, false, true);
+        let workspace_focus = view.update(cx, |this, _| this.workspace_focus.clone());
+        cx.update(|window, cx| {
+            workspace_focus.focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        let bounds = view
+            .read_with(cx, |this, _| this.card_bounds.get())
+            .expect("filter card bounds");
+        let click_at = gpui::point(
+            bounds.left() + gpui::px(180.0),
+            bounds.top() + gpui::px(52.0),
+        );
+        cx.simulate_mouse_down(
+            click_at,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            click_at,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| {
+            assert!(
+                workspace_focus.contains_focused(window, cx),
+                "clicking the Filter dropdown should focus a child of the canvas"
+            );
+            assert!(
+                !workspace_focus.is_focused(window),
+                "the Filter dropdown should take focus away from the canvas"
+            );
+        });
+        cx.simulate_keystrokes("x");
+        assert_eq!(
+            deletes.get(),
+            1,
+            "X should delete after clicking the node Filter dropdown"
+        );
+    }
+
+    #[gpui::test]
+    fn x_types_into_searchable_dropdown_instead_of_deleting(cx: &mut gpui::TestAppContext) {
+        let (_, deletes, cx) = mount_delete_focus_view(cx, true, false, false);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("x");
+        assert_eq!(
+            deletes.get(),
+            0,
+            "X should type into the searchable Dropdown field"
+        );
+    }
+
+    #[gpui::test]
+    fn x_does_not_delete_while_text_input_is_focused(cx: &mut gpui::TestAppContext) {
+        let (view, deletes, cx) = mount_delete_focus_view(cx, false, false, false);
+        let text_focus = view.update(cx, |this, _| this.text_focus.clone());
+        cx.update(|window, cx| {
+            text_focus.focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("x");
+        assert_eq!(deletes.get(), 0, "X should stay in the focused text field");
+    }
+
+    #[gpui::test]
+    fn x_does_not_delete_from_dropdown_while_overlay_is_open(cx: &mut gpui::TestAppContext) {
+        let (view, deletes, cx) = mount_delete_focus_view(cx, false, true, false);
+        let dropdown_focus = view.update(cx, |this, _| this.dropdown_focus.clone());
+        cx.update(|window, cx| {
+            dropdown_focus.focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("x");
+        assert_eq!(
+            deletes.get(),
+            0,
+            "an overlay should keep Dropdown-focused X from deleting"
         );
     }
 }
