@@ -6810,6 +6810,48 @@ pub(crate) fn core_paint_to_ui_fill(paint: &duckx_core::Paint) -> ColorFill {
     }
 }
 
+/// Picker angles are treated as unchanged within this many degrees, including 0/360 wrap.
+const LINEAR_ANGLE_EPSILON_DEG: f32 = 0.05;
+
+fn normalize_linear_angle_deg(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    let wrapped = angle.rem_euclid(360.0);
+    if wrapped >= 360.0 || wrapped.abs() < 1e-5 {
+        0.0
+    } else {
+        wrapped
+    }
+}
+
+fn linear_angles_match(a: f32, b: f32) -> bool {
+    let diff = (normalize_linear_angle_deg(a) - normalize_linear_angle_deg(b)).abs();
+    diff.min(360.0 - diff) <= LINEAR_ANGLE_EPSILON_DEG
+}
+
+/// Reorients `start`/`end` around their midpoint so the axis matches `angle_deg`,
+/// keeping the handle span. CSS convention: `0°` bottom→top, `90°` left→right.
+fn reorient_linear_handles(
+    start: duckx_core::Vec2,
+    end: duckx_core::Vec2,
+    angle_deg: f32,
+) -> (duckx_core::Vec2, duckx_core::Vec2) {
+    let mid = duckx_core::Vec2::new((start.x + end.x) * 0.5, (start.y + end.y) * 0.5);
+    let span = (end.x - start.x).hypot(end.y - start.y);
+    if !span.is_finite() || span < 1e-6 {
+        return (start, end);
+    }
+    let rad = normalize_linear_angle_deg(angle_deg).to_radians();
+    let dir_x = rad.sin();
+    let dir_y = -rad.cos();
+    let half = span * 0.5;
+    (
+        duckx_core::Vec2::new(mid.x - dir_x * half, mid.y - dir_y * half),
+        duckx_core::Vec2::new(mid.x + dir_x * half, mid.y + dir_y * half),
+    )
+}
+
 pub(crate) fn ui_fill_to_core_paint(
     fill: &ColorFill,
     prev: Option<&duckx_core::Paint>,
@@ -6822,10 +6864,22 @@ pub(crate) fn ui_fill_to_core_paint(
                 .iter()
                 .map(|s| duckx_core::GradientStop::new(s.position, core_rgba(s.color)))
                 .collect();
-            let mut next = duckx_core::LinearGradient::from_angle(g.angle, stops);
-            if let Some(prev_lin) = prev.and_then(duckx_core::Paint::as_linear) {
-                next.spread = prev_lin.spread;
-            }
+            let next = if let Some(prev_lin) = prev.and_then(duckx_core::Paint::as_linear) {
+                let (start, end) = if linear_angles_match(g.angle, prev_lin.angle_degrees()) {
+                    (prev_lin.start, prev_lin.end)
+                } else {
+                    reorient_linear_handles(prev_lin.start, prev_lin.end, g.angle)
+                };
+                duckx_core::LinearGradient {
+                    start,
+                    end,
+                    stops,
+                    spread: prev_lin.spread,
+                    transform: prev_lin.transform,
+                }
+            } else {
+                duckx_core::LinearGradient::from_angle(g.angle, stops)
+            };
             duckx_core::Paint::Linear(next.sanitized())
         }
         ColorFill::RadialGradient(g) => {
@@ -6937,5 +6991,172 @@ pub(crate) fn ui_fill_to_core_paint(
                 .sanitized(),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duckx_core::{GradientSpread, LinearGradient, Paint, Rgba, Vec2};
+
+    fn red() -> Rgba {
+        Rgba::new(1.0, 0.0, 0.0, 1.0)
+    }
+
+    fn blue() -> Rgba {
+        Rgba::new(0.0, 0.0, 1.0, 1.0)
+    }
+
+    fn green() -> Rgba {
+        Rgba::new(0.0, 1.0, 0.0, 1.0)
+    }
+
+    fn ui_stops(stops: &[(f32, Rgba)]) -> Vec<UiGradientStop> {
+        stops
+            .iter()
+            .map(|(offset, color)| UiGradientStop::new(*offset, ui_color(*color)))
+            .collect()
+    }
+
+    fn linear_fill(angle: f32, stops: &[(f32, Rgba)]) -> ColorFill {
+        ColorFill::LinearGradient(UiLinearGradient::new(angle, ui_stops(stops)))
+    }
+
+    fn partial_linear() -> LinearGradient {
+        LinearGradient {
+            start: Vec2::new(0.2, 0.35),
+            end: Vec2::new(0.7, 0.55),
+            stops: vec![
+                duckx_core::GradientStop::new(0.0, red()),
+                duckx_core::GradientStop::new(1.0, blue()),
+            ],
+            spread: GradientSpread::Reflect,
+            transform: Some([1.1, 0.05, -0.02, 0.9, 0.03, -0.04]),
+        }
+    }
+
+    fn handle_span(g: &LinearGradient) -> f32 {
+        (g.end.x - g.start.x).hypot(g.end.y - g.start.y)
+    }
+
+    fn handle_mid(g: &LinearGradient) -> Vec2 {
+        Vec2::new((g.start.x + g.end.x) * 0.5, (g.start.y + g.end.y) * 0.5)
+    }
+
+    fn angle_diff_deg(a: f32, b: f32) -> f32 {
+        let diff = (a - b).abs();
+        diff.min(360.0 - diff)
+    }
+
+    #[test]
+    fn linear_color_only_update_preserves_non_default_handles() {
+        let prev = Paint::Linear(partial_linear());
+        let fill = linear_fill(
+            prev.as_linear().unwrap().angle_degrees(),
+            &[(0.0, green()), (0.45, red()), (1.0, blue())],
+        );
+        let Paint::Linear(next) = ui_fill_to_core_paint(&fill, Some(&prev)) else {
+            panic!("expected linear");
+        };
+        let prev_lin = prev.as_linear().unwrap();
+        assert!((next.start.x - prev_lin.start.x).abs() < 1e-5);
+        assert!((next.start.y - prev_lin.start.y).abs() < 1e-5);
+        assert!((next.end.x - prev_lin.end.x).abs() < 1e-5);
+        assert!((next.end.y - prev_lin.end.y).abs() < 1e-5);
+        assert_eq!(next.stops.len(), 3);
+        assert_eq!(next.stops[0].color, green());
+        assert!((next.stops[1].offset - 0.45).abs() < 1e-5);
+        assert_eq!(next.stops[1].color, red());
+        assert_eq!(next.stops[2].color, blue());
+    }
+
+    #[test]
+    fn linear_update_preserves_transform_and_spread() {
+        let prev = Paint::Linear(partial_linear());
+        let prev_lin = prev.as_linear().unwrap();
+        let fill = linear_fill(prev_lin.angle_degrees(), &[(0.0, green()), (1.0, blue())]);
+        let Paint::Linear(next) = ui_fill_to_core_paint(&fill, Some(&prev)) else {
+            panic!("expected linear");
+        };
+        assert_eq!(next.spread, GradientSpread::Reflect);
+        assert_eq!(next.transform, prev_lin.transform);
+    }
+
+    #[test]
+    fn linear_angle_change_reorients_keeping_span_and_midpoint() {
+        let prev = Paint::Linear(partial_linear());
+        let prev_lin = prev.as_linear().unwrap();
+        let prev_span = handle_span(prev_lin);
+        let prev_mid = handle_mid(prev_lin);
+        let fill = linear_fill(135.0, &[(0.0, red()), (1.0, blue())]);
+        let Paint::Linear(next) = ui_fill_to_core_paint(&fill, Some(&prev)) else {
+            panic!("expected linear");
+        };
+        assert!(
+            (handle_span(&next) - prev_span).abs() < 1e-4,
+            "span changed"
+        );
+        let mid = handle_mid(&next);
+        assert!((mid.x - prev_mid.x).abs() < 1e-4 && (mid.y - prev_mid.y).abs() < 1e-4);
+        assert!(
+            angle_diff_deg(next.angle_degrees(), 135.0) < 0.05,
+            "got {}",
+            next.angle_degrees()
+        );
+        assert_eq!(next.spread, GradientSpread::Reflect);
+        assert_eq!(next.transform, prev_lin.transform);
+        assert!(
+            (next.start.x - prev_lin.start.x).abs() > 1e-3
+                || (next.start.y - prev_lin.start.y).abs() > 1e-3,
+            "handles should move when angle changes"
+        );
+    }
+
+    #[test]
+    fn near_equal_and_wrapped_angles_do_not_shift_handles() {
+        let mut prev_lin = partial_linear();
+        // Vertical bottom→top is 0°; wrap 360° and a tiny delta must keep handles.
+        prev_lin.start = Vec2::new(0.4, 0.8);
+        prev_lin.end = Vec2::new(0.4, 0.2);
+        assert!(angle_diff_deg(prev_lin.angle_degrees(), 0.0) < 0.05);
+        let prev = Paint::Linear(prev_lin.clone());
+
+        for angle in [0.0_f32, 360.0, 0.02, 359.98] {
+            let fill = linear_fill(angle, &[(0.0, green()), (1.0, blue())]);
+            let Paint::Linear(next) = ui_fill_to_core_paint(&fill, Some(&prev)) else {
+                panic!("expected linear");
+            };
+            assert!(
+                (next.start.x - prev_lin.start.x).abs() < 1e-5
+                    && (next.start.y - prev_lin.start.y).abs() < 1e-5
+                    && (next.end.x - prev_lin.end.x).abs() < 1e-5
+                    && (next.end.y - prev_lin.end.y).abs() < 1e-5,
+                "angle {angle} shifted handles to {:?} -> {:?}",
+                next.start,
+                next.end
+            );
+        }
+    }
+
+    #[test]
+    fn switching_from_solid_to_linear_uses_from_angle_span() {
+        let prev = Paint::Solid(red());
+        let fill = linear_fill(90.0, &[(0.0, red()), (1.0, blue())]);
+        let Paint::Linear(next) = ui_fill_to_core_paint(&fill, Some(&prev)) else {
+            panic!("expected linear");
+        };
+        let expected = LinearGradient::from_angle(
+            90.0,
+            vec![
+                duckx_core::GradientStop::new(0.0, red()),
+                duckx_core::GradientStop::new(1.0, blue()),
+            ],
+        );
+        assert!((next.start.x - expected.start.x).abs() < 1e-4);
+        assert!((next.start.y - expected.start.y).abs() < 1e-4);
+        assert!((next.end.x - expected.end.x).abs() < 1e-4);
+        assert!((next.end.y - expected.end.y).abs() < 1e-4);
+        assert_eq!(next.transform, None);
+        assert_eq!(next.spread, GradientSpread::Pad);
     }
 }
