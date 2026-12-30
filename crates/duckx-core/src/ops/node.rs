@@ -1029,3 +1029,269 @@ mod tests {
         );
     }
 }
+
+/// Undoable update of an [`NodeKind::Ai`] node's cached output fields and optional image asset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetAiNodeOutput {
+    pub id: ObjectId,
+    pub text: Option<String>,
+    pub svg: Option<String>,
+    pub any: Option<String>,
+    pub image_bytes: Option<Vec<u8>>,
+}
+
+impl OneShot for SetAiNodeOutput {
+    type Output = Option<crate::AssetId>;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        matches!(
+            document.object_payload(self.id),
+            Some(Payload::Node(n)) if matches!(n.params, NodeParams::Ai(_))
+        )
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<Option<crate::AssetId>> {
+        let Some(before) = session.document.object_payload(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Payload::Node(mut node) = before.clone() else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let NodeParams::Ai(ref mut ai) = node.params else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+
+        let staged_asset = self
+            .image_bytes
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map(|b| session.document.stage_asset(b));
+
+        if let Some(t) = self.text {
+            ai.last_text = t;
+        }
+        if let Some(s) = self.svg {
+            ai.last_svg = s;
+        }
+        if let Some(a) = self.any {
+            ai.last_any = a;
+        }
+        if let Some(asset) = staged_asset {
+            ai.last_image_asset = Some(asset);
+        }
+
+        let after = Payload::Node(node);
+        if before == after {
+            if let Some(asset) = staged_asset {
+                session.document.release_asset(asset);
+            }
+            return OpResult::Done(staged_asset);
+        }
+        let replaced = session.document.replace_payload(self.id, after.clone());
+        if let Some(asset) = staged_asset {
+            // replace_payload retained the new payload's asset; release staging ref.
+            session.document.release_asset(asset);
+        }
+        if !replaced {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        session.commit(
+            CommittedEdit::Node,
+            vec![ObjectDelta::Payload {
+                id: self.id,
+                before,
+                after,
+            }],
+        );
+        OpResult::Done(staged_asset)
+    }
+}
+
+/// Persists the extracted OCR text onto a [`crate::data::NodeKind::ImageToText`] node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetOcrNodeOutput {
+    pub id: ObjectId,
+    pub text: String,
+}
+
+impl OneShot for SetOcrNodeOutput {
+    type Output = ();
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        matches!(
+            document.object_payload(self.id),
+            Some(Payload::Node(n)) if matches!(n.params, NodeParams::ImageToText(_))
+        )
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<()> {
+        let Some(before) = session.document.object_payload(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Payload::Node(mut node) = before.clone() else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let NodeParams::ImageToText(ref mut ocr) = node.params else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        if ocr.last_text == self.text {
+            return OpResult::Done(());
+        }
+        ocr.last_text = self.text;
+        let after = Payload::Node(node);
+        if !session.document.replace_payload(self.id, after.clone()) {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        session.commit(
+            CommittedEdit::Node,
+            vec![ObjectDelta::Payload {
+                id: self.id,
+                before,
+                after,
+            }],
+        );
+        OpResult::Done(())
+    }
+}
+
+/// Undoable replacement of a [`Payload::Svg`] object's raw SVG bytes and intrinsic size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplaceSvgBytes {
+    pub id: ObjectId,
+    pub bytes: Vec<u8>,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl OneShot for ReplaceSvgBytes {
+    type Output = Option<crate::AssetId>;
+
+    fn poll(&self, document: &Document, _context: &Context) -> bool {
+        !self.bytes.is_empty() && matches!(document.object_payload(self.id), Some(Payload::Svg(_)))
+    }
+
+    fn execute(self, session: &mut Session) -> OpResult<Option<crate::AssetId>> {
+        if self.bytes.is_empty() {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        let Some(before) = session.document.object_payload(self.id) else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let Payload::Svg(mut svg) = before.clone() else {
+            return OpResult::Rejected(OpReject::PollFailed);
+        };
+        let staged = session.document.stage_asset(&self.bytes);
+        svg.asset = staged;
+        svg.width = self.width.max(1.0);
+        svg.height = self.height.max(1.0);
+        let after = Payload::Svg(svg);
+        if before == after {
+            session.document.release_asset(staged);
+            return OpResult::Done(Some(staged));
+        }
+        let replaced = session.document.replace_payload(self.id, after.clone());
+        session.document.release_asset(staged);
+        if !replaced {
+            return OpResult::Rejected(OpReject::PollFailed);
+        }
+        session.commit(
+            CommittedEdit::Node,
+            vec![ObjectDelta::Payload {
+                id: self.id,
+                before,
+                after,
+            }],
+        );
+        OpResult::Done(Some(staged))
+    }
+}
+
+#[cfg(test)]
+mod ai_target_tests {
+    use super::*;
+    use crate::math::Transform2D;
+    use crate::ops::{AddObject, ConnectSockets, NewObject};
+    use crate::{NodeKind, NodePayload, Rgba, SocketKey, Text};
+
+    #[test]
+    fn connected_text_targets_and_replace_svg_bytes_undo_redo() {
+        let mut session = Session::new(crate::Vec2::new(800.0, 600.0));
+        let OpResult::Done(ai_id) = session.exec(AddObject {
+            name: "AI".into(),
+            object: NewObject::Node(NodePayload::new(NodeKind::Ai)),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add ai");
+        };
+        let OpResult::Done(text_id) = session.exec(AddObject {
+            name: "Label".into(),
+            object: NewObject::Text(Text::new("This is wrong")),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add text");
+        };
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: ai_id,
+                    from_socket: SocketKey::TEXT,
+                    to_object: text_id,
+                    to_socket: SocketKey::TEXT,
+                })
+                .is_done()
+        );
+        assert_eq!(session.document().connected_text_targets(ai_id), vec![text_id]);
+
+        let svg_a = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#;
+        let svg_b = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"></svg>"#;
+        let OpResult::Done(svg_id) = session.exec(AddObject {
+            name: "Icon".into(),
+            object: NewObject::Svg {
+                width: 10.0,
+                height: 10.0,
+                color: Rgba::BLACK,
+                preserve_colors: true,
+                bytes: svg_a.to_vec(),
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add svg");
+        };
+        let Some(Payload::Svg(before_svg)) = session.document().object_payload(svg_id) else {
+            panic!("svg payload");
+        };
+
+        assert!(
+            session
+                .exec(ReplaceSvgBytes {
+                    id: svg_id,
+                    bytes: svg_b.to_vec(),
+                    width: 40.0,
+                    height: 20.0,
+                })
+                .is_done()
+        );
+        let Some(Payload::Svg(after_svg)) = session.document().object_payload(svg_id) else {
+            panic!("svg payload after");
+        };
+        assert_eq!((after_svg.width, after_svg.height), (40.0, 20.0));
+        assert_ne!(after_svg.asset, before_svg.asset);
+
+        assert!(session.undo());
+        let Some(Payload::Svg(reverted)) = session.document().object_payload(svg_id) else {
+            panic!("svg payload undo");
+        };
+        assert_eq!((reverted.width, reverted.height), (10.0, 10.0));
+        assert_eq!(reverted.asset, before_svg.asset);
+
+        assert!(session.redo());
+        let Some(Payload::Svg(redone)) = session.document().object_payload(svg_id) else {
+            panic!("svg payload redo");
+        };
+        assert_eq!((redone.width, redone.height), (40.0, 20.0));
+        assert_eq!(redone.asset, after_svg.asset);
+    }
+}

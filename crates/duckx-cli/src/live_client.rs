@@ -193,6 +193,7 @@ pub(crate) fn cmd_live(args: &[String]) -> Result<String, CliError> {
                         name: None,
                         parent: None,
                         in_rect: None,
+                        in_viewport: false,
                         full: false,
                         sockets: false,
                         text: true,
@@ -207,6 +208,37 @@ pub(crate) fn cmd_live(args: &[String]) -> Result<String, CliError> {
                     .to_string())
             } else {
                 let data = send_live_request(&inst, LiveRequest::Context)?;
+                serde_json::to_string_pretty(&data).map_err(|e| CliError::parse(e.to_string()))
+            }
+        }
+        "viewport" => {
+            let inst = resolve_live_instance(inst_target()).map_err(CliError::not_found)?;
+            let data = send_live_request(
+                &inst,
+                LiveRequest::Inspect {
+                    mode: "viewport".to_string(),
+                    ref_selector: None,
+                    tree: false,
+                    keys: Vec::new(),
+                    kind: None,
+                    name: None,
+                    parent: None,
+                    in_rect: None,
+                    in_viewport: false,
+                    full: false,
+                    sockets: false,
+                    text: as_text && !as_json,
+                    width: None,
+                    height: None,
+                },
+            )?;
+            if as_text && !as_json {
+                Ok(data
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string())
+            } else {
                 serde_json::to_string_pretty(&data).map_err(|e| CliError::parse(e.to_string()))
             }
         }

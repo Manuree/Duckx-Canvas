@@ -17,6 +17,7 @@ flate2.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "exr", "tga", "hdr", "qoi", "pnm", "ff", "dds"] }
 indexmap = "2"
 postcard.workspace = true
+regex.workspace = true
 rstar = "0.14"
 serde.workspace = true
 serde_json.workspace = true

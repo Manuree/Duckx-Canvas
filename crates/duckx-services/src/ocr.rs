@@ -2,7 +2,7 @@
 //! - Built-in local `openthaiv2` (OpenThai 2.2 OCR Text, Thai + English, Apache-2.0, `rten` ONNX)
 //! - Built-in local `ppocrv6` (PP-OCRv6 Tiny, 50 languages, Apache-2.0, `rten` ONNX)
 //! - Built-in local `ocrs` / `rten` (legacy English/Latin, cached under `models/ocr/ocrs/`)
-//! - Vision LLM via [`crate::ai`] (`Bionic LMStudio`, `Ollama`, `OpenAI-compatible`, `OpenRouter`)
+//! - Vision LLM via [`crate::ai`] (`Bionic LMStudio`, `Ollama`, `OpenAI-compatible`, `OpenRouter`, `Google Gemini`)
 //! - Forward-compatible `ModelTarget::LocalFile` hook for Stage 3 Python Plugin Worker
 
 use std::fs;
@@ -372,6 +372,7 @@ pub fn run_ocr_with_options(
                     temperature: 0.0,
                     think_override: Some(false),
                     cancel: opts.cancel,
+                    ..CompleteOptions::default()
                 },
             )?;
             Ok(OcrOutcome {

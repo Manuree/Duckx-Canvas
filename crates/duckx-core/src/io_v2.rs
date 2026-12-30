@@ -592,6 +592,49 @@ pub(crate) struct V2ThresholdParams {
     pub(crate) threshold: f32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ImageToAsciiParams {
+    #[serde(default)]
+    pub(crate) charset: String,
+    #[serde(default)]
+    pub(crate) custom_chars: String,
+    #[serde(default)]
+    pub(crate) dither: String,
+    #[serde(default = "default_v2_ascii_width")]
+    pub(crate) width: usize,
+    #[serde(default)]
+    pub(crate) height: Option<usize>,
+    #[serde(default)]
+    pub(crate) brightness: f32,
+    #[serde(default)]
+    pub(crate) contrast: f32,
+    #[serde(default)]
+    pub(crate) invert: bool,
+    #[serde(default = "default_v2_ascii_threshold")]
+    pub(crate) threshold: f32,
+    #[serde(default = "default_v2_ascii_cell_aspect")]
+    pub(crate) cell_aspect: f32,
+    #[serde(default = "default_v2_true")]
+    pub(crate) resize_board: bool,
+}
+
+fn default_v2_ascii_width() -> usize {
+    64
+}
+
+fn default_v2_ascii_threshold() -> f32 {
+    0.5
+}
+
+fn default_v2_ascii_cell_aspect() -> f32 {
+    crate::data::AsciiArtboard::DEFAULT_CELL_W / crate::data::AsciiArtboard::DEFAULT_CELL_H
+}
+
+fn default_v2_true() -> bool {
+    true
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct V2ChromaKeyParams {
@@ -1232,6 +1275,294 @@ pub(crate) struct V2BooleanParams {
     pub(crate) value: bool,
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2PromptParams {
+    #[serde(default)]
+    pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) attachments: Vec<crate::data::PromptAttachment>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2TextParams {
+    #[serde(default)]
+    pub(crate) value: String,
+}
+
+fn default_to_text_data_type() -> String {
+    "number".to_string()
+}
+fn default_to_text_color_format() -> String {
+    "hex".to_string()
+}
+fn default_to_text_color() -> [f32; 4] {
+    [1.0, 1.0, 1.0, 1.0]
+}
+fn default_to_text_decimals() -> i32 {
+    -1
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ToTextParams {
+    #[serde(default = "default_to_text_data_type")]
+    pub(crate) data_type: String,
+    #[serde(default)]
+    pub(crate) number: f32,
+    #[serde(default)]
+    pub(crate) bool_val: bool,
+    #[serde(default)]
+    pub(crate) vec2: [f32; 2],
+    #[serde(default = "default_to_text_color")]
+    pub(crate) color: [f32; 4],
+    #[serde(default = "default_to_text_decimals")]
+    pub(crate) decimals: i32,
+    #[serde(default)]
+    pub(crate) pad_width: u8,
+    #[serde(default = "default_to_text_color_format")]
+    pub(crate) color_format: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ParseTextParams {
+    #[serde(default = "default_to_text_data_type")]
+    pub(crate) target: String,
+    #[serde(default)]
+    pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) fallback_num: f32,
+    #[serde(default)]
+    pub(crate) fallback_bool: bool,
+    #[serde(default = "default_to_text_color")]
+    pub(crate) fallback_color: [f32; 4],
+}
+
+fn default_join_delimiter() -> String {
+    " ".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2JoinTextParams {
+    #[serde(default = "default_join_delimiter")]
+    pub(crate) delimiter: String,
+    #[serde(default = "default_true")]
+    pub(crate) skip_empty: bool,
+}
+
+fn default_template_text() -> String {
+    "{a} {b}".to_string()
+}
+fn default_template_slot_count() -> usize {
+    crate::data::DEFAULT_TEMPLATE_SLOTS
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2TextTemplateParams {
+    #[serde(default = "default_template_text")]
+    pub(crate) template: String,
+    #[serde(default = "default_template_slot_count")]
+    pub(crate) slot_count: usize,
+    #[serde(default)]
+    pub(crate) slot_defaults: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ReplaceTextParams {
+    #[serde(default)]
+    pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) find: String,
+    #[serde(default)]
+    pub(crate) replace: String,
+    #[serde(default)]
+    pub(crate) use_regex: bool,
+    #[serde(default = "default_true")]
+    pub(crate) case_sensitive: bool,
+    #[serde(default = "default_true")]
+    pub(crate) replace_all: bool,
+}
+
+fn default_transform_op() -> String {
+    "uppercase".to_string()
+}
+fn default_transform_width() -> u32 {
+    crate::data::DEFAULT_TEXT_WRAP_WIDTH
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2TextTransformParams {
+    #[serde(default = "default_transform_op")]
+    pub(crate) op: String,
+    #[serde(default)]
+    pub(crate) text: String,
+    #[serde(default = "default_transform_width")]
+    pub(crate) width: u32,
+}
+
+fn default_slice_mode() -> String {
+    "slice".to_string()
+}
+fn default_slice_length() -> i32 {
+    -1
+}
+fn default_slice_delimiter() -> String {
+    ",".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2SliceSplitTextParams {
+    #[serde(default = "default_slice_mode")]
+    pub(crate) mode: String,
+    #[serde(default)]
+    pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) start: i32,
+    #[serde(default = "default_slice_length")]
+    pub(crate) length: i32,
+    #[serde(default = "default_slice_delimiter")]
+    pub(crate) delimiter: String,
+    #[serde(default)]
+    pub(crate) index: i32,
+    #[serde(default)]
+    pub(crate) pattern: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2TextInfoParams {
+    #[serde(default)]
+    pub(crate) text: String,
+}
+
+fn default_match_op() -> String {
+    "contains".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2TextMatchParams {
+    #[serde(default = "default_match_op")]
+    pub(crate) op: String,
+    #[serde(default)]
+    pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) pattern: String,
+    #[serde(default)]
+    pub(crate) case_sensitive: bool,
+}
+
+fn default_tti_text() -> String {
+    "Hello Duckx".to_string()
+}
+fn default_tti_font_size() -> f32 {
+    48.0
+}
+fn default_tti_font_weight() -> u16 {
+    400
+}
+fn default_tti_align() -> String {
+    "left".to_string()
+}
+fn default_tti_line_height() -> f32 {
+    1.25
+}
+fn default_tti_color() -> [f32; 4] {
+    [0.1, 0.1, 0.12, 1.0]
+}
+fn default_tti_bg() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 0.0]
+}
+fn default_tti_width() -> u32 {
+    0
+}
+fn default_tti_padding() -> u32 {
+    16
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2TextToImageParams {
+    #[serde(default = "default_tti_text")]
+    pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) font_family: String,
+    #[serde(default = "default_tti_font_size")]
+    pub(crate) font_size: f32,
+    #[serde(default = "default_tti_font_weight")]
+    pub(crate) font_weight: u16,
+    #[serde(default)]
+    pub(crate) italic: bool,
+    #[serde(default = "default_tti_align")]
+    pub(crate) align: String,
+    #[serde(default = "default_tti_line_height")]
+    pub(crate) line_height: f32,
+    #[serde(default = "default_tti_color")]
+    pub(crate) color: [f32; 4],
+    #[serde(default = "default_tti_bg")]
+    pub(crate) bg_color: [f32; 4],
+    #[serde(default = "default_tti_width")]
+    pub(crate) width: u32,
+    #[serde(default)]
+    pub(crate) height: u32,
+    #[serde(default = "default_tti_padding")]
+    pub(crate) padding: u32,
+    #[serde(default)]
+    pub(crate) corner_radius: u32,
+}
+
+fn default_ocr_engine() -> String {
+    "auto".to_string()
+}
+fn default_ocr_mode() -> String {
+    "plain".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2ImageToTextParams {
+    #[serde(default = "default_ocr_engine")]
+    pub(crate) engine: String,
+    #[serde(default = "default_ocr_mode")]
+    pub(crate) output_mode: String,
+    #[serde(default)]
+    pub(crate) last_text: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct V2AiParams {
+    /// Legacy field accepted on load so older `.duckx` files still open cleanly.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) prompt: String,
+    #[serde(default)]
+    pub(crate) system_prompt: String,
+    #[serde(default)]
+    pub(crate) provider_id: String,
+    #[serde(default)]
+    pub(crate) model: String,
+    #[serde(default)]
+    pub(crate) output_mode: String,
+    /// Legacy field accepted on load so older `.duckx` files still open cleanly.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) file_path: String,
+    #[serde(default)]
+    pub(crate) last_text: String,
+    #[serde(default)]
+    pub(crate) last_svg: String,
+    #[serde(default)]
+    pub(crate) last_any: String,
+    #[serde(default)]
+    pub(crate) last_image_asset: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct V2LogicParams {
@@ -1813,6 +2144,23 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize threshold"),
             None,
         ),
+        NodeParams::ImageToAscii(opts) => (
+            serde_json::to_value(V2ImageToAsciiParams {
+                charset: opts.charset.as_str().to_string(),
+                custom_chars: opts.custom_chars.clone(),
+                dither: opts.dither.as_str().to_string(),
+                width: opts.width,
+                height: opts.height,
+                brightness: opts.brightness,
+                contrast: opts.contrast,
+                invert: opts.invert,
+                threshold: opts.threshold,
+                cell_aspect: opts.cell_aspect,
+                resize_board: opts.resize_board,
+            })
+            .expect("serialize image_to_ascii"),
+            None,
+        ),
         NodeParams::ChromaKey {
             key_r,
             key_g,
@@ -2351,6 +2699,204 @@ pub(crate) fn node_to_serde_parts(
             .expect("serialize rasterize"),
             None,
         ),
+        NodeParams::Prompt { text, attachments } => (
+            serde_json::to_value(V2PromptParams {
+                text: text.clone(),
+                attachments: attachments.clone(),
+            })
+            .expect("serialize prompt"),
+            None,
+        ),
+        NodeParams::Text { value } => (
+            serde_json::to_value(V2TextParams {
+                value: value.clone(),
+            })
+            .expect("serialize text"),
+            None,
+        ),
+        NodeParams::ToText {
+            data_type,
+            number,
+            bool_val,
+            vec2,
+            color,
+            decimals,
+            pad_width,
+            color_format,
+        } => (
+            serde_json::to_value(V2ToTextParams {
+                data_type: data_type.as_str().to_string(),
+                number: *number,
+                bool_val: *bool_val,
+                vec2: *vec2,
+                color: *color,
+                decimals: *decimals,
+                pad_width: *pad_width,
+                color_format: color_format.as_str().to_string(),
+            })
+            .expect("serialize to_text"),
+            None,
+        ),
+        NodeParams::ParseText {
+            target,
+            text,
+            fallback_num,
+            fallback_bool,
+            fallback_color,
+        } => (
+            serde_json::to_value(V2ParseTextParams {
+                target: target.as_str().to_string(),
+                text: text.clone(),
+                fallback_num: *fallback_num,
+                fallback_bool: *fallback_bool,
+                fallback_color: *fallback_color,
+            })
+            .expect("serialize parse_text"),
+            None,
+        ),
+        NodeParams::JoinText {
+            delimiter,
+            skip_empty,
+        } => (
+            serde_json::to_value(V2JoinTextParams {
+                delimiter: delimiter.clone(),
+                skip_empty: *skip_empty,
+            })
+            .expect("serialize join_text"),
+            None,
+        ),
+        NodeParams::TextTemplate {
+            template,
+            slot_count,
+            slot_defaults,
+        } => (
+            serde_json::to_value(V2TextTemplateParams {
+                template: template.clone(),
+                slot_count: *slot_count,
+                slot_defaults: slot_defaults.clone(),
+            })
+            .expect("serialize text_template"),
+            None,
+        ),
+        NodeParams::ReplaceText {
+            text,
+            find,
+            replace,
+            use_regex,
+            case_sensitive,
+            replace_all,
+        } => (
+            serde_json::to_value(V2ReplaceTextParams {
+                text: text.clone(),
+                find: find.clone(),
+                replace: replace.clone(),
+                use_regex: *use_regex,
+                case_sensitive: *case_sensitive,
+                replace_all: *replace_all,
+            })
+            .expect("serialize replace_text"),
+            None,
+        ),
+        NodeParams::TextTransform { op, text, width } => (
+            serde_json::to_value(V2TextTransformParams {
+                op: op.as_str().to_string(),
+                text: text.clone(),
+                width: *width,
+            })
+            .expect("serialize text_transform"),
+            None,
+        ),
+        NodeParams::SliceSplitText {
+            mode,
+            text,
+            start,
+            length,
+            delimiter,
+            index,
+            pattern,
+        } => (
+            serde_json::to_value(V2SliceSplitTextParams {
+                mode: mode.as_str().to_string(),
+                text: text.clone(),
+                start: *start,
+                length: *length,
+                delimiter: delimiter.clone(),
+                index: *index,
+                pattern: pattern.clone(),
+            })
+            .expect("serialize slice_split_text"),
+            None,
+        ),
+        NodeParams::TextInfo { text } => (
+            serde_json::to_value(V2TextInfoParams { text: text.clone() })
+                .expect("serialize text_info"),
+            None,
+        ),
+        NodeParams::TextMatch {
+            op,
+            text,
+            pattern,
+            case_sensitive,
+        } => (
+            serde_json::to_value(V2TextMatchParams {
+                op: op.as_str().to_string(),
+                text: text.clone(),
+                pattern: pattern.clone(),
+                case_sensitive: *case_sensitive,
+            })
+            .expect("serialize text_match"),
+            None,
+        ),
+        NodeParams::TextToImage(params) => (
+            serde_json::to_value(V2TextToImageParams {
+                text: params.text.clone(),
+                font_family: params.font_family.clone(),
+                font_size: params.font_size,
+                font_weight: params.font_weight,
+                italic: params.italic,
+                align: match params.align {
+                    crate::TextAlign::Left => "left",
+                    crate::TextAlign::Center => "center",
+                    crate::TextAlign::Right => "right",
+                    crate::TextAlign::Justify => "justify",
+                }
+                .to_string(),
+                line_height: params.line_height,
+                color: params.color,
+                bg_color: params.bg_color,
+                width: params.width,
+                height: params.height,
+                padding: params.padding,
+                corner_radius: params.corner_radius,
+            })
+            .expect("serialize text_to_image"),
+            None,
+        ),
+        NodeParams::ImageToText(ocr) => (
+            serde_json::to_value(V2ImageToTextParams {
+                engine: ocr.engine.as_str().to_string(),
+                output_mode: ocr.output_mode.as_str().to_string(),
+                last_text: ocr.last_text.clone(),
+            })
+            .expect("serialize image_to_text"),
+            None,
+        ),
+        NodeParams::Ai(ai) => (
+            serde_json::to_value(V2AiParams {
+                prompt: String::new(),
+                system_prompt: ai.system_prompt.clone(),
+                provider_id: ai.provider_id.clone(),
+                model: ai.model.clone(),
+                output_mode: ai.output_mode.as_str().to_string(),
+                file_path: String::new(),
+                last_text: ai.last_text.clone(),
+                last_svg: ai.last_svg.clone(),
+                last_any: ai.last_any.clone(),
+                last_image_asset: ai.last_image_asset.map(|id| id.to_string()),
+            })
+            .expect("serialize ai node"),
+            None,
+        ),
         NodeParams::Custom(custom) => {
             kind = if custom.type_id.starts_with("plugin:") {
                 custom.type_id.clone()
@@ -2565,6 +3111,24 @@ pub(crate) fn node_from_serde_parts(
             NodeParams::Threshold {
                 threshold: p.threshold,
             }
+        }
+        NodeKind::ImageToAscii => {
+            let p: V2ImageToAsciiParams = serde_json::from_value(params_val)?;
+            NodeParams::ImageToAscii(crate::data::AsciiImageOptions {
+                charset: crate::data::AsciiCharsetKind::parse(&p.charset),
+                custom_chars: p.custom_chars,
+                dither: crate::data::AsciiDither::parse(&p.dither),
+                width: p.width.clamp(4, crate::data::AsciiArtboard::MAX_GRID_DIM),
+                height: p
+                    .height
+                    .map(|h| h.clamp(3, crate::data::AsciiArtboard::MAX_GRID_DIM)),
+                brightness: p.brightness.clamp(-1.0, 1.0),
+                contrast: p.contrast.clamp(-1.0, 1.0),
+                invert: p.invert,
+                threshold: p.threshold.clamp(0.0, 1.0),
+                cell_aspect: p.cell_aspect.clamp(0.2, 2.0),
+                resize_board: p.resize_board,
+            })
         }
         NodeKind::ChromaKey => {
             let p: V2ChromaKeyParams = serde_json::from_value(params_val)?;
@@ -3099,6 +3663,184 @@ pub(crate) fn node_from_serde_parts(
             NodeParams::Rasterize {
                 scale: sanitize_raster_scale(p.scale),
             }
+        }
+        NodeKind::Prompt => {
+            let p: V2PromptParams = serde_json::from_value(params_val)?;
+            let mut params = NodeParams::Prompt {
+                text: p.text,
+                attachments: p.attachments,
+            };
+            params.sanitize();
+            params
+        }
+        NodeKind::Text => {
+            let p: V2TextParams = serde_json::from_value(params_val)?;
+            NodeParams::Text { value: p.value }
+        }
+        NodeKind::ToText => {
+            let p: V2ToTextParams = serde_json::from_value(params_val)?;
+            let data_type = crate::data::ToTextDataType::parse(&p.data_type)
+                .ok_or(IoError::Invalid("unknown to_text data_type"))?;
+            let color_format = crate::data::ToTextColorFormat::parse(&p.color_format)
+                .ok_or(IoError::Invalid("unknown to_text color_format"))?;
+            let mut params = NodeParams::ToText {
+                data_type,
+                number: p.number,
+                bool_val: p.bool_val,
+                vec2: p.vec2,
+                color: p.color,
+                decimals: p.decimals,
+                pad_width: p.pad_width,
+                color_format,
+            };
+            params.sanitize();
+            params
+        }
+        NodeKind::ParseText => {
+            let p: V2ParseTextParams = serde_json::from_value(params_val)?;
+            let target = crate::data::ParseTextTarget::parse(&p.target)
+                .ok_or(IoError::Invalid("unknown parse_text target"))?;
+            let mut params = NodeParams::ParseText {
+                target,
+                text: p.text,
+                fallback_num: p.fallback_num,
+                fallback_bool: p.fallback_bool,
+                fallback_color: p.fallback_color,
+            };
+            params.sanitize();
+            params
+        }
+        NodeKind::JoinText => {
+            let p: V2JoinTextParams = serde_json::from_value(params_val)?;
+            NodeParams::JoinText {
+                delimiter: p.delimiter,
+                skip_empty: p.skip_empty,
+            }
+        }
+        NodeKind::TextTemplate => {
+            let p: V2TextTemplateParams = serde_json::from_value(params_val)?;
+            let mut params = NodeParams::TextTemplate {
+                template: p.template,
+                slot_count: p.slot_count,
+                slot_defaults: p.slot_defaults,
+            };
+            params.sanitize();
+            params
+        }
+        NodeKind::ReplaceText => {
+            let p: V2ReplaceTextParams = serde_json::from_value(params_val)?;
+            NodeParams::ReplaceText {
+                text: p.text,
+                find: p.find,
+                replace: p.replace,
+                use_regex: p.use_regex,
+                case_sensitive: p.case_sensitive,
+                replace_all: p.replace_all,
+            }
+        }
+        NodeKind::TextTransform => {
+            let p: V2TextTransformParams = serde_json::from_value(params_val)?;
+            let op = crate::data::TextTransformOp::parse(&p.op)
+                .ok_or(IoError::Invalid("unknown text_transform op"))?;
+            let mut params = NodeParams::TextTransform {
+                op,
+                text: p.text,
+                width: p.width,
+            };
+            params.sanitize();
+            params
+        }
+        NodeKind::SliceSplitText => {
+            let p: V2SliceSplitTextParams = serde_json::from_value(params_val)?;
+            let mode = crate::data::SliceSplitMode::parse(&p.mode)
+                .ok_or(IoError::Invalid("unknown slice_split_text mode"))?;
+            NodeParams::SliceSplitText {
+                mode,
+                text: p.text,
+                start: p.start,
+                length: p.length,
+                delimiter: p.delimiter,
+                index: p.index,
+                pattern: p.pattern,
+            }
+        }
+        NodeKind::TextInfo => {
+            let p: V2TextInfoParams = serde_json::from_value(params_val)?;
+            NodeParams::TextInfo { text: p.text }
+        }
+        NodeKind::TextMatch => {
+            let p: V2TextMatchParams = serde_json::from_value(params_val)?;
+            let op = crate::data::TextMatchOp::parse(&p.op)
+                .ok_or(IoError::Invalid("unknown text_match op"))?;
+            NodeParams::TextMatch {
+                op,
+                text: p.text,
+                pattern: p.pattern,
+                case_sensitive: p.case_sensitive,
+            }
+        }
+        NodeKind::TextToImage => {
+            let p: V2TextToImageParams = serde_json::from_value(params_val)?;
+            let align = match p.align.trim().to_ascii_lowercase().as_str() {
+                "center" => crate::TextAlign::Center,
+                "right" => crate::TextAlign::Right,
+                "justify" => crate::TextAlign::Justify,
+                _ => crate::TextAlign::Left,
+            };
+            let mut params = crate::TextToImageParams {
+                text: p.text,
+                font_family: p.font_family,
+                font_size: p.font_size,
+                font_weight: p.font_weight,
+                italic: p.italic,
+                align,
+                line_height: p.line_height,
+                color: p.color,
+                bg_color: p.bg_color,
+                width: p.width,
+                height: p.height,
+                padding: p.padding,
+                corner_radius: p.corner_radius,
+            };
+            params.sanitize();
+            NodeParams::TextToImage(params)
+        }
+        NodeKind::ImageToText => {
+            let p: V2ImageToTextParams = serde_json::from_value(params_val)?;
+            let engine = crate::OcrNodeEngine::parse(&p.engine)
+                .ok_or(IoError::Invalid("unknown image_to_text engine"))?;
+            let output_mode = crate::OcrNodeOutputMode::parse(&p.output_mode)
+                .ok_or(IoError::Invalid("unknown image_to_text output_mode"))?;
+            NodeParams::ImageToText(crate::ImageToTextParams {
+                engine,
+                output_mode,
+                last_text: p.last_text,
+            })
+        }
+        NodeKind::Ai => {
+            let p: V2AiParams = serde_json::from_value(params_val)?;
+            let output_mode = crate::data::AiOutputMode::parse(&p.output_mode).unwrap_or_default();
+            let last_image_asset = p.last_image_asset.as_deref().and_then(|hex| {
+                let s = hex.trim();
+                if s.len() != crate::AssetId::LEN * 2 {
+                    return None;
+                }
+                let mut bytes = [0u8; crate::AssetId::LEN];
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+                }
+                Some(crate::AssetId::from_digest(bytes))
+            });
+            NodeParams::Ai(crate::data::AiNodeParams {
+                system_prompt: p.system_prompt,
+                provider_id: p.provider_id,
+                model: p.model,
+                output_mode,
+                last_text: p.last_text,
+                last_svg: p.last_svg,
+                last_any: p.last_any,
+                last_image_asset,
+            })
         }
         NodeKind::Custom => NodeParams::Custom(parse_custom_node_fallback(kind_str, params_val)),
     };

@@ -120,6 +120,10 @@ impl AppPaths {
         self.config_dir.join("font_favorites.json")
     }
 
+    pub fn prompt_palette_path(&self) -> PathBuf {
+        self.config_dir.join("prompt_palette.json")
+    }
+
     pub fn live_dir(&self) -> PathBuf {
         self.config_dir.join("live")
     }

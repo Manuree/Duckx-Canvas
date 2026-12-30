@@ -5,7 +5,7 @@
 //! - Built-in local `ppocrv6` (PP-OCRv6 Tiny, 50 languages, Apache-2.0)
 //! - Built-in local `ocrs` / `rten` (legacy English/Latin, cached under `models/ocr/ocrs/`)
 //! - Vision LLM via any configured AI provider (`Bionic LMStudio`, `Ollama`,
-//!   `OpenAI-compatible`, `OpenRouter`, or custom named providers)
+//!   `OpenAI-compatible`, `OpenRouter`, `Google Gemini`, or custom named providers)
 //!
 //! Execution runs on a background thread tracked by [`TaskManager`]
 //! (`TaskKind::AiRequest`) with cancellation support and on-canvas progress.

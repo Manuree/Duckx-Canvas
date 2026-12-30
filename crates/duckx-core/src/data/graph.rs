@@ -863,6 +863,27 @@ impl Document {
         })
     }
 
+    /// Returns all canvas [`Payload::AsciiArtboard`] objects connected to `source_id`'s `Text` output.
+    pub fn connected_ascii_targets(&self, source_id: ObjectId) -> Vec<ObjectId> {
+        self.collect_connected_targets(source_id, SocketKey::TEXT, SocketKey::TEXT, |payload| {
+            matches!(payload, Payload::AsciiArtboard(_))
+        })
+    }
+
+    /// Returns all canvas text-like objects (`Text`, `Markdown`, `CodeBlock`, `Bookmark`)
+    /// connected to `source_id`'s `Text` output.
+    pub fn connected_text_targets(&self, source_id: ObjectId) -> Vec<ObjectId> {
+        self.collect_connected_targets(source_id, SocketKey::TEXT, SocketKey::TEXT, |payload| {
+            matches!(
+                payload,
+                Payload::Text(_)
+                    | Payload::Markdown(_)
+                    | Payload::CodeBlock(_)
+                    | Payload::Bookmark(_)
+            )
+        })
+    }
+
     /// Returns all canvas [`Payload::Path`] objects connected to `source_id`'s `Text` output.
     pub fn connected_outline_text_targets(&self, source_id: ObjectId) -> Vec<ObjectId> {
         self.collect_connected_targets(source_id, SocketKey::TEXT, SocketKey::PATH, |payload| {
@@ -957,6 +978,24 @@ impl Document {
                         )),
                         _ => Some(crate::Rgba::new(1.0, 1.0, 1.0, 1.0)),
                     }
+                }
+                NodeParams::ParseText {
+                    target: crate::ParseTextTarget::Color,
+                    text,
+                    fallback_color,
+                    ..
+                } if sock == SocketKey::VALUE => {
+                    let mut stack = HashSet::new();
+                    let raw = self
+                        .wired_text(obj, SocketKey::TEXT, &mut stack)
+                        .unwrap_or_else(|| text.clone());
+                    let fb = self
+                        .effective_input(obj, SocketKey::FALLBACK)
+                        .and_then(|(src, src_sock)| self.eval_color_output(src, src_sock))
+                        .map(|c| [c.r, c.g, c.b, c.a])
+                        .unwrap_or(*fallback_color);
+                    let (rgba, _) = crate::eval_parse_color(&raw, fb);
+                    Some(crate::Rgba::new(rgba[0], rgba[1], rgba[2], rgba[3]))
                 }
                 _ => None,
             },
@@ -1108,9 +1147,43 @@ impl Document {
                 (Payload::Bookmark(bm), s) if s == SocketKey::TEXT => {
                     Some(ScalarValue::Text(bm.label.to_string()))
                 }
+                (Payload::AsciiArtboard(ascii), s) if s == SocketKey::TEXT => {
+                    Some(ScalarValue::Text(ascii.copy_text_raw()))
+                }
+                (Payload::AsciiArtboard(ascii), s) if s == SocketKey::WIDTH => {
+                    Some(ScalarValue::Number(ascii.grid_width as f32))
+                }
+                (Payload::AsciiArtboard(ascii), s) if s == SocketKey::HEIGHT => {
+                    Some(ScalarValue::Number(ascii.grid_height as f32))
+                }
                 (Payload::Node(node), s) => match (&node.params, s) {
                     (NodeParams::Value { value }, key) if key == SocketKey::VALUE => {
                         Some(ScalarValue::Number(*value))
+                    }
+                    (NodeParams::ImageToAscii(opts), key)
+                        if key == SocketKey::WIDTH || key == SocketKey::HEIGHT =>
+                    {
+                        let (img_w, img_h) =
+                            self.eval_wired_image_full_dims(id, SocketKey::IMAGE, stack)?;
+                        let mut eff_opts = opts.clone();
+                        let width = self.eval_number_input(
+                            id,
+                            SocketKey::WIDTH,
+                            opts.width as f32,
+                            stack,
+                        );
+                        eff_opts.width = width
+                            .round()
+                            .clamp(4.0, crate::data::AsciiArtboard::MAX_GRID_DIM as f32)
+                            as usize;
+                        let (out_w, out_h) = crate::data::ascii_convert::compute_ascii_image_dims(
+                            img_w, img_h, &eff_opts,
+                        );
+                        Some(ScalarValue::Number(if key == SocketKey::WIDTH {
+                            out_w as f32
+                        } else {
+                            out_h as f32
+                        }))
                     }
                     (NodeParams::Math { op, a, b, c, clamp }, key) if key == SocketKey::RESULT => {
                         let a_val = self.eval_number_input(id, SocketKey::A, *a, stack);
@@ -1209,6 +1282,347 @@ impl Document {
                     }
                     (NodeParams::Boolean { value }, key) if key == SocketKey::VALUE => {
                         Some(ScalarValue::Bool(*value))
+                    }
+                    (NodeParams::Text { value }, key) if key == SocketKey::TEXT => {
+                        Some(ScalarValue::Text(value.clone()))
+                    }
+                    (
+                        NodeParams::ToText {
+                            data_type,
+                            number,
+                            bool_val,
+                            vec2,
+                            color,
+                            decimals,
+                            pad_width,
+                            color_format,
+                        },
+                        key,
+                    ) if key == SocketKey::TEXT => {
+                        let out = match data_type {
+                            crate::ToTextDataType::Number => {
+                                let v = self.eval_number_input(id, SocketKey::VALUE, *number, stack);
+                                let dec = self
+                                    .eval_number_input(
+                                        id,
+                                        SocketKey::DECIMALS,
+                                        *decimals as f32,
+                                        stack,
+                                    )
+                                    .round() as i32;
+                                crate::eval_to_text_number(v, dec, *pad_width)
+                            }
+                            crate::ToTextDataType::Bool => {
+                                let b = self.eval_bool_input(id, SocketKey::VALUE, *bool_val, stack);
+                                crate::eval_to_text_bool(b)
+                            }
+                            crate::ToTextDataType::Vec2 => {
+                                let (vx, vy) = self.eval_vec2_input(
+                                    id,
+                                    SocketKey::VALUE,
+                                    (vec2[0], vec2[1]),
+                                    stack,
+                                );
+                                let dec = self
+                                    .eval_number_input(
+                                        id,
+                                        SocketKey::DECIMALS,
+                                        *decimals as f32,
+                                        stack,
+                                    )
+                                    .round() as i32;
+                                crate::eval_to_text_vec2(vx, vy, dec)
+                            }
+                            crate::ToTextDataType::Color => {
+                                let rgba = self
+                                    .effective_input(id, SocketKey::VALUE)
+                                    .and_then(|(src, sock)| self.eval_color_output(src, sock))
+                                    .map(|c| [c.r, c.g, c.b, c.a])
+                                    .unwrap_or(*color);
+                                crate::eval_to_text_color(rgba, *color_format)
+                            }
+                        };
+                        Some(ScalarValue::Text(out))
+                    }
+                    (
+                        NodeParams::ParseText {
+                            target,
+                            text,
+                            fallback_num,
+                            fallback_bool,
+                            fallback_color,
+                        },
+                        key,
+                    ) if key == SocketKey::VALUE || key == SocketKey::VALID => {
+                        let raw = self
+                            .wired_text(id, SocketKey::TEXT, stack)
+                            .unwrap_or_else(|| text.clone());
+                        match target {
+                            crate::ParseTextTarget::Number => {
+                                let fb = self.eval_number_input(
+                                    id,
+                                    SocketKey::FALLBACK,
+                                    *fallback_num,
+                                    stack,
+                                );
+                                let (v, valid) = crate::eval_parse_number(&raw, fb);
+                                if key == SocketKey::VALID {
+                                    Some(ScalarValue::Bool(valid))
+                                } else {
+                                    Some(ScalarValue::Number(v))
+                                }
+                            }
+                            crate::ParseTextTarget::Bool => {
+                                let fb = self.eval_bool_input(
+                                    id,
+                                    SocketKey::FALLBACK,
+                                    *fallback_bool,
+                                    stack,
+                                );
+                                let (b, valid) = crate::eval_parse_bool(&raw, fb);
+                                if key == SocketKey::VALID {
+                                    Some(ScalarValue::Bool(valid))
+                                } else {
+                                    Some(ScalarValue::Bool(b))
+                                }
+                            }
+                            crate::ParseTextTarget::Color => {
+                                let (_, valid) = crate::eval_parse_color(&raw, *fallback_color);
+                                if key == SocketKey::VALID {
+                                    Some(ScalarValue::Bool(valid))
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                    }
+                    (
+                        NodeParams::JoinText {
+                            delimiter,
+                            skip_empty,
+                        },
+                        key,
+                    ) if key == SocketKey::TEXT => {
+                        let delim = self
+                            .wired_text(id, SocketKey::DELIMITER, stack)
+                            .unwrap_or_else(|| delimiter.clone());
+                        let parts: Vec<String> = self
+                            .input_feeds(id)
+                            .into_iter()
+                            .filter(|(sock, _, _)| *sock == SocketKey::TEXTS)
+                            .filter_map(|(_, object, socket)| {
+                                self.eval_lightweight_inner(object, socket, stack)
+                                    .map(|v| match v {
+                                        ScalarValue::Text(s) => s,
+                                        other => other.format_compact(),
+                                    })
+                            })
+                            .collect();
+                        Some(ScalarValue::Text(crate::eval_join_text(
+                            &parts,
+                            &delim,
+                            *skip_empty,
+                        )))
+                    }
+                    (
+                        NodeParams::TextTemplate {
+                            template,
+                            slot_count,
+                            slot_defaults,
+                        },
+                        key,
+                    ) if key == SocketKey::TEXT => {
+                        let tpl = self
+                            .wired_text(id, SocketKey::TEMPLATE, stack)
+                            .unwrap_or_else(|| template.clone());
+                        let count = (*slot_count).clamp(1, crate::MAX_TEMPLATE_SLOTS);
+                        let mut slots = Vec::with_capacity(count);
+                        for (i, slot_key) in SocketKey::TEMPLATE_SLOTS[..count].iter().enumerate() {
+                            let val = if let Some((src, src_sock)) =
+                                self.effective_input(id, *slot_key)
+                            {
+                                if let Some(def) = self.get_socket(src, src_sock, SocketDir::Out)
+                                    && def.ty == crate::SocketType::Color
+                                    && let Some(c) = self.eval_color_output(src, src_sock)
+                                {
+                                    crate::eval_to_text_color(
+                                        [c.r, c.g, c.b, c.a],
+                                        crate::ToTextColorFormat::Hex,
+                                    )
+                                } else {
+                                    self.eval_lightweight_inner(src, src_sock, stack)
+                                        .map(|v| match v {
+                                            ScalarValue::Text(s) => s,
+                                            other => other.format_compact(),
+                                        })
+                                        .unwrap_or_default()
+                                }
+                            } else {
+                                slot_defaults.get(i).cloned().unwrap_or_default()
+                            };
+                            slots.push(val);
+                        }
+                        Some(ScalarValue::Text(crate::eval_template(&tpl, &slots)))
+                    }
+                    (
+                        NodeParams::ReplaceText {
+                            text,
+                            find,
+                            replace,
+                            use_regex,
+                            case_sensitive,
+                            replace_all,
+                        },
+                        key,
+                    ) if key == SocketKey::TEXT || key == SocketKey::COUNT => {
+                        let src = self
+                            .wired_text(id, SocketKey::TEXT, stack)
+                            .unwrap_or_else(|| text.clone());
+                        let f = self
+                            .wired_text(id, SocketKey::FIND, stack)
+                            .unwrap_or_else(|| find.clone());
+                        let r = self
+                            .wired_text(id, SocketKey::REPLACE, stack)
+                            .unwrap_or_else(|| replace.clone());
+                        let (out, count) = crate::eval_replace_text(
+                            &src,
+                            &f,
+                            &r,
+                            *use_regex,
+                            *case_sensitive,
+                            *replace_all,
+                        );
+                        if key == SocketKey::COUNT {
+                            Some(ScalarValue::Number(count as f32))
+                        } else {
+                            Some(ScalarValue::Text(out))
+                        }
+                    }
+                    (NodeParams::TextTransform { op, text, width }, key)
+                        if key == SocketKey::TEXT =>
+                    {
+                        let src = self
+                            .wired_text(id, SocketKey::TEXT, stack)
+                            .unwrap_or_else(|| text.clone());
+                        let w = if op.uses_width() {
+                            self.eval_number_input(id, SocketKey::WIDTH, *width as f32, stack)
+                                .round()
+                                .clamp(1.0, crate::MAX_TEXT_WRAP_WIDTH as f32)
+                                as u32
+                        } else {
+                            *width
+                        };
+                        Some(ScalarValue::Text(crate::eval_text_transform(*op, &src, w)))
+                    }
+                    (
+                        NodeParams::SliceSplitText {
+                            mode,
+                            text,
+                            start,
+                            length,
+                            delimiter,
+                            index,
+                            pattern,
+                        },
+                        key,
+                    ) if key == SocketKey::TEXT
+                        || key == SocketKey::COUNT
+                        || key == SocketKey::FOUND =>
+                    {
+                        let src = self
+                            .wired_text(id, SocketKey::TEXT, stack)
+                            .unwrap_or_else(|| text.clone());
+                        let s = self
+                            .eval_number_input(id, SocketKey::START, *start as f32, stack)
+                            .round() as i32;
+                        let len = self
+                            .eval_number_input(id, SocketKey::LENGTH, *length as f32, stack)
+                            .round() as i32;
+                        let delim = self
+                            .wired_text(id, SocketKey::DELIMITER, stack)
+                            .unwrap_or_else(|| delimiter.clone());
+                        let idx = self
+                            .eval_number_input(id, SocketKey::INDEX, *index as f32, stack)
+                            .round() as i32;
+                        let pat = self
+                            .wired_text(id, SocketKey::PATTERN, stack)
+                            .unwrap_or_else(|| pattern.clone());
+                        let (out, count, found) =
+                            crate::eval_slice_split(*mode, &src, s, len, &delim, idx, &pat);
+                        if key == SocketKey::COUNT {
+                            Some(ScalarValue::Number(count as f32))
+                        } else if key == SocketKey::FOUND {
+                            Some(ScalarValue::Bool(found))
+                        } else {
+                            Some(ScalarValue::Text(out))
+                        }
+                    }
+                    (NodeParams::TextInfo { text }, key)
+                        if key == SocketKey::CHARS
+                            || key == SocketKey::WORDS
+                            || key == SocketKey::LINES
+                            || key == SocketKey::EMPTY =>
+                    {
+                        let src = self
+                            .wired_text(id, SocketKey::TEXT, stack)
+                            .unwrap_or_else(|| text.clone());
+                        let (chars, words, lines, empty) = crate::eval_text_info(&src);
+                        if key == SocketKey::CHARS {
+                            Some(ScalarValue::Number(chars as f32))
+                        } else if key == SocketKey::WORDS {
+                            Some(ScalarValue::Number(words as f32))
+                        } else if key == SocketKey::LINES {
+                            Some(ScalarValue::Number(lines as f32))
+                        } else {
+                            Some(ScalarValue::Bool(empty))
+                        }
+                    }
+                    (
+                        NodeParams::TextMatch {
+                            op,
+                            text,
+                            pattern,
+                            case_sensitive,
+                        },
+                        key,
+                    ) if key == SocketKey::RESULT
+                        || key == SocketKey::INDEX
+                        || key == SocketKey::COUNT =>
+                    {
+                        let src = self
+                            .wired_text(id, SocketKey::TEXT, stack)
+                            .unwrap_or_else(|| text.clone());
+                        let pat = if op.uses_pattern() {
+                            self.wired_text(id, SocketKey::PATTERN, stack)
+                                .unwrap_or_else(|| pattern.clone())
+                        } else {
+                            String::new()
+                        };
+                        let (matched, idx, count) =
+                            crate::eval_text_match(*op, &src, &pat, *case_sensitive);
+                        if key == SocketKey::RESULT {
+                            Some(ScalarValue::Bool(matched))
+                        } else if key == SocketKey::INDEX {
+                            Some(ScalarValue::Number(idx as f32))
+                        } else {
+                            Some(ScalarValue::Number(count as f32))
+                        }
+                    }
+                    (NodeParams::Prompt { text, .. }, key) if key == SocketKey::TEXT => {
+                        Some(ScalarValue::Text(text.clone()))
+                    }
+                    (NodeParams::Ai(ai), key) if key == SocketKey::TEXT => {
+                        Some(ScalarValue::Text(ai.last_text.clone()))
+                    }
+                    (NodeParams::Ai(ai), key) if key == SocketKey::ANY => {
+                        let s = if !ai.last_any.is_empty() {
+                            &ai.last_any
+                        } else if !ai.last_text.is_empty() {
+                            &ai.last_text
+                        } else {
+                            &ai.last_svg
+                        };
+                        Some(ScalarValue::Text(s.clone()))
                     }
                     (NodeParams::Logic { op, a, b }, key) if key == SocketKey::RESULT => {
                         let a_val = self.eval_bool_input(id, SocketKey::A, *a, stack);
@@ -1369,6 +1783,19 @@ impl Document {
                     (NodeParams::GroupOutput, key) => {
                         let (src, sock) = self.effective_input(id, key)?;
                         self.eval_lightweight_inner(src, sock, stack)
+                    }
+                    (NodeParams::TextToImage(stored), key)
+                        if key == SocketKey::WIDTH || key == SocketKey::HEIGHT =>
+                    {
+                        let (w, h) = self.text_to_image_resolved_dims(id, stored, stack)?;
+                        Some(ScalarValue::Number(if key == SocketKey::WIDTH {
+                            w as f32
+                        } else {
+                            h as f32
+                        }))
+                    }
+                    (NodeParams::ImageToText(ocr), key) if key == SocketKey::TEXT => {
+                        Some(ScalarValue::Text(ocr.last_text.clone()))
                     }
                     (NodeParams::ImageInput { source }, key)
                         if key == SocketKey::WIDTH || key == SocketKey::HEIGHT =>
@@ -1672,6 +2099,116 @@ impl Document {
             .filter(|value| value.is_finite())
     }
 
+    /// Returns the connected [`crate::AsciiArtboard`] feeding a [`NodeKind::TextToImage`]
+    /// node via either its dedicated `ARTBOARD` socket or its `TEXT` socket.
+    pub fn connected_ascii_artboard_for_text_to_image(
+        &self,
+        id: ObjectId,
+    ) -> Option<(ObjectId, crate::AsciiArtboard)> {
+        for sock in [SocketKey::ARTBOARD, SocketKey::TEXT] {
+            if let Some((src, _)) = self.effective_input(id, sock)
+                && let Some(Payload::AsciiArtboard(ascii)) = self.object_payload(src)
+            {
+                return Some((src, ascii));
+            }
+        }
+        None
+    }
+
+    /// Returns the connected [`NodeKind::ImageToAscii`] node feeding a [`NodeKind::TextToImage`]
+    /// node via its `TEXT` socket when no [`crate::AsciiArtboard`] is connected.
+    pub fn connected_image_to_ascii_for_text_to_image(
+        &self,
+        id: ObjectId,
+    ) -> Option<(ObjectId, crate::AsciiImageOptions)> {
+        if self.connected_ascii_artboard_for_text_to_image(id).is_some() {
+            return None;
+        }
+        let (src, _) = self.effective_input(id, SocketKey::TEXT)?;
+        if let Some(Payload::Node(node)) = self.object_payload(src)
+            && let NodeParams::ImageToAscii(opts) = &node.params
+        {
+            return Some((src, opts.clone()));
+        }
+        None
+    }
+
+    fn resolve_image_to_ascii_opts(
+        &self,
+        id: ObjectId,
+        stored: &crate::AsciiImageOptions,
+        stack: &mut HashSet<(ObjectId, SocketKey)>,
+    ) -> crate::AsciiImageOptions {
+        let mut opts = stored.clone();
+        if self.effective_input(id, SocketKey::WIDTH).is_some() {
+            let v = self.eval_number_input(id, SocketKey::WIDTH, opts.width as f32, stack);
+            opts.width = v
+                .round()
+                .clamp(4.0, crate::AsciiArtboard::MAX_GRID_DIM as f32) as usize;
+        }
+        if self.effective_input(id, SocketKey::BRIGHTNESS).is_some() {
+            let v = self.eval_number_input(id, SocketKey::BRIGHTNESS, opts.brightness, stack);
+            opts.brightness = v.clamp(-1.0, 1.0);
+        }
+        if self.effective_input(id, SocketKey::CONTRAST).is_some() {
+            let v = self.eval_number_input(id, SocketKey::CONTRAST, opts.contrast, stack);
+            opts.contrast = v.clamp(-1.0, 1.0);
+        }
+        if self.effective_input(id, SocketKey::THRESHOLD).is_some() {
+            let v = self.eval_number_input(id, SocketKey::THRESHOLD, opts.threshold, stack);
+            opts.threshold = v.clamp(0.0, 1.0);
+        }
+        opts
+    }
+
+    /// Resolves wired `TEXT`, `COLOR`, `BACKGROUND`, `SIZE`, and `WIDTH` inputs for a
+    /// [`NodeKind::TextToImage`] node and sanitizes the result.
+    pub fn resolve_text_to_image(
+        &self,
+        id: ObjectId,
+        stored: &crate::TextToImageParams,
+    ) -> crate::TextToImageParams {
+        let mut stack = HashSet::new();
+        self.resolve_text_to_image_inner(id, stored, &mut stack)
+    }
+
+    fn resolve_text_to_image_inner(
+        &self,
+        id: ObjectId,
+        stored: &crate::TextToImageParams,
+        stack: &mut HashSet<(ObjectId, SocketKey)>,
+    ) -> crate::TextToImageParams {
+        let mut out = stored.clone();
+        if let Some(t) = self.wired_text(id, SocketKey::TEXT, stack) {
+            out.text = t;
+        }
+        if let Some((src, sock)) = self.effective_input(id, SocketKey::COLOR)
+            && let Some(c) = self.eval_color_output(src, sock)
+        {
+            out.color = [c.r, c.g, c.b, c.a];
+        }
+        if let Some((src, sock)) = self.effective_input(id, SocketKey::BACKGROUND)
+            && let Some(c) = self.eval_color_output(src, sock)
+        {
+            out.bg_color = [c.r, c.g, c.b, c.a];
+        }
+        out.font_size = self.eval_number_input(id, SocketKey::SIZE, out.font_size, stack);
+        if self.effective_input(id, SocketKey::WIDTH).is_some() {
+            let width_f = self.eval_number_input(id, SocketKey::WIDTH, out.width as f32, stack);
+            let rounded = width_f.round();
+            out.width = if rounded <= 0.0 {
+                0
+            } else {
+                rounded.clamp(
+                    crate::MIN_TEXT_IMAGE_DIM as f32,
+                    crate::MAX_TEXT_IMAGE_DIM as f32,
+                ) as u32
+            };
+        }
+        out.sanitize();
+        out
+    }
+
     fn wired_text(
         &self,
         id: ObjectId,
@@ -1682,6 +2219,37 @@ impl Document {
         match self.eval_lightweight_inner(from_object, from_socket, stack)? {
             ScalarValue::Text(text) => Some(text),
             _ => None,
+        }
+    }
+
+    fn text_to_image_resolved_dims(
+        &self,
+        id: ObjectId,
+        stored: &crate::TextToImageParams,
+        stack: &mut HashSet<(ObjectId, SocketKey)>,
+    ) -> Option<(u32, u32)> {
+        let resolved = self.resolve_text_to_image_inner(id, stored, stack);
+        let target_w = (resolved.width >= crate::MIN_TEXT_IMAGE_DIM).then_some(resolved.width);
+        if let Some((_, ascii)) = self.connected_ascii_artboard_for_text_to_image(id) {
+            Some(crate::ascii_artboard_image_dims(
+                &ascii,
+                resolved.padding,
+                target_w,
+            ))
+        } else if let Some((ascii_id, opts)) = self.connected_image_to_ascii_for_text_to_image(id) {
+            let resolved_opts = self.resolve_image_to_ascii_opts(ascii_id, &opts, stack);
+            let (iw, ih) = self.eval_wired_image_full_dims(ascii_id, SocketKey::IMAGE, stack)?;
+            let (gw, gh) = crate::compute_ascii_image_dims(iw, ih, &resolved_opts);
+            Some(crate::ascii_grid_image_dims(
+                gw,
+                gh,
+                crate::AsciiArtboard::DEFAULT_CELL_W,
+                crate::AsciiArtboard::DEFAULT_CELL_H,
+                resolved.padding,
+                target_w,
+            ))
+        } else {
+            Some(resolved.estimated_dims())
         }
     }
 
@@ -1703,6 +2271,9 @@ impl Document {
                         .resolve_blank(id, &node.params, stack)?
                         .blank_pixel_size(),
                     NodeParams::Rasterize { scale } => self.rasterize_output_size(id, *scale),
+                    NodeParams::TextToImage(stored) => {
+                        self.text_to_image_resolved_dims(id, stored, stack)
+                    }
                     NodeParams::Color { .. } => Some((512, 512)),
                     NodeParams::IfElse {
                         data_type: crate::SocketType::Image,
@@ -1918,6 +2489,7 @@ impl Document {
                         }
                     }
                     NodeParams::ImageOutput(_)
+                    | NodeParams::ImageToAscii(_)
                     | NodeParams::Invert { .. }
                     | NodeParams::Levels { .. }
                     | NodeParams::Hsl { .. }
@@ -3971,6 +4543,354 @@ use crate::data::node_payload::{BlankBackground, BlankUnit};
                 && example_files == &["lotus-depth-d-v1-1.safetensors"]
                 && hint.as_deref() == Some("Place in models/checkpoints/")
         ));
+    }
+
+    #[test]
+    fn text_nodes_eval_and_duckx_round_trip() {
+        use crate::io::{load_duckx, save_duckx};
+        use crate::{
+            ParseTextTarget, SliceSplitMode, TextMatchOp, TextTransformOp, ToTextColorFormat,
+            ToTextDataType, Transform2D,
+        };
+
+        let mut doc = Document::new();
+        let add = |doc: &mut Document, name: &str, params: NodeParams| {
+            doc.add_node(
+                name,
+                NodePayload::from_params(params, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap()
+        };
+
+        let n_text = add(
+            &mut doc,
+            "Txt",
+            NodeParams::Text {
+                value: "My Banner 2026!".into(),
+            },
+        );
+        let n_to_num = add(
+            &mut doc,
+            "ToNum",
+            NodeParams::ToText {
+                data_type: ToTextDataType::Number,
+                number: 7.0,
+                bool_val: false,
+                vec2: [0.0, 0.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+                decimals: 0,
+                pad_width: 3,
+                color_format: ToTextColorFormat::Hex,
+            },
+        );
+        let n_to_col = add(
+            &mut doc,
+            "ToCol",
+            NodeParams::ToText {
+                data_type: ToTextDataType::Color,
+                number: 0.0,
+                bool_val: false,
+                vec2: [0.0, 0.0],
+                color: [1.0, 0.5, 0.0, 1.0],
+                decimals: -1,
+                pad_width: 0,
+                color_format: ToTextColorFormat::Hex,
+            },
+        );
+        let n_parse_num = add(
+            &mut doc,
+            "ParseNum",
+            NodeParams::ParseText {
+                target: ParseTextTarget::Number,
+                text: "42.5".into(),
+                fallback_num: 0.0,
+                fallback_bool: false,
+                fallback_color: [1.0, 1.0, 1.0, 1.0],
+            },
+        );
+        let n_parse_col = add(
+            &mut doc,
+            "ParseCol",
+            NodeParams::ParseText {
+                target: ParseTextTarget::Color,
+                text: String::new(),
+                fallback_num: 0.0,
+                fallback_bool: false,
+                fallback_color: [0.0, 0.0, 0.0, 1.0],
+            },
+        );
+        doc.connect(n_to_col, SocketKey::TEXT, n_parse_col, SocketKey::TEXT)
+            .unwrap();
+
+        let n_join = add(
+            &mut doc,
+            "Join",
+            NodeParams::JoinText {
+                delimiter: " - ".into(),
+                skip_empty: true,
+            },
+        );
+        doc.connect(n_text, SocketKey::TEXT, n_join, SocketKey::TEXTS)
+            .unwrap();
+        doc.connect(n_to_num, SocketKey::TEXT, n_join, SocketKey::TEXTS)
+            .unwrap();
+
+        let n_tpl = add(
+            &mut doc,
+            "Tpl",
+            NodeParams::TextTemplate {
+                template: "{a}_{b}".into(),
+                slot_count: 2,
+                slot_defaults: vec![String::new(), String::new()],
+            },
+        );
+        doc.connect(n_text, SocketKey::TEXT, n_tpl, SocketKey::A)
+            .unwrap();
+        doc.connect(n_to_num, SocketKey::TEXT, n_tpl, SocketKey::B)
+            .unwrap();
+
+        let n_slug = add(
+            &mut doc,
+            "Slug",
+            NodeParams::TextTransform {
+                op: TextTransformOp::Slugify,
+                text: String::new(),
+                width: 40,
+            },
+        );
+        doc.connect(n_tpl, SocketKey::TEXT, n_slug, SocketKey::TEXT)
+            .unwrap();
+
+        let n_rep = add(
+            &mut doc,
+            "Rep",
+            NodeParams::ReplaceText {
+                text: "v1 v2".into(),
+                find: r"v(\d)".into(),
+                replace: "ver$1".into(),
+                use_regex: true,
+                case_sensitive: true,
+                replace_all: true,
+            },
+        );
+        let n_slice = add(
+            &mut doc,
+            "Slice",
+            NodeParams::SliceSplitText {
+                mode: SliceSplitMode::SplitPick,
+                text: "a,b,c".into(),
+                start: 0,
+                length: -1,
+                delimiter: ",".into(),
+                index: -1,
+                pattern: String::new(),
+            },
+        );
+        let n_info = add(
+            &mut doc,
+            "Info",
+            NodeParams::TextInfo {
+                text: "one two\nthree".into(),
+            },
+        );
+        let n_match = add(
+            &mut doc,
+            "Match",
+            NodeParams::TextMatch {
+                op: TextMatchOp::Contains,
+                text: String::new(),
+                pattern: "banner".into(),
+                case_sensitive: false,
+            },
+        );
+        doc.connect(n_slug, SocketKey::TEXT, n_match, SocketKey::TEXT)
+            .unwrap();
+
+        let n_out_text = add(&mut doc, "OutText", NodeParams::Output);
+        doc.connect(n_slug, SocketKey::TEXT, n_out_text, SocketKey::INPUT)
+            .unwrap();
+        let n_out_bool = add(&mut doc, "OutBool", NodeParams::Output);
+        doc.connect(n_match, SocketKey::RESULT, n_out_bool, SocketKey::INPUT)
+            .unwrap();
+
+        assert_eq!(
+            doc.eval_lightweight_output(n_to_num, SocketKey::TEXT),
+            Some(ScalarValue::Text("007".into()))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(n_parse_num, SocketKey::VALUE),
+            Some(ScalarValue::Number(42.5))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(n_parse_col, SocketKey::VALID),
+            Some(ScalarValue::Bool(true))
+        );
+        let parsed_col = doc.eval_color_output(n_parse_col, SocketKey::VALUE).unwrap();
+        assert!((parsed_col.r - 1.0).abs() < 1e-3 && (parsed_col.g - 128.0 / 255.0).abs() < 1e-3);
+        assert_eq!(
+            doc.eval_lightweight_output(n_join, SocketKey::TEXT),
+            Some(ScalarValue::Text("My Banner 2026! - 007".into()))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(n_out_text, SocketKey::INPUT),
+            Some(ScalarValue::Text("my-banner-2026-007".into()))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(n_out_bool, SocketKey::INPUT),
+            Some(ScalarValue::Bool(true))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(n_rep, SocketKey::COUNT),
+            Some(ScalarValue::Number(2.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(n_slice, SocketKey::TEXT),
+            Some(ScalarValue::Text("c".into()))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(n_info, SocketKey::WORDS),
+            Some(ScalarValue::Number(3.0))
+        );
+        assert_eq!(
+            doc.eval_lightweight_output(n_info, SocketKey::LINES),
+            Some(ScalarValue::Number(2.0))
+        );
+
+        let bytes = save_duckx(&doc).unwrap();
+        let loaded = load_duckx(&bytes).unwrap();
+        let l_out_text = loaded.objects_by_name("OutText")[0];
+        let l_out_bool = loaded.objects_by_name("OutBool")[0];
+        let l_parse_col = loaded.objects_by_name("ParseCol")[0];
+        assert_eq!(
+            loaded.eval_lightweight_output(l_out_text, SocketKey::INPUT),
+            Some(ScalarValue::Text("my-banner-2026-007".into()))
+        );
+        assert_eq!(
+            loaded.eval_lightweight_output(l_out_bool, SocketKey::INPUT),
+            Some(ScalarValue::Bool(true))
+        );
+        assert_eq!(
+            loaded.eval_lightweight_output(l_parse_col, SocketKey::VALID),
+            Some(ScalarValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn text_to_image_and_image_to_text_round_trip_and_undo() {
+        use crate::io::{load_duckx, save_duckx};
+        use crate::{
+            ImageToTextParams, OcrNodeEngine, OcrNodeOutputMode, OpResult, Session,
+            SetOcrNodeOutput, TextToImageParams, Transform2D, Vec2,
+        };
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(n_text) = session.exec(crate::AddObject {
+            name: "Src".into(),
+            object: crate::NewObject::Node(NodePayload::from_params(
+                NodeParams::Text {
+                    value: "Line 1\nLine 2".into(),
+                },
+                false,
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!();
+        };
+        let OpResult::Done(n_tti) = session.exec(crate::AddObject {
+            name: "TTI".into(),
+            object: crate::NewObject::Node(NodePayload::from_params(
+                NodeParams::TextToImage(TextToImageParams {
+                    width: 320,
+                    height: 0,
+                    font_size: 40.0,
+                    line_height: 1.2,
+                    padding: 10,
+                    ..Default::default()
+                }),
+                false,
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!();
+        };
+        let OpResult::Done(n_ocr) = session.exec(crate::AddObject {
+            name: "OCR".into(),
+            object: crate::NewObject::Node(NodePayload::from_params(
+                NodeParams::ImageToText(ImageToTextParams {
+                    engine: OcrNodeEngine::OpenThaiV2,
+                    output_mode: OcrNodeOutputMode::Markdown,
+                    last_text: String::new(),
+                }),
+                false,
+            )),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!();
+        };
+        assert!(
+            session
+                .exec(crate::ConnectSockets {
+                    from_object: n_text,
+                    from_socket: SocketKey::TEXT,
+                    to_object: n_tti,
+                    to_socket: SocketKey::TEXT,
+                })
+                .is_done()
+        );
+
+        assert_eq!(
+            session
+                .document()
+                .eval_lightweight_output(n_tti, SocketKey::WIDTH),
+            Some(ScalarValue::Number(320.0))
+        );
+        assert_eq!(
+            session
+                .document()
+                .eval_lightweight_output(n_tti, SocketKey::HEIGHT),
+            Some(ScalarValue::Number(116.0))
+        );
+
+        assert!(
+            session
+                .exec(SetOcrNodeOutput {
+                    id: n_ocr,
+                    text: "สวัสดี OCR".into(),
+                })
+                .is_done()
+        );
+        assert_eq!(
+            session
+                .document()
+                .eval_lightweight_output(n_ocr, SocketKey::TEXT),
+            Some(ScalarValue::Text("สวัสดี OCR".into()))
+        );
+        assert!(session.undo());
+        assert_eq!(
+            session
+                .document()
+                .eval_lightweight_output(n_ocr, SocketKey::TEXT),
+            Some(ScalarValue::Text(String::new()))
+        );
+        assert!(session.redo());
+
+        let bytes = save_duckx(session.document()).unwrap();
+        let loaded = load_duckx(&bytes).unwrap();
+        let l_ocr = loaded.objects_by_name("OCR")[0];
+        let l_tti = loaded.objects_by_name("TTI")[0];
+        assert_eq!(
+            loaded.eval_lightweight_output(l_ocr, SocketKey::TEXT),
+            Some(ScalarValue::Text("สวัสดี OCR".into()))
+        );
+        assert_eq!(
+            loaded.eval_lightweight_output(l_tti, SocketKey::WIDTH),
+            Some(ScalarValue::Number(320.0))
+        );
     }
 
 }

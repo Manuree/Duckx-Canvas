@@ -228,6 +228,7 @@ pub fn translate_text(
             temperature: 0.1,
             think_override: Some(false),
             cancel,
+            ..CompleteOptions::default()
         },
     )?;
     clean_translation_output(&reply.content, text)

@@ -62,6 +62,8 @@ pub fn default_shortcuts() -> Vec<ShortcutEntry> {
         ShortcutEntry::new("Tools", "Node Tool", "O").description("Place a node on the canvas"),
         ShortcutEntry::new("Tools", "Search & Place Objects", "Shift+A")
             .description("Quick-place nodes, objects, and workflow presets"),
+        ShortcutEntry::new("Tools", "Prompt Palette", "Ctrl+Shift+P")
+            .description("Open AI Prompt Palette at the bottom of the canvas"),
         ShortcutEntry::new("Tools", "Constrain / Square Draw", "Shift+Drag")
             .description("Keep square aspect or snap line angle"),
         // Edit & Clipboard

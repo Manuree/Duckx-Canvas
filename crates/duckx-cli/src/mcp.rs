@@ -203,8 +203,17 @@ impl McpServer {
         self.session.select_set(loaded.selection);
         self.session.mark_saved();
         self.saved_view = loaded.view.and_then(|v| match v {
-            duckx_core::LoadedView::WorldCenter(sv) => Some(sv),
-            _ => None,
+            duckx_core::LoadedView::WorldCenter(sv) => {
+                let vp = self.session.context_mut().viewport_mut();
+                vp.set_pan(Vec2::new(sv.pan[0], sv.pan[1]));
+                vp.set_zoom(sv.zoom);
+                Some(sv)
+            }
+            duckx_core::LoadedView::LegacyScreenPan { pan, zoom } => {
+                let vp = self.session.context_mut().viewport_mut();
+                vp.set_from_legacy(Vec2::new(pan[0], pan[1]), zoom);
+                None
+            }
         });
         self.file_path = Some(safe_path);
         self.last_rendered_epoch = None;
@@ -562,6 +571,7 @@ impl McpServer {
                         name: None,
                         parent: None,
                         in_rect: None,
+                        in_viewport: false,
                         full: false,
                         sockets: false,
                         text: false,
@@ -857,11 +867,17 @@ impl McpServer {
             .get("height")
             .and_then(Value::as_u64)
             .map(|v| v as usize);
+        let in_viewport = args
+            .get("in_viewport")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         if let Some(inst) = &self.live_target
             && matches!(
                 mode,
                 "context"
+                    | "viewport"
+                    | "clipboard"
                     | "observe"
                     | "spatial"
                     | "map"
@@ -907,6 +923,7 @@ impl McpServer {
                     name: args.get("name").and_then(Value::as_str).map(String::from),
                     parent: args.get("parent").and_then(Value::as_str).map(String::from),
                     in_rect,
+                    in_viewport,
                     full: mode == "full"
                         || args.get("full").and_then(Value::as_bool).unwrap_or(false),
                     sockets: include_sockets,
@@ -929,24 +946,53 @@ impl McpServer {
             };
         }
 
+        let vp_rect = in_viewport.then(|| self.session.context().viewport().world_bounds());
         match mode {
-            "context" => {
+            "viewport" => {
+                let doc = self.session.document();
+                let vp = self.session.context().viewport();
                 if as_text {
-                    let doc = self.session.document();
+                    ToolCallResult::ok_text(duckx_core::format_viewport_text(doc, &vp))
+                } else {
+                    ToolCallResult::ok_json(duckx_core::inspect_viewport_json(doc, &vp, true))
+                }
+            }
+            "context" => {
+                let doc = self.session.document();
+                let vp = self.session.context().viewport();
+                let wb = vp.world_bounds();
+                let center = vp.pan();
+                let visible_count = doc.query_viewport(wb).len();
+                if as_text {
                     return ToolCallResult::ok_text(format!(
-                        "headless epoch={} dirty={} objects={} connections={}",
+                        "headless epoch={} dirty={} objects={} visible={} connections={} viewport=[{:.0},{:.0}]..[{:.0},{:.0}] center=[{:.0},{:.0}] zoom={:.2}",
                         self.session.epoch(),
                         self.session.is_dirty(),
                         doc.object_count(),
+                        visible_count,
                         doc.connection_count(),
+                        wb.min.x,
+                        wb.min.y,
+                        wb.max.x,
+                        wb.max.y,
+                        center.x,
+                        center.y,
+                        vp.zoom(),
                     ));
                 }
                 ToolCallResult::ok_json(json!({
                     "mode": "headless",
                     "attached": null,
                     "sync": self.sync_status_json(),
-                    "objects": self.session.document().object_count(),
-                    "connections": self.session.document().connection_count(),
+                    "objects": doc.object_count(),
+                    "visible_object_count": visible_count,
+                    "connections": doc.connection_count(),
+                    "viewport": {
+                        "center": [center.x, center.y],
+                        "zoom": vp.zoom(),
+                        "screen_size": [vp.screen_size().x, vp.screen_size().y],
+                        "world_bounds": [wb.min.x, wb.min.y, wb.max.x, wb.max.y],
+                    },
                 }))
             }
             "observe" => {
@@ -989,6 +1035,9 @@ impl McpServer {
                         min: Vec2::new(x as f32, y as f32),
                         max: Vec2::new((x + w.max(0.0)) as f32, (y + h.max(0.0)) as f32),
                     };
+                    let ids = doc.query_viewport(rect);
+                    ToolCallResult::ok_text(duckx_core::observe_ids_text(doc, &ids, &obs_opts))
+                } else if let Some(rect) = vp_rect {
                     let ids = doc.query_viewport(rect);
                     ToolCallResult::ok_text(duckx_core::observe_ids_text(doc, &ids, &obs_opts))
                 } else {
@@ -1038,6 +1087,9 @@ impl McpServer {
                     };
                     let ids = doc.query_viewport(rect);
                     duckx_core::analyze_spatial_ids(doc, &ids, &sp_opts)
+                } else if let Some(rect) = vp_rect {
+                    let ids = doc.query_viewport(rect);
+                    duckx_core::analyze_spatial_ids(doc, &ids, &sp_opts)
                 } else {
                     duckx_core::analyze_spatial(doc, &sp_opts)
                 };
@@ -1075,6 +1127,8 @@ impl McpServer {
                         min: Vec2::new(x as f32, y as f32),
                         max: Vec2::new((x + w.max(0.0)) as f32, (y + h.max(0.0)) as f32),
                     });
+                } else if let Some(rect) = vp_rect {
+                    map_opts.frame_rect = Some(rect);
                 }
                 let text = if let Some(ref_str) = args.get("ref").and_then(Value::as_str) {
                     let roots = match Self::resolve_mcp_selector(doc, ref_str) {
@@ -1221,7 +1275,7 @@ impl McpServer {
                             max: Vec2::new((x + w.max(0.0)) as f32, (y + h.max(0.0)) as f32),
                         })
                     }
-                    _ => None,
+                    _ => vp_rect,
                 };
                 let candidates = match rect {
                     Some(r) => doc.query_viewport(r),
@@ -1354,6 +1408,7 @@ impl McpServer {
                             name: name.map(str::to_string),
                             parent: None,
                             in_rect: None,
+                            in_viewport: false,
                             full: false,
                             sockets: true,
                             text: false,
@@ -1462,8 +1517,15 @@ impl McpServer {
                     Err(e) => ToolCallResult::err(e.to_string()),
                 }
             }
+            "clipboard" => {
+                let include_b64 = args.get("full").and_then(Value::as_bool).unwrap_or(false);
+                ToolCallResult::ok_json(duckx_core::inspect_clipboard_json(
+                    self.session.clipboard(),
+                    include_b64,
+                ))
+            }
             other => ToolCallResult::err(format!(
-                "Unknown inspect mode `{other}` (expected observe, spatial, map, summary, full, context, get, query, lint, schema, sockets, flows, share_encode, share_decode)"
+                "Unknown inspect mode `{other}` (expected observe, spatial, map, summary, full, context, viewport, get, query, lint, schema, sockets, flows, clipboard, share_encode, share_decode)"
             )),
         }
     }
@@ -2766,6 +2828,101 @@ impl McpServer {
             Ok(id) => id,
             Err(e) => return ToolCallResult::err(e.message),
         };
+        let is_ascii_sink = matches!(
+            self.session.document().object_payload(sink_id),
+            Some(duckx_core::Payload::Node(node))
+                if node.kind() == duckx_core::NodeKind::ImageToAscii
+        );
+        if is_ascii_sink {
+            let safe_out = match out_path {
+                Some(p) => match self.fs_policy.check_write(Path::new(p)) {
+                    Ok(s) => Some(s),
+                    Err(e) => return ToolCallResult::err(e),
+                },
+                None => None,
+            };
+            let plugins_dir = match args.get("plugins_dir").and_then(Value::as_str) {
+                Some(p) => match self.fs_policy.check_read(Path::new(p)) {
+                    Ok(safe) => Some(safe),
+                    Err(e) => return ToolCallResult::err(e),
+                },
+                None => None,
+            };
+            let models_dir = match args.get("models_dir").and_then(Value::as_str) {
+                Some(p) => match self.fs_policy.check_read(Path::new(p)) {
+                    Ok(safe) => Some(safe),
+                    Err(e) => return ToolCallResult::err(e),
+                },
+                None => None,
+            };
+            let fonts = crate::discover_fonts_near_cwd();
+            let resolution = match max_edge {
+                Some(px) => duckx_render::EvalResolution::Preview(
+                    duckx_core::PreviewResolution::LongEdge(px),
+                ),
+                None => duckx_render::EvalResolution::Full,
+            };
+            let Some(snapshot) = duckx_render::NodeEvalSnapshot::capture_with_fonts(
+                self.session.document(),
+                sink_id,
+                resolution,
+                None,
+                |_| None,
+                &fonts,
+            ) else {
+                return ToolCallResult::err("Selected node is not a valid ImageToAscii sink");
+            };
+            let ascii_out = {
+                #[cfg(feature = "plugins")]
+                {
+                    let py_exec =
+                        crate::plugins_cmd::CliPythonNodeExecutor::new(plugins_dir, models_dir);
+                    let res = duckx_render::eval_ascii_snapshot_blocking(&snapshot, Some(&py_exec));
+                    py_exec.shutdown();
+                    match res {
+                        Ok(d) => d,
+                        Err(e) => return ToolCallResult::err(e),
+                    }
+                }
+                #[cfg(not(feature = "plugins"))]
+                {
+                    let _ = (plugins_dir, models_dir);
+                    match duckx_render::eval_ascii_snapshot_blocking(&snapshot, None) {
+                        Ok(d) => d,
+                        Err(e) => return ToolCallResult::err(e),
+                    }
+                }
+            };
+            let plain = ascii_out.to_plain_text();
+            if let Some(ref safe) = safe_out {
+                if let Some(parent) = safe.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(e) = std::fs::write(safe, &plain) {
+                    return ToolCallResult::err(format!("Failed to write `{}`: {e}", safe.display()));
+                }
+            }
+            let sink_key = self
+                .session
+                .document()
+                .object(sink_id)
+                .map(|o| o.key().to_string())
+                .unwrap_or_default();
+            let mut info = json!({
+                "ok": true,
+                "sink": sink_key,
+                "kind": "image_to_ascii",
+                "width": ascii_out.width,
+                "height": ascii_out.height,
+                "text": plain,
+            });
+            if let Some(raw) = out_path {
+                info["out"] = Value::String(raw.to_string());
+            }
+            return ToolCallResult::ok_json(info);
+        }
         let sink_format = match self.session.document().object_payload(sink_id) {
             Some(duckx_core::Payload::Node(node)) => match &node.params {
                 duckx_core::NodeParams::ImageOutput(settings) => settings.format,
@@ -2930,7 +3087,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "exec",
-            "description": "Execute JSON command batch with $alias and ref selectors (`Parent/Child`, unique `Name`, `Name#key`); returns `aliases` (when bound), compact delta `observation`, and zero-token-when-clean `critique` (`strict: true` auto-rolls back lint warnings/errors; `text: true` returns raw text without JSON wrapper).\nKey cmds: add_container (alias add_frame), add_path, add_rect, add_ellipse, add_text, add_line, add_node (kind noise is a procedural image), add_object, patch_object, place_relative(key,anchor_key,relation,gap,align), stack_layout(keys,direction,gap,padding,container_key/frame_key,fit_container/fit_frame), connect_by_keys. Bind with \"as\":\"a\", ref with \"$a\".",
+            "description": "Execute JSON command batch with $alias and ref selectors (`Parent/Child`, unique `Name`, `Name#key`); returns `aliases` (when bound), compact delta `observation`, and zero-token-when-clean `critique` (`strict: true` auto-rolls back lint warnings/errors; `text: true` returns raw text without JSON wrapper).\nKey cmds: add_container (alias add_frame), add_path, add_rect, add_ellipse, add_text, add_line, add_node (kind noise is a procedural image), add_object, patch_object, copy_by_keys, cut_by_keys, paste, duplicate_by_keys, delete_by_keys, place_relative(key,anchor_key,relation,gap,align), stack_layout(keys,direction,gap,padding,container_key/frame_key,fit_container/fit_frame), connect_by_keys. Bind with \"as\":\"a\", ref with \"$a\".",
             "inputSchema": {
                 "type": "object",
                 "required": ["commands"],
@@ -2953,13 +3110,13 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "inspect",
-            "description": "Read-only document/object query, compact non-vision spatial observation (`observe`, or `text: true` on summary/context/get/query/lint), 2D spatial relation/occlusion graph (`spatial`), semantic ASCII minimap (`map`, optional `width`/`height`), deterministic layout linter, schema/socket catalog (includes kind noise), flow relationship graph (`flows`, add `text: true` for one line per edge), or node share encode/decode.",
+            "description": "Read-only document/object query, compact non-vision spatial observation (`observe`, or `text: true` on summary/context/get/query/lint), live viewport bounds/center/zoom + visible object count & list (`viewport`, or pass `in_viewport: true` to scope observe/spatial/map/query), 2D spatial relation/occlusion graph (`spatial`), semantic ASCII minimap (`map`, optional `width`/`height`), deterministic layout linter, schema/socket catalog (includes kind noise), flow relationship graph (`flows`, add `text: true` for one line per edge), clipboard snapshot (`clipboard`), or node share encode/decode.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "mode": {
                         "type": "string",
-                        "enum": ["observe", "spatial", "map", "summary", "full", "context", "get", "query", "lint", "schema", "sockets", "flows", "share_encode", "share_decode"]
+                        "enum": ["observe", "spatial", "map", "summary", "full", "context", "viewport", "get", "query", "lint", "schema", "sockets", "flows", "clipboard", "share_encode", "share_decode"]
                     },
                     "text": { "type": "boolean" },
                     "width": { "type": "integer", "description": "Grid columns for `map` mode (default 56, clamped 20..120)." },
@@ -2972,6 +3129,7 @@ fn tool_definitions() -> Vec<Value> {
                     "name": { "type": "string" },
                     "parent": { "type": "string" },
                     "in_rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                    "in_viewport": { "type": "boolean", "description": "Restrict observe/spatial/map/query to objects intersecting the active viewport." },
                     "full": { "type": "boolean" },
                     "sockets": { "type": "boolean" },
                     "check_overlap": { "type": "boolean" },
@@ -3014,7 +3172,10 @@ fn tool_definitions() -> Vec<Value> {
                     "scale": { "type": "number" },
                     "padding": { "type": "number" },
                     "bg": { "type": "string" },
-                    "inline_image": { "type": "boolean" }
+                    "inline_image": { "type": "boolean" },
+                    "place_on_canvas": { "type": "boolean", "description": "When true, insert the rasterized image directly onto the canvas (use `replace: true` to replace the source objects)." },
+                    "replace": { "type": "boolean" },
+                    "name": { "type": "string" }
                 }
             }
         }));
@@ -3121,13 +3282,13 @@ fn tool_definitions_for_profile(profile: McpProfile) -> Vec<Value> {
             }),
             json!({
                 "name": "inspect",
-                "description": "Non-vision canvas inspection: `observe`, `spatial` (margins/occlusion/neighbors), `map` (ASCII grid), `context`, `lint`, `flows`, `get`, `query`, `schema`, `sockets`.",
+                "description": "Non-vision canvas inspection: `observe`, `spatial` (margins/occlusion/neighbors), `map` (ASCII grid), `context`, `viewport` (bounds/center/zoom + visible objects), `lint`, `flows`, `get`, `query`, `clipboard`, `schema`, `sockets`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "mode": {
                             "type": "string",
-                            "enum": ["observe", "spatial", "map", "context", "summary", "get", "query", "lint", "flows", "schema", "sockets"]
+                            "enum": ["observe", "spatial", "map", "context", "viewport", "summary", "get", "query", "lint", "flows", "clipboard", "schema", "sockets"]
                         },
                         "ref": { "type": "string" },
                         "tree": { "type": "boolean" },
@@ -3136,6 +3297,7 @@ fn tool_definitions_for_profile(profile: McpProfile) -> Vec<Value> {
                         "name": { "type": "string" },
                         "parent": { "type": "string" },
                         "in_rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                        "in_viewport": { "type": "boolean" },
                         "width": { "type": "integer" },
                         "height": { "type": "integer" },
                         "text": { "type": "boolean" },
@@ -4643,5 +4805,86 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_clipboard_copy_inspect_paste_cut_duplicate_delete() {
+        let mut srv = McpServer::new();
+        let r = call(
+            &mut srv,
+            1,
+            "exec",
+            json!({
+                "commands": [
+                    { "cmd": "add_rect", "name": "Card", "x": 10.0, "y": 20.0, "width": 80.0, "height": 40.0, "as": "r" },
+                    { "cmd": "copy_by_keys", "keys": ["$r"] },
+                    { "cmd": "paste", "x": 200.0, "y": 100.0, "as": "p" },
+                    { "cmd": "duplicate_by_keys", "keys": ["$p"], "offset_x": 30.0, "offset_y": 30.0, "as": "d" }
+                ]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let r_payload: Value =
+            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let card_key = r_payload["aliases"]["r"].as_str().unwrap().to_string();
+
+        let insp = call(&mut srv, 2, "inspect", json!({ "mode": "clipboard", "full": true }));
+        assert_eq!(insp["result"]["isError"], false, "{insp}");
+        let clip_json: Value =
+            serde_json::from_str(insp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(clip_json["has_clipboard"], true);
+        assert_eq!(clip_json["count"], 1);
+        assert!(clip_json["bundle_base64"].as_str().is_some());
+
+        let r2 = call(
+            &mut srv,
+            3,
+            "exec",
+            json!({
+                "commands": [
+                    { "cmd": "cut_by_keys", "keys": [card_key] },
+                    { "cmd": "paste", "in_place": true }
+                ]
+            }),
+        );
+        assert_eq!(r2["result"]["isError"], false, "{r2}");
+    }
+
+    #[test]
+    fn mcp_inspect_viewport_counts_visible_objects_and_filters_query() {
+        let mut srv = McpServer::new();
+        let r = call(
+            &mut srv,
+            1,
+            "exec",
+            json!({
+                "commands": [
+                    { "cmd": "add_rect", "name": "Visible", "x": 10.0, "y": 10.0, "width": 80.0, "height": 40.0 },
+                    { "cmd": "add_rect", "name": "FarAway", "x": 5000.0, "y": 5000.0, "width": 80.0, "height": 40.0 }
+                ]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+
+        let vp = call(&mut srv, 2, "inspect", json!({ "mode": "viewport" }));
+        assert_eq!(vp["result"]["isError"], false, "{vp}");
+        let vp_json: Value =
+            serde_json::from_str(vp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(vp_json["total_objects"], 2);
+        assert_eq!(vp_json["visible_count"], 1);
+        assert_eq!(vp_json["objects"][0]["name"], "Visible");
+
+        let q = call(
+            &mut srv,
+            3,
+            "inspect",
+            json!({ "mode": "query", "in_viewport": true }),
+        );
+        assert_eq!(q["result"]["isError"], false, "{q}");
+        let q_items: Value =
+            serde_json::from_str(q["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let arr = q_items.as_array().expect("query array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["name"], "Visible");
     }
 }

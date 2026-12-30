@@ -99,6 +99,160 @@ impl Session {
             .replace_payload(id, Payload::AsciiArtboard(ascii))
     }
 
+    /// Updates an [`AsciiArtboard`]'s grid from an upstream `ImageToAscii` node without history.
+    ///
+    /// When the board has layers, updates/inserts the bottom `"Image to ASCII"` paint layer
+    /// (or index-0 `"Background"` paint layer) so user-drawn layers above remain intact.
+    pub fn overwrite_ascii_grid_from_node(
+        &mut self,
+        id: ObjectId,
+        w: usize,
+        h: usize,
+        cells: &[char],
+        resize_board: bool,
+    ) -> bool {
+        if self.is_payload_locked_by_modal(id) {
+            return false;
+        }
+        let Some(Payload::AsciiArtboard(mut ascii)) = self.document.object_payload(id) else {
+            return false;
+        };
+        let w = w.clamp(1, crate::data::AsciiArtboard::MAX_GRID_DIM);
+        let h = h.clamp(1, crate::data::AsciiArtboard::MAX_GRID_DIM);
+        let expected = w * h;
+        let mut normalized = Vec::with_capacity(expected);
+        normalized.extend(cells.iter().copied().take(expected));
+        if normalized.len() < expected {
+            normalized.resize(expected, ' ');
+        }
+
+        if ascii.layers.is_empty() {
+            let (tw, th) = if resize_board {
+                (w, h)
+            } else {
+                (ascii.grid_width, ascii.grid_height)
+            };
+            let mut next_cells = vec![' '; tw * th];
+            let copy_w = w.min(tw);
+            let copy_h = h.min(th);
+            for y in 0..copy_h {
+                for x in 0..copy_w {
+                    next_cells[y * tw + x] = normalized[y * w + x];
+                }
+            }
+            if ascii.grid_width == tw && ascii.grid_height == th && *ascii.cells == next_cells {
+                return false;
+            }
+            ascii.grid_width = tw;
+            ascii.grid_height = th;
+            ascii.cells = Arc::new(next_cells);
+        } else {
+            let mut dims_changed = false;
+            if resize_board && (ascii.grid_width != w || ascii.grid_height != h) {
+                ascii.grid_width = w;
+                ascii.grid_height = h;
+                dims_changed = true;
+            }
+            let content: String = normalized.iter().collect();
+            let existing_idx = ascii
+                .layers
+                .iter()
+                .position(|l| {
+                    l.name == "Image to ASCII"
+                        && matches!(l.kind, crate::data::AsciiLayerKind::Paint { .. })
+                })
+                .or_else(|| {
+                    ascii.layers.first().and_then(|l| {
+                        (l.name == "Background"
+                            && matches!(l.kind, crate::data::AsciiLayerKind::Paint { .. }))
+                        .then_some(0)
+                    })
+                });
+            if let Some(idx) = existing_idx {
+                if let crate::data::AsciiLayerKind::Paint {
+                    width: lw,
+                    height: lh,
+                    content: lcontent,
+                } = &mut ascii.layers[idx].kind
+                {
+                    if *lw == w && *lh == h && *lcontent == content && !dims_changed {
+                        return false;
+                    }
+                    *lw = w;
+                    *lh = h;
+                    *lcontent = content;
+                }
+            } else {
+                let layer_id = ascii.next_layer_id.max(1);
+                ascii.next_layer_id = layer_id + 1;
+                ascii.layers.insert(
+                    0,
+                    crate::data::AsciiLayer {
+                        id: layer_id,
+                        name: "Image to ASCII".to_string(),
+                        visible: true,
+                        locked: false,
+                        kind: crate::data::AsciiLayerKind::Paint {
+                            width: w,
+                            height: h,
+                            content,
+                        },
+                    },
+                );
+            }
+            ascii.recompute_cells();
+        }
+
+        if self
+            .document
+            .replace_payload(id, Payload::AsciiArtboard(ascii))
+        {
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates a canvas `Text`, `Markdown`, or `CodeBlock` object from an upstream node output
+    /// without recording undo history.
+    pub fn overwrite_text_from_node(&mut self, id: ObjectId, text: &str) -> bool {
+        if self.is_payload_locked_by_modal(id) {
+            return false;
+        }
+        let next_payload = match self.document.object_payload(id) {
+            Some(Payload::Text(mut t)) => {
+                let clean = text.trim_end_matches('\r');
+                if t.content.as_ref() == clean {
+                    return false;
+                }
+                t.set_content(clean);
+                Payload::Text(t)
+            }
+            Some(Payload::Markdown(mut m)) => {
+                if m.markdown.as_ref() == text {
+                    return false;
+                }
+                m.markdown = Arc::from(text);
+                Payload::Markdown(m)
+            }
+            Some(Payload::CodeBlock(mut c)) => {
+                if c.code.as_ref() == text {
+                    return false;
+                }
+                c.code = Arc::from(text);
+                Payload::CodeBlock(c)
+            }
+            _ => return false,
+        };
+        if self.document.replace_payload(id, next_payload) {
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Updates a [`NodePayload`]'s measured card height (from UI layout) without history or epoch bump.
     pub fn set_node_measured_height(&mut self, id: ObjectId, height: f32) -> bool {
         if self.is_payload_locked_by_modal(id) || !height.is_finite() {
@@ -1149,4 +1303,101 @@ fn path_data_approx_eq(
                     && opt_vec2_approx_eq(pa.handle_out, pb.handle_out, eps)
             })
     })
+}
+
+#[cfg(test)]
+mod image_to_ascii_tests {
+    use crate::data::{
+        AsciiArtboard, AsciiFill, AsciiLayerKind, AsciiStroke, NodeKind, NodePayload,
+    };
+    use crate::math::{Transform2D, Vec2};
+    use crate::ops::{AddObject, ConnectSockets, NewObject, OpResult};
+    use crate::{Payload, Session, SocketKey};
+
+    #[test]
+    fn overwrite_ascii_grid_from_node_preserves_layers_and_skips_history() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(board_id) = session.exec(AddObject {
+            object: NewObject::AsciiArtboard(AsciiArtboard::new()),
+            transform: Transform2D::IDENTITY,
+            name: "Board".to_string(),
+            parent: None,
+        }) else {
+            panic!("add board");
+        };
+        let OpResult::Done(node_id) = session.exec(AddObject {
+            object: NewObject::Node(NodePayload::new(NodeKind::ImageToAscii)),
+            transform: Transform2D::IDENTITY,
+            name: "ToAscii".to_string(),
+            parent: None,
+        }) else {
+            panic!("add node");
+        };
+        assert!(
+            session
+                .exec(ConnectSockets {
+                    from_object: node_id,
+                    from_socket: SocketKey::TEXT,
+                    to_object: board_id,
+                    to_socket: SocketKey::TEXT,
+                })
+                .is_done()
+        );
+        assert_eq!(
+            session.document().connected_ascii_targets(node_id),
+            vec![board_id]
+        );
+
+        let cells = vec!['#'; 6 * 3];
+        assert!(session.overwrite_ascii_grid_from_node(board_id, 6, 3, &cells, true));
+        // Must not push an undo history entry (only AddObject ×2 + ConnectSockets).
+        session.undo();
+        assert_eq!(session.document().connected_ascii_targets(node_id), vec![]);
+        session.redo();
+        assert_eq!(
+            session.document().connected_ascii_targets(node_id),
+            vec![board_id]
+        );
+        let Payload::AsciiArtboard(mut board) = session.document().object_payload(board_id).unwrap()
+        else {
+            panic!("board payload");
+        };
+        assert_eq!(board.grid_width, 6);
+        assert_eq!(board.grid_height, 3);
+        assert_eq!(board.char_at(0, 0), '#');
+
+        // Repeating the identical update is a no-op.
+        assert!(!session.overwrite_ascii_grid_from_node(board_id, 6, 3, &cells, true));
+
+        // Add a Rectangle layer above and ensure ImageToAscii updates the bottom layer only.
+        let rect_id = board.add_layer(
+            "Overlay",
+            AsciiLayerKind::Rect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 3,
+                stroke: AsciiStroke::default(),
+                fill: AsciiFill::None,
+                border_radius: 0,
+                shadow: false,
+                merge_junctions: true,
+            },
+        );
+        assert!(
+            session
+                .document
+                .replace_payload(board_id, Payload::AsciiArtboard(board))
+        );
+        let next_cells = vec!['@'; 6 * 3];
+        assert!(session.overwrite_ascii_grid_from_node(board_id, 6, 3, &next_cells, false));
+        let Payload::AsciiArtboard(after) = session.document().object_payload(board_id).unwrap()
+        else {
+            panic!("board payload after");
+        };
+        assert_eq!(after.layers.len(), 2);
+        assert_eq!(after.layers[0].name, "Background");
+        assert!(after.layer(rect_id).is_some());
+        assert_eq!(after.char_at(1, 1), '@');
+    }
 }

@@ -13,6 +13,7 @@ use crate::data::node_payload::{
     ChannelMode, MAX_BLEND_LAYERS, MAX_CUSTOM_CHANNELS, NodeParams, VectorXyMode,
 };
 use crate::data::payload::Payload;
+use crate::data::text_nodes::MAX_TEMPLATE_SLOTS;
 
 /// One data wire from an output socket to an input socket.
 ///
@@ -54,6 +55,10 @@ impl SocketKey {
     pub const A: Self = Self("a");
     pub const B: Self = Self("b");
     pub const C: Self = Self("c");
+    pub const D: Self = Self("d");
+    pub const E: Self = Self("e");
+    pub const F: Self = Self("f");
+    pub const H: Self = Self("h");
     pub const VECTOR_A: Self = Self("vec_a");
     pub const VECTOR_B: Self = Self("vec_b");
     pub const VECTOR_C: Self = Self("vec_c");
@@ -90,6 +95,31 @@ impl SocketKey {
     pub const SUM: Self = Self("sum");
     pub const INPUT: Self = Self("input");
     pub const OUTPUT: Self = Self("output");
+    pub const PROMPT: Self = Self("prompt");
+    pub const SYSTEM: Self = Self("system");
+    pub const SVG: Self = Self("svg");
+    pub const FILE: Self = Self("file");
+    pub const ANY: Self = Self("any");
+    // Text node sockets
+    pub const DECIMALS: Self = Self("decimals");
+    pub const FALLBACK: Self = Self("fallback");
+    pub const VALID: Self = Self("valid");
+    pub const TEXTS: Self = Self("texts");
+    pub const DELIMITER: Self = Self("delimiter");
+    pub const TEMPLATE: Self = Self("template");
+    pub const FIND: Self = Self("find");
+    pub const REPLACE: Self = Self("replace");
+    pub const COUNT: Self = Self("count");
+    pub const START: Self = Self("start");
+    pub const LENGTH: Self = Self("length");
+    pub const INDEX: Self = Self("index");
+    pub const PATTERN: Self = Self("pattern");
+    pub const FOUND: Self = Self("found");
+    pub const CHARS: Self = Self("chars");
+    pub const WORDS: Self = Self("words");
+    pub const LINES: Self = Self("lines");
+    pub const EMPTY: Self = Self("empty");
+    pub const ARTBOARD: Self = Self("artboard");
     pub const ROTATION: Self = Self("rotation");
     pub const SCALE: Self = Self("scale");
     pub const COLUMNS: Self = Self("columns");
@@ -211,6 +241,31 @@ impl SocketKey {
         Self::COLOR_15,
         Self::COLOR_16,
     ];
+
+    pub const TEMPLATE_SLOTS: [SocketKey; MAX_TEMPLATE_SLOTS] = [
+        Self::A,
+        Self::B,
+        Self::C,
+        Self::D,
+        Self::E,
+        Self::F,
+        Self::G,
+        Self::H,
+    ];
+
+    pub fn template_slot_index(self) -> Option<usize> {
+        match self.0 {
+            "a" => Some(0),
+            "b" => Some(1),
+            "c" => Some(2),
+            "d" => Some(3),
+            "e" => Some(4),
+            "f" => Some(5),
+            "g" => Some(6),
+            "h" => Some(7),
+            _ => None,
+        }
+    }
 
     pub const CUSTOM_CHANNELS: [SocketKey; MAX_CUSTOM_CHANNELS] = [
         Self::CUSTOM_0,
@@ -338,6 +393,10 @@ impl SocketKey {
             "a" => "A",
             "b" => "B",
             "c" => "C",
+            "d" => "D",
+            "e" => "E",
+            "f" => "F",
+            "h" => "H",
             "vec_a" => "Vector A",
             "vec_b" => "Vector B",
             "vec_c" => "Vector C",
@@ -474,6 +533,30 @@ impl SocketKey {
             "color_13" => "Color 13",
             "color_14" => "Color 14",
             "color_15" => "Color 15",
+            "prompt" => "Prompt",
+            "system" => "System",
+            "svg" => "SVG",
+            "file" => "File",
+            "any" => "Any",
+            "decimals" => "Decimals",
+            "fallback" => "Fallback",
+            "valid" => "Valid",
+            "texts" => "Texts",
+            "delimiter" => "Delimiter",
+            "template" => "Template",
+            "find" => "Find",
+            "replace" => "Replace",
+            "count" => "Count",
+            "start" => "Start",
+            "length" => "Length",
+            "index" => "Index",
+            "pattern" => "Pattern",
+            "found" => "Found",
+            "chars" => "Chars",
+            "words" => "Words",
+            "lines" => "Lines",
+            "empty" => "Empty",
+            "artboard" => "Artboard",
             "color_16" => "Color 16",
             other => other,
         }
@@ -504,6 +587,10 @@ impl SocketKey {
             "a" => Some(Self::A),
             "b" => Some(Self::B),
             "c" => Some(Self::C),
+            "d" => Some(Self::D),
+            "e" => Some(Self::E),
+            "f" => Some(Self::F),
+            "h" => Some(Self::H),
             "vec_a" => Some(Self::VECTOR_A),
             "vec_b" => Some(Self::VECTOR_B),
             "vec_c" => Some(Self::VECTOR_C),
@@ -640,6 +727,30 @@ impl SocketKey {
             "color_13" => Some(Self::COLOR_13),
             "color_14" => Some(Self::COLOR_14),
             "color_15" => Some(Self::COLOR_15),
+            "prompt" => Some(Self::PROMPT),
+            "system" => Some(Self::SYSTEM),
+            "svg" => Some(Self::SVG),
+            "file" => Some(Self::FILE),
+            "any" => Some(Self::ANY),
+            "decimals" => Some(Self::DECIMALS),
+            "fallback" => Some(Self::FALLBACK),
+            "valid" => Some(Self::VALID),
+            "texts" => Some(Self::TEXTS),
+            "delimiter" => Some(Self::DELIMITER),
+            "template" => Some(Self::TEMPLATE),
+            "find" => Some(Self::FIND),
+            "replace" => Some(Self::REPLACE),
+            "count" => Some(Self::COUNT),
+            "start" => Some(Self::START),
+            "length" => Some(Self::LENGTH),
+            "index" => Some(Self::INDEX),
+            "pattern" => Some(Self::PATTERN),
+            "found" => Some(Self::FOUND),
+            "chars" => Some(Self::CHARS),
+            "words" => Some(Self::WORDS),
+            "lines" => Some(Self::LINES),
+            "empty" => Some(Self::EMPTY),
+            "artboard" => Some(Self::ARTBOARD),
             "color_16" => Some(Self::COLOR_16),
             _ => None,
         }
@@ -1026,6 +1137,25 @@ const NODE_LEVELS: &[SocketDef] = &[
     s_out(SocketKey::IMAGE, SocketType::Image),
 ];
 
+const ASCII_ARTBOARD: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::WIDTH, SocketType::Number),
+    s_out(SocketKey::HEIGHT, SocketType::Number),
+    s_out(SocketKey::OBJECT, SocketType::Object),
+];
+
+const NODE_IMAGE_TO_ASCII: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::WIDTH, SocketType::Number),
+    s_in(SocketKey::BRIGHTNESS, SocketType::Number),
+    s_in(SocketKey::CONTRAST, SocketType::Number),
+    s_in(SocketKey::THRESHOLD, SocketType::Number),
+    s_out(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::WIDTH, SocketType::Number),
+    s_out(SocketKey::HEIGHT, SocketType::Number),
+];
+
 const NODE_IMAGE_OUTPUT: &[SocketDef] = &[
     s_in(SocketKey::IMAGE, SocketType::Image),
     s_in(SocketKey::NAME, SocketType::Text),
@@ -1037,7 +1167,109 @@ const NODE_IMAGE_OUTPUT: &[SocketDef] = &[
 
 const NODE_VALUE: &[SocketDef] = &[s_out(SocketKey::VALUE, SocketType::Number)];
 
-const NODE_OUTPUT: &[SocketDef] = &[s_in(SocketKey::INPUT, SocketType::Number)];
+const NODE_OUTPUT: &[SocketDef] = &[s_in(SocketKey::INPUT, SocketType::Any)];
+
+const NODE_TEXT: &[SocketDef] = &[s_out(SocketKey::TEXT, SocketType::Text)];
+
+const NODE_JOIN_TEXT: &[SocketDef] = &[
+    s_in_multi(SocketKey::TEXTS, SocketType::Text),
+    s_in(SocketKey::DELIMITER, SocketType::Text),
+    s_out(SocketKey::TEXT, SocketType::Text),
+];
+
+const NODE_REPLACE_TEXT: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_in(SocketKey::FIND, SocketType::Text),
+    s_in(SocketKey::REPLACE, SocketType::Text),
+    s_out(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::COUNT, SocketType::Number),
+];
+
+const NODE_TEXT_TRANSFORM: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::TEXT, SocketType::Text),
+];
+
+const NODE_TEXT_TRANSFORM_WIDTH: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_in(SocketKey::WIDTH, SocketType::Number),
+    s_out(SocketKey::TEXT, SocketType::Text),
+];
+
+const NODE_SLICE_TEXT: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_in(SocketKey::START, SocketType::Number),
+    s_in(SocketKey::LENGTH, SocketType::Number),
+    s_out(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::COUNT, SocketType::Number),
+    s_out(SocketKey::FOUND, SocketType::Bool),
+];
+
+const NODE_SPLIT_PICK_TEXT: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_in(SocketKey::DELIMITER, SocketType::Text),
+    s_in(SocketKey::INDEX, SocketType::Number),
+    s_out(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::COUNT, SocketType::Number),
+    s_out(SocketKey::FOUND, SocketType::Bool),
+];
+
+const NODE_LINE_TEXT: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_in(SocketKey::INDEX, SocketType::Number),
+    s_out(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::COUNT, SocketType::Number),
+    s_out(SocketKey::FOUND, SocketType::Bool),
+];
+
+const NODE_REGEX_EXTRACT_TEXT: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_in(SocketKey::PATTERN, SocketType::Text),
+    s_in(SocketKey::INDEX, SocketType::Number),
+    s_out(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::COUNT, SocketType::Number),
+    s_out(SocketKey::FOUND, SocketType::Bool),
+];
+
+const NODE_TEXT_INFO: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::CHARS, SocketType::Number),
+    s_out(SocketKey::WORDS, SocketType::Number),
+    s_out(SocketKey::LINES, SocketType::Number),
+    s_out(SocketKey::EMPTY, SocketType::Bool),
+];
+
+const NODE_TEXT_MATCH_PATTERN: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_in(SocketKey::PATTERN, SocketType::Text),
+    s_out(SocketKey::RESULT, SocketType::Bool),
+    s_out(SocketKey::INDEX, SocketType::Number),
+    s_out(SocketKey::COUNT, SocketType::Number),
+];
+
+const NODE_TEXT_MATCH_EMPTY: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::RESULT, SocketType::Bool),
+    s_out(SocketKey::INDEX, SocketType::Number),
+    s_out(SocketKey::COUNT, SocketType::Number),
+];
+
+const NODE_TEXT_TO_IMAGE: &[SocketDef] = &[
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_in(SocketKey::ARTBOARD, SocketType::Object),
+    s_in(SocketKey::COLOR, SocketType::Color),
+    s_in(SocketKey::BACKGROUND, SocketType::Color),
+    s_in(SocketKey::SIZE, SocketType::Number),
+    s_in(SocketKey::WIDTH, SocketType::Number),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+    s_out(SocketKey::WIDTH, SocketType::Number),
+    s_out(SocketKey::HEIGHT, SocketType::Number),
+];
+
+const NODE_IMAGE_TO_TEXT: &[SocketDef] = &[
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_out(SocketKey::TEXT, SocketType::Text),
+];
 
 const NODE_IMAGE_INPUT: &[SocketDef] = &[
     s_out(SocketKey::IMAGE, SocketType::Image),
@@ -1319,6 +1551,20 @@ const NODE_REROUTE: &[SocketDef] = &[
     s_out(SocketKey::OUTPUT, SocketType::Any),
 ];
 
+const NODE_PROMPT: &[SocketDef] = &[s_out(SocketKey::TEXT, SocketType::Text)];
+
+const NODE_AI: &[SocketDef] = &[
+    s_in(SocketKey::PROMPT, SocketType::Text),
+    s_in(SocketKey::TEXT, SocketType::Text),
+    s_in(SocketKey::IMAGE, SocketType::Image),
+    s_in(SocketKey::SVG, SocketType::Object),
+    s_in_multi(SocketKey::FILE, SocketType::Any),
+    s_out(SocketKey::TEXT, SocketType::Text),
+    s_out(SocketKey::IMAGE, SocketType::Image),
+    s_out(SocketKey::PATH, SocketType::Path),
+    s_out(SocketKey::ANY, SocketType::Any),
+];
+
 const NODE_BOOLEAN: &[SocketDef] = &[s_out(SocketKey::VALUE, SocketType::Bool)];
 
 const NODE_LOGIC: &[SocketDef] = &[
@@ -1515,8 +1761,8 @@ pub fn socket_defs(payload: &Payload) -> Cow<'static, [SocketDef]> {
         | Payload::Bookmark(_)
         | Payload::TodoList(_)
         | Payload::ScheduledTasks(_)
-        | Payload::CopyFiles(_)
-        | Payload::AsciiArtboard(_) => Cow::Borrowed(TEXT),
+        | Payload::CopyFiles(_) => Cow::Borrowed(TEXT),
+        Payload::AsciiArtboard(_) => Cow::Borrowed(ASCII_ARTBOARD),
         Payload::ColorPalette(pal) => {
             let count = pal.swatches.len().min(SocketKey::PALETTE_COLORS.len());
             let defs = (0..count)
@@ -1571,6 +1817,7 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         }
         NodeParams::Hsl { .. } => Cow::Borrowed(NODE_HSL),
         NodeParams::Threshold { .. } => Cow::Borrowed(NODE_THRESHOLD),
+        NodeParams::ImageToAscii(_) => Cow::Borrowed(NODE_IMAGE_TO_ASCII),
         NodeParams::ChromaKey { .. } => Cow::Borrowed(NODE_CHROMA_KEY),
         NodeParams::Filters { .. } => Cow::Borrowed(NODE_FILTERS),
         NodeParams::ResizeImage { .. } => Cow::Borrowed(NODE_RESIZE),
@@ -1614,6 +1861,8 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         }),
         NodeParams::Sum => Cow::Borrowed(NODE_SUM),
         NodeParams::Reroute => Cow::Borrowed(NODE_REROUTE),
+        NodeParams::Prompt { .. } => Cow::Borrowed(NODE_PROMPT),
+        NodeParams::Ai(_) => Cow::Borrowed(NODE_AI),
         NodeParams::Boolean { .. } => Cow::Borrowed(NODE_BOOLEAN),
         NodeParams::Logic { op, .. } => Cow::Borrowed(if op.arity() == 1 {
             NODE_LOGIC_UNARY
@@ -1675,6 +1924,65 @@ pub fn node_socket_defs(params: &NodeParams) -> Cow<'static, [SocketDef]> {
         NodeParams::PhotoMask(_) => Cow::Borrowed(NODE_PHOTO_MASK),
         NodeParams::Scopes(_) => Cow::Borrowed(NODE_SCOPES),
         NodeParams::Custom(custom) => Cow::Owned(custom.sockets.clone()),
+        NodeParams::Text { .. } => Cow::Borrowed(NODE_TEXT),
+        NodeParams::ToText { data_type, .. } => {
+            let ty = data_type.socket_type();
+            if matches!(
+                data_type,
+                crate::ToTextDataType::Number | crate::ToTextDataType::Vec2
+            ) {
+                Cow::Owned(vec![
+                    s_in(SocketKey::VALUE, ty),
+                    s_in(SocketKey::DECIMALS, SocketType::Number),
+                    s_out(SocketKey::TEXT, SocketType::Text),
+                ])
+            } else {
+                Cow::Owned(vec![
+                    s_in(SocketKey::VALUE, ty),
+                    s_out(SocketKey::TEXT, SocketType::Text),
+                ])
+            }
+        }
+        NodeParams::ParseText { target, .. } => {
+            let ty = target.socket_type();
+            Cow::Owned(vec![
+                s_in(SocketKey::TEXT, SocketType::Text),
+                s_in(SocketKey::FALLBACK, ty),
+                s_out(SocketKey::VALUE, ty),
+                s_out(SocketKey::VALID, SocketType::Bool),
+            ])
+        }
+        NodeParams::JoinText { .. } => Cow::Borrowed(NODE_JOIN_TEXT),
+        NodeParams::TextTemplate { slot_count, .. } => {
+            let count = (*slot_count).clamp(1, MAX_TEMPLATE_SLOTS);
+            let mut defs = Vec::with_capacity(count + 2);
+            defs.push(s_in(SocketKey::TEMPLATE, SocketType::Text));
+            for slot in &SocketKey::TEMPLATE_SLOTS[..count] {
+                defs.push(s_in(*slot, SocketType::Any));
+            }
+            defs.push(s_out(SocketKey::TEXT, SocketType::Text));
+            Cow::Owned(defs)
+        }
+        NodeParams::ReplaceText { .. } => Cow::Borrowed(NODE_REPLACE_TEXT),
+        NodeParams::TextTransform { op, .. } => Cow::Borrowed(if op.uses_width() {
+            NODE_TEXT_TRANSFORM_WIDTH
+        } else {
+            NODE_TEXT_TRANSFORM
+        }),
+        NodeParams::SliceSplitText { mode, .. } => Cow::Borrowed(match mode {
+            crate::SliceSplitMode::Slice => NODE_SLICE_TEXT,
+            crate::SliceSplitMode::SplitPick => NODE_SPLIT_PICK_TEXT,
+            crate::SliceSplitMode::Line => NODE_LINE_TEXT,
+            crate::SliceSplitMode::RegexExtract => NODE_REGEX_EXTRACT_TEXT,
+        }),
+        NodeParams::TextInfo { .. } => Cow::Borrowed(NODE_TEXT_INFO),
+        NodeParams::TextMatch { op, .. } => Cow::Borrowed(if op.uses_pattern() {
+            NODE_TEXT_MATCH_PATTERN
+        } else {
+            NODE_TEXT_MATCH_EMPTY
+        }),
+        NodeParams::TextToImage(_) => Cow::Borrowed(NODE_TEXT_TO_IMAGE),
+        NodeParams::ImageToText(_) => Cow::Borrowed(NODE_IMAGE_TO_TEXT),
     }
 }
 

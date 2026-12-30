@@ -1938,6 +1938,13 @@ impl Payload {
                     f(asset);
                 }
             }
+            Payload::Node(node) => {
+                if let crate::data::NodeParams::Ai(ai) = &node.params
+                    && let Some(asset) = ai.last_image_asset
+                {
+                    f(asset);
+                }
+            }
             Payload::Frame(_)
             | Payload::Group(_)
             | Payload::Path(_)
@@ -1952,7 +1959,6 @@ impl Payload {
             | Payload::AsciiArtboard(_)
             | Payload::Draw(_)
             | Payload::Line(_)
-            | Payload::Node(_)
             | Payload::Flow(_)
             | Payload::Placeholder(_) => {}
         }

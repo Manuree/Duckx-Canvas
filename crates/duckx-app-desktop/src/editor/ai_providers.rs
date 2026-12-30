@@ -361,6 +361,7 @@ impl AiProvidersUiState {
             default_server: self.config.provider.default_server().into(),
             server: self.config.server.clone().into(),
             model: self.config.model.clone().into(),
+            image_model: self.config.image_model.clone().into(),
             available_models,
             api_key: self.config.api_key.clone().into(),
             api_key_revealed: self.api_key_revealed,
@@ -490,6 +491,15 @@ impl Editor {
             AiProvidersEvent::SelectModel(model) => {
                 self.ai.config.model = model.to_string();
                 self.ai.config.remember_current();
+                self.ai.config.save();
+            }
+            AiProvidersEvent::ImageModelChanged(model) => {
+                self.ai.config.image_model = model;
+                self.ai.config.save();
+            }
+            AiProvidersEvent::SelectImageModel(model) => {
+                self.ai.config.image_model = model.to_string();
+                self.ai.config.remember_model(&self.ai.config.image_model.clone());
                 self.ai.config.save();
             }
             AiProvidersEvent::ApiKeyChanged(key) => {

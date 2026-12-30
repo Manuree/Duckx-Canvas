@@ -18,6 +18,7 @@ impl Editor {
         zoom: f32,
         theme: &Theme,
         density: Density,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let doc = self.session.document();
@@ -132,6 +133,8 @@ impl Editor {
                 !pinned
                     && (self.nodes.output_place.is_some()
                         || self.nodes.wire_duplicate.is_some()
+                        || self.ai_nodes.is_picking()
+                        || self.prompt_palette.is_picking()
                         || wiring_active),
             )
             .sockets(sockets)
@@ -570,6 +573,20 @@ impl Editor {
             card = card.height(px(node.height));
         }
 
+        let (prompt_focused, prompt_focus_handle) = if node.kind() == NodeKind::Prompt {
+            let eff_zoom = if pinned { 1.0 } else { zoom };
+            self.configure_prompt_node_input(
+                obj_id,
+                theme,
+                density,
+                eff_zoom,
+                node.content_scale,
+                window,
+                cx,
+            )
+        } else {
+            (false, None)
+        };
         let ctx = NodeCardParamCtx {
             obj_id,
             node,
@@ -579,6 +596,8 @@ impl Editor {
             zoom: if pinned { 1.0 } else { zoom },
             card_width,
             pin_preview: pin_layout.as_ref().and_then(|layout| layout.preview_height),
+            prompt_focused,
+            prompt_focus_handle,
             theme,
             density,
         };

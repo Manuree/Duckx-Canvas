@@ -58,6 +58,7 @@ impl StoryApp {
                     "ollama" => "http://127.0.0.1:11434/v1".into(),
                     "openai-compatible" => "https://api.openai.com/v1".into(),
                     "openrouter" => "https://openrouter.ai/api/v1".into(),
+                    "gemini" => "https://generativelanguage.googleapis.com/v1beta".into(),
                     _ => "http://127.0.0.1:1234/v1".into(),
                 };
                 ai.status = None;
@@ -87,6 +88,8 @@ impl StoryApp {
             AiProvidersEvent::ResetServer => ai.server = SharedString::default(),
             AiProvidersEvent::ModelChanged(v) => ai.model = v.into(),
             AiProvidersEvent::SelectModel(v) => ai.model = v,
+            AiProvidersEvent::ImageModelChanged(v) => ai.image_model = v.into(),
+            AiProvidersEvent::SelectImageModel(v) => ai.image_model = v,
             AiProvidersEvent::ApiKeyChanged(v) => {
                 ai.key_status = if v.trim().is_empty() {
                     AiKeyStatus::None

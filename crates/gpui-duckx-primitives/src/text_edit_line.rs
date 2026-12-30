@@ -458,6 +458,18 @@ pub(crate) struct EditableLinePrepaint {
     caret_quad: Option<PaintQuad>,
 }
 
+fn sanitize_single_line_for_shape(s: &SharedString) -> SharedString {
+    if s.bytes().any(|b| b == b'\n' || b == b'\r') {
+        let cleaned: String = s
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        SharedString::from(cleaned)
+    } else {
+        s.clone()
+    }
+}
+
 impl Element for EditableLine {
     type RequestLayoutState = ();
     type PrepaintState = EditableLinePrepaint;
@@ -493,8 +505,9 @@ impl Element for EditableLine {
         _cx: &mut App,
     ) -> Self::PrepaintState {
         let shaped = if !self.display.is_empty() {
+            let safe_display = sanitize_single_line_for_shape(&self.display);
             let run = TextRun {
-                len: self.display.len(),
+                len: safe_display.len(),
                 font: self.font.clone(),
                 color: self.text_color,
                 background_color: None,
@@ -504,15 +517,16 @@ impl Element for EditableLine {
             Some(
                 window
                     .text_system()
-                    .shape_line(self.display.clone(), self.font_size, &[run], None),
+                    .shape_line(safe_display, self.font_size, &[run], None),
             )
         } else {
             None
         };
 
         let placeholder_shaped = if shaped.is_none() && !self.placeholder.is_empty() {
+            let safe_placeholder = sanitize_single_line_for_shape(&self.placeholder);
             let run = TextRun {
-                len: self.placeholder.len(),
+                len: safe_placeholder.len(),
                 font: self.font.clone(),
                 color: self.placeholder_color,
                 background_color: None,
@@ -520,7 +534,7 @@ impl Element for EditableLine {
                 strikethrough: None,
             };
             Some(window.text_system().shape_line(
-                self.placeholder.clone(),
+                safe_placeholder,
                 self.font_size,
                 &[run],
                 None,
@@ -712,5 +726,24 @@ impl Element for EditableLine {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_single_line_for_shape;
+    use gpui::SharedString;
+
+    #[test]
+    fn sanitize_single_line_replaces_newlines_and_preserves_utf8_len() {
+        let single = SharedString::from("สวัสดี Duckx");
+        assert_eq!(sanitize_single_line_for_shape(&single), single);
+
+        let multi = SharedString::from("line1\r\nสวัสดี\nline3\r");
+        let sanitized = sanitize_single_line_for_shape(&multi);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\r'));
+        assert_eq!(sanitized.len(), multi.len());
+        assert_eq!(sanitized.as_ref(), "line1  สวัสดี line3 ");
     }
 }

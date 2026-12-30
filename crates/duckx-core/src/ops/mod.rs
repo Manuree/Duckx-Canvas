@@ -74,7 +74,10 @@ pub use history::{CommittedEdit, History};
 pub use image::{ReplaceImageBytes, ReplaceImageItem, ReplaceObjectsWithImage};
 pub use line::SetLine;
 pub use meta::{SetDocumentMeta, SetObjectMeta};
-pub use node::{RemoveBlendLayer, RemoveCustomChannel, ReorderBlendLayer, SetNode};
+pub use node::{
+    RemoveBlendLayer, RemoveCustomChannel, ReorderBlendLayer, ReplaceSvgBytes, SetAiNodeOutput,
+    SetNode, SetOcrNodeOutput,
+};
 pub use nudge::{Cardinal, NudgeDistance, NudgeObjectIds, NudgeSelection};
 pub use paste::PasteObjects;
 pub use path::{

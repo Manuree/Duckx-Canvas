@@ -446,6 +446,50 @@ impl ClipboardBundle {
     }
 }
 
+/// Returns a JSON summary of a [`ClipboardBundle`] for CLI, MCP, Live Bridge, and AI inspection.
+/// When `include_bundle_base64` is `true` and a bundle is present, encodes it as a base64
+/// `.duckxclip` package (or inline JSON fallback).
+pub fn inspect_clipboard_json(
+    bundle: Option<&ClipboardBundle>,
+    include_bundle_base64: bool,
+) -> serde_json::Value {
+    let Some(bundle) = bundle else {
+        return serde_json::json!({
+            "has_clipboard": false,
+            "count": 0,
+        });
+    };
+    let objects: Vec<serde_json::Value> = bundle
+        .objects
+        .iter()
+        .map(|obj| {
+            serde_json::json!({
+                "name": obj.name,
+                "kind": crate::schema::payload_kind(&obj.payload),
+            })
+        })
+        .collect();
+    let mut out = serde_json::json!({
+        "has_clipboard": true,
+        "count": bundle.objects.len(),
+        "bounds_min": [bundle.bounds_min.x, bundle.bounds_min.y],
+        "bounds_size": [bundle.bounds_size.x, bundle.bounds_size.y],
+        "has_assets": bundle.has_assets(),
+        "connections": bundle.connections.len(),
+        "objects": objects,
+    });
+    if include_bundle_base64 {
+        if let Ok(bytes) = bundle.encode_package() {
+            out["bundle_base64"] = serde_json::Value::String(crate::encode_base64(&bytes));
+        } else if !bundle.has_assets()
+            && let Ok(json) = bundle.encode_json()
+        {
+            out["bundle_base64"] = serde_json::Value::String(crate::encode_base64(json.as_bytes()));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

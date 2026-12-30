@@ -19,6 +19,56 @@ pub const PROVIDER_NAME_MAX: usize = 40;
 pub const RECENT_LIMIT: usize = 10;
 pub const DEFAULT_OPENROUTER_APP_NAME: &str = "Duckx Canvas";
 pub const DEFAULT_OPENROUTER_REFERER: &str = "https://github.com/Manuree/Duckx-Canvas";
+pub const GEMINI_DEFAULT_SERVER: &str = "https://generativelanguage.googleapis.com/v1beta";
+pub const VERTEX_EXPRESS_DEFAULT_SERVER: &str =
+    "https://aiplatform.googleapis.com/v1/publishers/google";
+
+/// Preferred Gemini image-generation model IDs (newest first).
+pub const GEMINI_IMAGE_MODEL_PREFERENCES: &[&str] = &[
+    "gemini-3.1-flash-image-preview",
+    "gemini-3-pro-image-preview",
+    "gemini-2.5-flash-image",
+    "gemini-2.0-flash-exp-image-generation",
+];
+
+/// Returns `true` when `model` looks like an image-generation/editing model.
+pub fn is_image_capable_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    [
+        "image",
+        "imagen",
+        "nano-banana",
+        "dall-e",
+        "gpt-image",
+        "flux",
+        "sdxl",
+        "stable-diffusion",
+        "recraft",
+        "ideogram",
+        "seedream",
+        "qwen-image",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Returns `true` when `model` uses Gemini/Vertex AI's `:predict` Imagen endpoint.
+pub fn is_imagen_predict_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    let trimmed = trimmed
+        .strip_prefix("publishers/google/models/")
+        .unwrap_or(trimmed);
+    let trimmed = trimmed.strip_prefix("models/").unwrap_or(trimmed).trim();
+    trimmed.to_ascii_lowercase().starts_with("imagen-")
+}
+
+/// Returns `true` when `api_key` looks like a Vertex AI Express Mode key (`AQ.…`).
+pub fn is_vertex_express_key(api_key: &str) -> bool {
+    api_key.trim().starts_with("AQ.")
+}
 pub const DEFAULT_TRANSLATE_SOURCE: &str = "auto";
 pub const DEFAULT_TRANSLATE_TARGET: &str = "en";
 pub const TOOL_OCR: &str = "ocr";
@@ -81,15 +131,24 @@ pub enum AiProviderKind {
     OpenaiCompatible,
     #[serde(rename = "openrouter")]
     OpenRouter,
+    #[serde(
+        rename = "gemini",
+        alias = "google",
+        alias = "google-gemini",
+        alias = "vertex",
+        alias = "vertex-ai"
+    )]
+    Gemini,
 }
 
 impl AiProviderKind {
     /// Picker order in Settings → AI Providers (Bionic LMStudio first as default).
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::LmStudio,
         Self::Ollama,
         Self::OpenaiCompatible,
         Self::OpenRouter,
+        Self::Gemini,
     ];
 
     pub fn label(self) -> &'static str {
@@ -98,6 +157,7 @@ impl AiProviderKind {
             Self::Ollama => "Ollama",
             Self::OpenaiCompatible => "OpenAI-compatible",
             Self::OpenRouter => "OpenRouter",
+            Self::Gemini => "Google Gemini",
         }
     }
 
@@ -107,6 +167,7 @@ impl AiProviderKind {
             Self::Ollama => "Local Ollama daemon (:11434)",
             Self::OpenaiCompatible => "OpenAI, vLLM, llama.cpp, Groq, or custom /v1",
             Self::OpenRouter => "Cloud model router via openrouter.ai",
+            Self::Gemini => "Google AI Studio & Vertex AI Express (AIza… / AQ…)",
         }
     }
 
@@ -116,6 +177,7 @@ impl AiProviderKind {
             Self::Ollama => "ollama",
             Self::OpenaiCompatible => "openai-compatible",
             Self::OpenRouter => "openrouter",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -128,6 +190,9 @@ impl AiProviderKind {
                 Some(Self::OpenaiCompatible)
             }
             "openrouter" | "open-router" => Some(Self::OpenRouter),
+            "gemini" | "google" | "google-gemini" | "vertex" | "vertex-ai" | "vertex-express" => {
+                Some(Self::Gemini)
+            }
             _ => None,
         }
     }
@@ -139,6 +204,7 @@ impl AiProviderKind {
             Self::Ollama => "http://127.0.0.1:11434/v1",
             Self::OpenaiCompatible => "https://api.openai.com/v1",
             Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Gemini => GEMINI_DEFAULT_SERVER,
         }
     }
 
@@ -148,6 +214,7 @@ impl AiProviderKind {
             Self::Ollama => "https://ollama.com/",
             Self::OpenaiCompatible => "https://platform.openai.com/",
             Self::OpenRouter => "https://openrouter.ai/",
+            Self::Gemini => "https://aistudio.google.com/",
         }
     }
 
@@ -157,6 +224,7 @@ impl AiProviderKind {
             Self::LmStudio | Self::Ollama => None,
             Self::OpenaiCompatible => Some("OPENAI_API_KEY"),
             Self::OpenRouter => Some("OPENROUTER_API_KEY"),
+            Self::Gemini => Some("GEMINI_API_KEY"),
         }
     }
 
@@ -173,12 +241,17 @@ pub struct ProviderProfile {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_key: String,
 }
 
 impl ProviderProfile {
     fn is_empty(&self) -> bool {
-        self.server.is_empty() && self.model.is_empty() && self.api_key.is_empty()
+        self.server.is_empty()
+            && self.model.is_empty()
+            && self.image_model.is_empty()
+            && self.api_key.is_empty()
     }
 }
 
@@ -192,6 +265,8 @@ pub struct NamedProvider {
     pub server: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image_model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_key: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -499,6 +574,8 @@ pub struct AiConfig {
     pub server: String,
     #[serde(default)]
     pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image_model: String,
     #[serde(default)]
     pub api_key: String,
     #[serde(default = "enabled")]
@@ -544,6 +621,7 @@ impl Default for AiConfig {
             provider: AiProviderKind::LmStudio,
             server: String::new(),
             model: String::new(),
+            image_model: String::new(),
             api_key: String::new(),
             streaming: true,
             context_size: default_context_size(),
@@ -695,17 +773,20 @@ impl AiConfig {
     fn stash(&mut self) {
         let server = std::mem::take(&mut self.server);
         let model = std::mem::take(&mut self.model);
+        let image_model = std::mem::take(&mut self.image_model);
         let api_key = std::mem::take(&mut self.api_key);
         if let Some(index) = self.active_named() {
             let entry = &mut self.named[index];
             entry.kind = self.provider;
             entry.server = server;
             entry.model = model;
+            entry.image_model = image_model;
             entry.api_key = api_key;
         } else {
             let leaving = ProviderProfile {
                 server,
                 model,
+                image_model,
                 api_key,
             };
             if leaving.is_empty() {
@@ -725,6 +806,7 @@ impl AiConfig {
         let arriving = self.profiles.remove(&next).unwrap_or_default();
         self.server = arriving.server;
         self.model = arriving.model;
+        self.image_model = arriving.image_model;
         self.api_key = arriving.api_key;
         self.provider = next;
     }
@@ -740,6 +822,7 @@ impl AiConfig {
         let entry = self.named[index].clone();
         self.server = entry.server;
         self.model = entry.model;
+        self.image_model = entry.image_model;
         self.api_key = entry.api_key;
         self.provider = entry.kind;
         self.active = entry.name;
@@ -868,9 +951,52 @@ impl AiConfig {
         let arriving = self.profiles.remove(&removed.kind).unwrap_or_default();
         self.server = arriving.server;
         self.model = arriving.model;
+        self.image_model = arriving.image_model;
         self.api_key = arriving.api_key;
         self.provider = removed.kind;
         Some(removed.name)
+    }
+
+    /// Resolves the effective model ID for image generation/editing requests.
+    ///
+    /// Order:
+    /// 1. Explicit `override_model` if non-empty.
+    /// 2. Configured `self.image_model` if non-empty.
+    /// 3. Active `self.model` if it already looks image-capable.
+    /// 4. For Gemini, best image-capable model in `discovered` or `recent_models()`.
+    /// 5. Fallback to `self.model.trim()`.
+    pub fn effective_image_model(&self, override_model: Option<&str>, discovered: &[String]) -> String {
+        if let Some(m) = override_model.map(str::trim).filter(|m| !m.is_empty()) {
+            return m.to_string();
+        }
+        let configured = self.image_model.trim();
+        if !configured.is_empty() {
+            return configured.to_string();
+        }
+        let main = self.model.trim();
+        if is_image_capable_model(main) {
+            return main.to_string();
+        }
+        if self.provider == AiProviderKind::Gemini {
+            let candidates: Vec<&str> = discovered
+                .iter()
+                .chain(self.recent_models().iter())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            for preferred in GEMINI_IMAGE_MODEL_PREFERENCES {
+                if let Some(found) = candidates
+                    .iter()
+                    .find(|c| c.eq_ignore_ascii_case(preferred))
+                {
+                    return (*found).to_string();
+                }
+            }
+            if let Some(found) = candidates.iter().find(|c| is_image_capable_model(c)) {
+                return (*found).to_string();
+            }
+        }
+        main.to_string()
     }
 
     pub fn key_env_name(&self) -> Option<String> {
@@ -895,6 +1021,15 @@ impl AiConfig {
             && let Some(value) = env(&name).filter(|value| !value.trim().is_empty())
         {
             return (value.trim().to_string(), KeySource::Env(name));
+        }
+        if self.active_named().is_none()
+            && self.provider == AiProviderKind::Gemini
+            && let Some(value) = env("GOOGLE_API_KEY").filter(|value| !value.trim().is_empty())
+        {
+            return (
+                value.trim().to_string(),
+                KeySource::Env("GOOGLE_API_KEY".to_string()),
+            );
         }
         let saved = self.api_key.trim();
         if saved.is_empty() {
@@ -1407,5 +1542,119 @@ mod tests {
                 model: None,
             }
         );
+    }
+
+    #[test]
+    fn gemini_provider_aliases_env_precedence_and_vertex_default_endpoint() {
+        let mut cfg = AiConfig::default();
+        assert_eq!(AiProviderKind::parse("gemini"), Some(AiProviderKind::Gemini));
+        assert_eq!(AiProviderKind::parse("google"), Some(AiProviderKind::Gemini));
+        assert_eq!(
+            AiProviderKind::parse("google-gemini"),
+            Some(AiProviderKind::Gemini)
+        );
+        assert_eq!(AiProviderKind::parse("vertex"), Some(AiProviderKind::Gemini));
+        assert_eq!(
+            AiProviderKind::parse("vertex-ai"),
+            Some(AiProviderKind::Gemini)
+        );
+        assert_eq!(
+            AiProviderKind::parse("vertex-express"),
+            Some(AiProviderKind::Gemini)
+        );
+        // Existing custom providers named "Google AI Studio" must never collide.
+        assert_eq!(AiProviderKind::parse("Google AI Studio"), None);
+        assert!(cfg.add_named("Google AI Studio").is_ok());
+
+        cfg.switch_provider(AiProviderKind::Gemini);
+        assert_eq!(cfg.active_provider_id(), "builtin:gemini");
+        assert_eq!(cfg.provider.label(), "Google Gemini");
+        assert!(!cfg.provider.is_local());
+        assert_eq!(cfg.endpoint(), GEMINI_DEFAULT_SERVER);
+
+        cfg.api_key = "AIzaTestKey".into();
+        assert_eq!(cfg.endpoint(), GEMINI_DEFAULT_SERVER);
+        assert!(!is_vertex_express_key(&cfg.api_key));
+
+        cfg.api_key = "AQ.VertexExpressTestKey".into();
+        assert!(is_vertex_express_key(&cfg.api_key));
+        assert_eq!(cfg.endpoint(), GEMINI_DEFAULT_SERVER);
+
+        // Explicit server overrides the default (including Vertex AI Express).
+        cfg.server = VERTEX_EXPRESS_DEFAULT_SERVER.into();
+        assert_eq!(cfg.endpoint(), VERTEX_EXPRESS_DEFAULT_SERVER);
+        cfg.server = "https://custom.example.com/v1beta".into();
+        assert_eq!(cfg.endpoint(), "https://custom.example.com/v1beta");
+        cfg.server.clear();
+
+        // GEMINI_API_KEY takes precedence over GOOGLE_API_KEY and saved key.
+        assert_eq!(
+            cfg.resolved_api_key_with(|name| match name {
+                "GEMINI_API_KEY" => Some("gem-env".into()),
+                "GOOGLE_API_KEY" => Some("goog-env".into()),
+                _ => None,
+            }),
+            ("gem-env".into(), KeySource::Env("GEMINI_API_KEY".into()))
+        );
+        assert_eq!(
+            cfg.resolved_api_key_with(|name| match name {
+                "GOOGLE_API_KEY" => Some("goog-env".into()),
+                _ => None,
+            }),
+            ("goog-env".into(), KeySource::Env("GOOGLE_API_KEY".into()))
+        );
+        assert_eq!(
+            cfg.resolved_api_key_with(|_| None),
+            ("AQ.VertexExpressTestKey".into(), KeySource::Saved)
+        );
+    }
+
+    #[test]
+    fn image_model_profile_persistence_and_resolution() {
+        let mut cfg = AiConfig {
+            model: "qwen3-8b".into(),
+            image_model: "flux-dev".into(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.effective_image_model(None, &[]), "flux-dev");
+        assert_eq!(cfg.effective_image_model(Some("override-img"), &[]), "override-img");
+
+        cfg.switch_provider(AiProviderKind::Gemini);
+        assert!(cfg.image_model.is_empty());
+        cfg.model = "gemini-2.5-flash".into();
+        let discovered = vec![
+            "gemini-2.5-flash".to_string(),
+            "gemini-2.5-flash-image".to_string(),
+            "gemini-3.1-flash-image-preview".to_string(),
+        ];
+        assert_eq!(
+            cfg.effective_image_model(None, &discovered),
+            "gemini-3.1-flash-image-preview"
+        );
+        cfg.image_model = "imagen-3.0-generate-002".into();
+        assert_eq!(
+            cfg.effective_image_model(None, &discovered),
+            "imagen-3.0-generate-002"
+        );
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AiConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.image_model, "imagen-3.0-generate-002");
+
+        // Switching back preserves LmStudio's image_model.
+        cfg.switch_provider(AiProviderKind::LmStudio);
+        assert_eq!(cfg.image_model, "flux-dev");
+
+        // Legacy JSON without image_model loads cleanly.
+        let legacy: AiConfig = serde_json::from_str(r#"{"provider":"gemini","model":"gemini-2.5-pro"}"#).unwrap();
+        assert!(legacy.image_model.is_empty());
+
+        assert!(is_image_capable_model("gemini-2.5-flash-image"));
+        assert!(is_image_capable_model("imagen-3.0-generate-002"));
+        assert!(is_image_capable_model("black-forest-labs/flux-schnell"));
+        assert!(!is_image_capable_model("gemini-2.5-flash"));
+        assert!(is_imagen_predict_model("models/imagen-3.0-generate-002"));
+        assert!(is_imagen_predict_model("publishers/google/models/imagen-4.0"));
+        assert!(!is_imagen_predict_model("gemini-2.5-flash-image"));
     }
 }

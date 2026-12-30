@@ -9,8 +9,10 @@ impl Editor {
         &mut self,
         theme: &Theme,
         density: Density,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.sync_prompt_node_inputs(cx);
         {
             let live = {
                 let doc = self.session.document();
@@ -72,6 +74,7 @@ impl Editor {
         let wire_move_open = self.nodes.wire_move_picker.is_some();
         let wire_drag_live = self.active_wire_drag().is_some();
         let hover_armed = self.socket_hover_armed();
+        let prompt_picking = self.ai_nodes.is_picking();
 
         let stage_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
         let tracker_bounds_cell = stage_bounds_cell.clone();
@@ -88,6 +91,7 @@ impl Editor {
                         || is_cutting
                         || is_hover_wire
                         || is_placing
+                        || prompt_picking
                         || (!wire_move_open && (get_socket_mode || wire_drag_live)))
                 {
                     window.set_window_cursor_style(CursorStyle::Crosshair);
@@ -642,6 +646,7 @@ impl Editor {
                 zoom,
                 theme,
                 density,
+                window,
                 cx,
             ) else {
                 continue;
@@ -668,6 +673,7 @@ impl Editor {
                 zoom,
                 theme,
                 density,
+                window,
                 cx,
             ) else {
                 continue;
@@ -889,7 +895,7 @@ impl Editor {
         if let Some(menu) =
             self.wire_place_combobox(theme, density, stage_size, docked_bar, assets_open, cx)
         {
-            layer = layer.child(menu);
+            layer = layer.child(deferred(menu).with_priority(5));
         }
 
         // 6. Wire-slash overlay (red cut line + `×`, or accent Reroute bundle line + live dot previews).
@@ -997,6 +1003,8 @@ impl Editor {
             && self.nodes.param_context_menu.is_none()
             && self.nodes.output_popover.is_none()
             && self.nodes.color_ramp_tools_popover.is_none()
+            && self.ai_nodes.attach_popover.is_none()
+            && !self.ai_nodes.is_picking()
             && self.nodes.place_picker.is_none()
             && self.nodes.wire_move_picker.is_none()
             && !self.chrome.settings_open

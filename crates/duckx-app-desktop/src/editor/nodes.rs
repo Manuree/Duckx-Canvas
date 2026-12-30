@@ -129,9 +129,35 @@ fn sink_hydration_distance_sq(
     best
 }
 
+#[derive(Clone, Debug)]
+enum LiveSinkKind {
+    Image(OutputSettings),
+    Ascii,
+}
+
+impl LiveSinkKind {
+    fn auto_enabled(&self) -> bool {
+        match self {
+            Self::Image(s) => s.auto_enabled,
+            Self::Ascii => true,
+        }
+    }
+
+    fn auto_delay_ms(&self) -> u32 {
+        match self {
+            Self::Image(s) => s.auto_delay_ms,
+            Self::Ascii => 30,
+        }
+    }
+
+    fn is_ascii(&self) -> bool {
+        matches!(self, Self::Ascii)
+    }
+}
+
 fn select_next_hydration_sink(
     doc: &Document,
-    live_sinks: &[(ObjectId, OutputSettings)],
+    live_sinks: &[(ObjectId, LiveSinkKind)],
     sinks: &HashMap<ObjectId, SinkRuntimeState>,
     pins: &[PinnedNode],
     isolated: Option<ObjectId>,
@@ -143,8 +169,8 @@ fn select_next_hydration_sink(
         (viewport_bounds.min.y + viewport_bounds.max.y) * 0.5,
     );
     let mut best: Option<(f32, ObjectId)> = None;
-    for (sink_id, settings) in live_sinks {
-        if !settings.auto_enabled {
+    for (sink_id, kind) in live_sinks {
+        if !kind.auto_enabled() {
             continue;
         }
         let Some(state) = sinks.get(sink_id) else {
@@ -154,7 +180,13 @@ fn select_next_hydration_sink(
             continue;
         }
         let pinned = pins.iter().any(|p| p.id == *sink_id);
-        let targets = doc.connected_image_preview_targets(*sink_id);
+        let targets = if kind.is_ascii() {
+            let mut t = doc.connected_ascii_targets(*sink_id);
+            t.extend(doc.connected_text_targets(*sink_id));
+            t
+        } else {
+            doc.connected_image_preview_targets(*sink_id)
+        };
         let Some(dist_sq) =
             sink_hydration_distance_sq(doc, *sink_id, &targets, pinned, isolated, bounds, center)
         else {
@@ -290,6 +322,8 @@ pub(crate) struct SinkRuntimeState {
     pub(crate) active_preview: Option<ActiveSinkJob>,
     pub(crate) active_save: Option<ActiveSinkJob>,
     pub(crate) needs_hydration: bool,
+    pub(crate) ascii_output: Option<Arc<duckx_render::AsciiEvalOutput>>,
+    pub(crate) ascii_preview_lines: Option<Arc<[String]>>,
 }
 
 impl SinkRuntimeState {
@@ -701,6 +735,41 @@ fn upstream_eval_signature_with_fs(
                     3u8.hash(&mut hasher);
                     payload.size().x.to_bits().hash(&mut hasher);
                     payload.size().y.to_bits().hash(&mut hasher);
+                    match payload {
+                        Payload::Text(t) => {
+                            t.content.hash(&mut hasher);
+                            t.color.r.to_bits().hash(&mut hasher);
+                            t.color.g.to_bits().hash(&mut hasher);
+                            t.color.b.to_bits().hash(&mut hasher);
+                            t.color.a.to_bits().hash(&mut hasher);
+                        }
+                        Payload::Markdown(md) => md.markdown.hash(&mut hasher),
+                        Payload::CodeBlock(code) => code.code.hash(&mut hasher),
+                        Payload::Bookmark(bm) => bm.label.hash(&mut hasher),
+                        Payload::AsciiArtboard(ascii) => {
+                            ascii.grid_width.hash(&mut hasher);
+                            ascii.grid_height.hash(&mut hasher);
+                            ascii.cell_width.to_bits().hash(&mut hasher);
+                            ascii.cell_height.to_bits().hash(&mut hasher);
+                            ascii.font_size.to_bits().hash(&mut hasher);
+                            ascii.cells.as_ref().hash(&mut hasher);
+                            ascii.show_grid.hash(&mut hasher);
+                            let theme_tag: u8 = match ascii.theme {
+                                duckx_core::DocumentTheme::Light => 0,
+                                duckx_core::DocumentTheme::Dark => 1,
+                            };
+                            theme_tag.hash(&mut hasher);
+                        }
+                        Payload::ColorPalette(pal) => {
+                            for s in &pal.swatches {
+                                s.color.r.to_bits().hash(&mut hasher);
+                                s.color.g.to_bits().hash(&mut hasher);
+                                s.color.b.to_bits().hash(&mut hasher);
+                                s.color.a.to_bits().hash(&mut hasher);
+                            }
+                        }
+                        _ => {}
+                    }
                     if object_feeds_rasterize(doc, obj_id) {
                         doc.raster_source_stamp(obj_id).hash(&mut hasher);
                     }
@@ -1147,6 +1216,7 @@ impl Editor {
                     encoded_asset,
                     preview_cache,
                     saved_path,
+                    ascii_output,
                     node_telemetry,
                     elapsed_ms,
                 } => {
@@ -1155,6 +1225,46 @@ impl Editor {
                     }
                     if lane == NodeJobLane::Place {
                         self.finish_output_place_job(sink_id, job_id, image, cx);
+                        continue;
+                    }
+                    if let Some(ascii_out) = ascii_output {
+                        let mut clear_errors_for: Option<ObjectId> = None;
+                        let mut apply_ascii = false;
+                        if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
+                            let matches = sink
+                                .active_preview
+                                .as_ref()
+                                .is_some_and(|j| j.job_id == job_id);
+                            if !matches {
+                                continue;
+                            }
+                            if let Some(job) = sink.active_preview.take()
+                                && let Some(tid) = job.task_id
+                            {
+                                self.tasks.complete(tid, None);
+                            }
+                            let lines: Vec<String> = ascii_out
+                                .to_plain_text()
+                                .lines()
+                                .take(24)
+                                .map(String::from)
+                                .collect();
+                            sink.ascii_output = Some(Arc::new(ascii_out));
+                            sink.ascii_preview_lines = Some(Arc::from(lines));
+                            sink.preview_seq = sink.preview_seq.wrapping_add(1).max(1);
+                            sink.full_dims = Some(full_dims);
+                            sink.last_elapsed_ms = Some(elapsed_ms);
+                            sink.dirty = false;
+                            sink.eval_state = SinkEvalUiState::Idle;
+                            clear_errors_for = Some(sink_id);
+                            apply_ascii = true;
+                        }
+                        if apply_ascii {
+                            self.apply_ascii_sink_to_targets(sink_id);
+                        }
+                        if let Some(sid) = clear_errors_for {
+                            self.clear_upstream_node_errors(sid);
+                        }
                         continue;
                     }
                     let rendered = bgra.and_then(|buf| upload_bgra(image.width, image.height, buf));
@@ -1393,6 +1503,7 @@ impl Editor {
         // 2. Gather live sink nodes and prune stale runtime entries.
         let doc_epoch = self.session.epoch();
         let modal_structure_dirty = self.session.modal_affects_structure_or_payload();
+        let epoch_changed = self.nodes.last_sync_epoch != Some(doc_epoch) || modal_structure_dirty;
         let modal_active = self.session.active_modal().is_some();
         if !self.nodes.has_any_node
             && !modal_structure_dirty
@@ -1410,7 +1521,7 @@ impl Editor {
             self.nodes.suppress_initial_eval = false;
             return;
         }
-        let mut live_sinks: Vec<(ObjectId, OutputSettings)> = Vec::new();
+        let mut live_sinks: Vec<(ObjectId, LiveSinkKind)> = Vec::new();
         let mut has_any_node = false;
         let mut has_outline_node = false;
         let mut has_fill_stroke_node = false;
@@ -1421,7 +1532,10 @@ impl Editor {
                     has_any_node = true;
                     match &node.params {
                         NodeParams::ImageOutput(settings) => {
-                            live_sinks.push((id, settings.clone()));
+                            live_sinks.push((id, LiveSinkKind::Image(settings.clone())));
+                        }
+                        NodeParams::ImageToAscii(_) => {
+                            live_sinks.push((id, LiveSinkKind::Ascii));
                         }
                         NodeParams::CreateOutline { .. } => {
                             has_outline_node = true;
@@ -1489,6 +1603,9 @@ impl Editor {
                 self.sync_fill_stroke_nodes(bundled_fonts);
             }
         }
+        if epoch_changed && self.session.document().connection_count() > 0 {
+            self.sync_driven_text_targets();
+        }
 
         // 3. Detect signature changes -> immediate cancel + debounce/auto trigger + full-save check.
         let now = Instant::now();
@@ -1498,9 +1615,10 @@ impl Editor {
         let mut changed_sinks: Vec<ObjectId> = Vec::new();
         let mut height_overrides: Vec<(ObjectId, bool, f32)> = Vec::new();
         let mut apply_cached_targets: Vec<(ObjectId, Vec<ObjectId>)> = Vec::new();
+        let mut apply_cached_ascii_targets: Vec<ObjectId> = Vec::new();
         let mut clear_cached_previews: Vec<ObjectId> = Vec::new();
 
-        for (sink_id, settings) in &live_sinks {
+        for (sink_id, sink_kind) in &live_sinks {
             let sig = cached_upstream_eval_signature(
                 self.session.document(),
                 *sink_id,
@@ -1508,23 +1626,38 @@ impl Editor {
                 now,
                 modal_active,
             );
-            let targets = self
-                .session
-                .document()
-                .connected_image_preview_targets(*sink_id);
-            let sink_height_locked = match self.session.document().object_payload_ref(*sink_id) {
-                Some(Payload::Node(node)) if node.height_locked => Some(node.height),
-                _ => None,
+            let is_ascii = sink_kind.is_ascii();
+            let auto_enabled = sink_kind.auto_enabled();
+            let auto_delay_ms = sink_kind.auto_delay_ms();
+            let targets = if is_ascii {
+                let mut t = self.session.document().connected_ascii_targets(*sink_id);
+                t.extend(self.session.document().connected_text_targets(*sink_id));
+                t
+            } else {
+                self.session
+                    .document()
+                    .connected_image_preview_targets(*sink_id)
             };
-            let parent_ok = settings.auto_save_path.as_deref().map(|stored| {
-                cached_auto_save_parent_exists(
-                    &mut self.nodes.auto_save_dir_cache,
-                    stored,
-                    self.doc_io.path.as_deref(),
-                    now,
-                    modal_active,
-                )
-            });
+            let sink_height_locked = if is_ascii {
+                None
+            } else {
+                match self.session.document().object_payload_ref(*sink_id) {
+                    Some(Payload::Node(node)) if node.height_locked => Some(node.height),
+                    _ => None,
+                }
+            };
+            let parent_ok = match sink_kind {
+                LiveSinkKind::Image(settings) => settings.auto_save_path.as_deref().map(|stored| {
+                    cached_auto_save_parent_exists(
+                        &mut self.nodes.auto_save_dir_cache,
+                        stored,
+                        self.doc_io.path.as_deref(),
+                        now,
+                        modal_active,
+                    )
+                }),
+                LiveSinkKind::Ascii => None,
+            };
             let has_image_input = self
                 .session
                 .document()
@@ -1575,7 +1708,7 @@ impl Editor {
                     first_seen,
                     suppress_initial,
                     has_image_input,
-                    settings.auto_enabled,
+                    auto_enabled,
                 ) {
                     SinkChangeAction::IdleOnOpen => {
                         sink.needs_hydration = false;
@@ -1590,7 +1723,7 @@ impl Editor {
                         sink.debounce_scheduled = false;
                     }
                     SinkChangeAction::ScheduleEditDebounce => {
-                        let delay = Duration::from_millis(settings.auto_delay_ms as u64);
+                        let delay = Duration::from_millis(auto_delay_ms as u64);
                         sink.needs_hydration = false;
                         sink.debounce_due = Some(now + delay);
                         sink.debounce_scheduled = false;
@@ -1607,6 +1740,8 @@ impl Editor {
                         sink.preview_image = None;
                         sink.preview_rgba = None;
                         sink.preview_encoded = None;
+                        sink.ascii_output = None;
+                        sink.ascii_preview_lines = None;
                         sink.preview_seq = 0;
                         sink.applied_targets.clear();
                         sink.preview_extra_channels.clear();
@@ -1616,16 +1751,27 @@ impl Editor {
                         sink.full_dims = None;
                         sink.dirty = false;
                         sink.eval_state = SinkEvalUiState::Idle;
-                        clear_cached_previews.push(*sink_id);
+                        if !is_ascii {
+                            clear_cached_previews.push(*sink_id);
+                        }
                     }
                 }
-            } else if sink.needs_hydration && (!settings.auto_enabled || !has_image_input) {
+            } else if sink.needs_hydration && (!auto_enabled || !has_image_input) {
                 sink.needs_hydration = false;
             }
 
-            // Reconcile connected canvas Image preview targets.
+            // Reconcile connected canvas targets.
             sink.applied_targets.retain(|id, _| targets.contains(id));
-            if !targets.is_empty() {
+            if is_ascii {
+                if !targets.is_empty()
+                    && sink.preview_seq > 0
+                    && targets
+                        .iter()
+                        .any(|t| sink.applied_targets.get(t) != Some(&sink.preview_seq))
+                {
+                    apply_cached_ascii_targets.push(*sink_id);
+                }
+            } else if !targets.is_empty() {
                 sink.preview_image = None;
                 if let Some(locked_h) = sink_height_locked {
                     sink.saved_locked_height = Some(locked_h);
@@ -1672,6 +1818,9 @@ impl Editor {
         }
         for (sink_id, targets) in apply_cached_targets {
             self.apply_sink_preview_to_targets(sink_id, &targets, None);
+        }
+        for sink_id in apply_cached_ascii_targets {
+            self.apply_ascii_sink_to_targets(sink_id);
         }
 
         if let Some(wait) = soonest_delay {
@@ -1926,8 +2075,11 @@ impl Editor {
         let Some(Payload::Node(node)) = self.session.document().object_payload(sink_id) else {
             return;
         };
-        let NodeParams::ImageOutput(settings) = &node.params else {
-            return;
+        let is_ascii = matches!(node.params, NodeParams::ImageToAscii(_));
+        let image_settings = match &node.params {
+            NodeParams::ImageOutput(settings) => Some(settings.clone()),
+            NodeParams::ImageToAscii(_) => None,
+            _ => return,
         };
         if self
             .session
@@ -1939,6 +2091,8 @@ impl Editor {
             sink.preview_image = None;
             sink.preview_rgba = None;
             sink.preview_encoded = None;
+            sink.ascii_output = None;
+            sink.ascii_preview_lines = None;
             sink.preview_seq = 0;
             sink.applied_targets.clear();
             sink.preview_extra_channels.clear();
@@ -1951,61 +2105,73 @@ impl Editor {
             return;
         }
 
-        let named = self.session.document().output_file_name(sink_id);
-        let (resolution, save_path, force_task_manager) = match lane {
-            NodeJobLane::Preview => {
-                // If preview is 100% AND auto_save is enabled and valid, save directly during this full-res pass
-                // so we don't duplicate a 4K computation twice. Never auto-save during initial hydration.
-                let mut direct_save = None;
-                if allow_auto_save
-                    && settings.preview.is_full_res()
-                    && settings.auto_save_enabled
-                    && let Some(ref stored) = settings.auto_save_path
-                {
-                    let (resolved, ok) =
-                        resolve_auto_save_path(stored, self.doc_io.path.as_deref());
-                    if ok {
-                        direct_save = Some(match named {
+        let (resolution, save_path, force_task_manager, save_format, has_image_targets) =
+            if is_ascii {
+                (
+                    EvalResolution::Preview(duckx_core::PreviewResolution::LongEdge(512)),
+                    None,
+                    false,
+                    OutputImageFormat::default(),
+                    false,
+                )
+            } else {
+                let settings = image_settings.as_ref().unwrap();
+                let named = self.session.document().output_file_name(sink_id);
+                let (res, path, force_tm) = match lane {
+                    NodeJobLane::Preview => {
+                        let mut direct_save = None;
+                        if allow_auto_save
+                            && settings.preview.is_full_res()
+                            && settings.auto_save_enabled
+                            && let Some(ref stored) = settings.auto_save_path
+                        {
+                            let (resolved, ok) =
+                                resolve_auto_save_path(stored, self.doc_io.path.as_deref());
+                            if ok {
+                                direct_save = Some(match named {
+                                    Some(ref n) => OutputSettings::path_with_file_name(&resolved, n),
+                                    None => resolved,
+                                });
+                            }
+                        }
+                        (
+                            EvalResolution::Preview(settings.preview),
+                            direct_save,
+                            !is_hydration && settings.preview.is_full_res(),
+                        )
+                    }
+                    NodeJobLane::FullSave => {
+                        let Some(ref stored) = settings.auto_save_path else {
+                            return;
+                        };
+                        let (resolved, ok) =
+                            resolve_auto_save_path(stored, self.doc_io.path.as_deref());
+                        if !ok {
+                            let sink = self.nodes.sinks.entry(sink_id).or_default();
+                            sink.auto_save_error = Some(
+                                "Save folder does not exist (directories are not created automatically)."
+                                    .to_string(),
+                            );
+                            return;
+                        }
+                        let resolved = match named {
                             Some(ref n) => OutputSettings::path_with_file_name(&resolved, n),
                             None => resolved,
-                        });
+                        };
+                        (EvalResolution::Full, Some(resolved), true)
                     }
-                }
-                (
-                    EvalResolution::Preview(settings.preview),
-                    direct_save,
-                    !is_hydration && settings.preview.is_full_res(),
-                )
-            }
-            NodeJobLane::FullSave => {
-                let Some(ref stored) = settings.auto_save_path else {
-                    return;
+                    NodeJobLane::Place => (EvalResolution::Full, None, false),
                 };
-                let (resolved, ok) = resolve_auto_save_path(stored, self.doc_io.path.as_deref());
-                if !ok {
-                    let sink = self.nodes.sinks.entry(sink_id).or_default();
-                    sink.auto_save_error = Some(
-                        "Save folder does not exist (directories are not created automatically)."
-                            .to_string(),
-                    );
-                    return;
-                }
-                let resolved = match named {
-                    Some(ref n) => OutputSettings::path_with_file_name(&resolved, n),
-                    None => resolved,
-                };
-                (EvalResolution::Full, Some(resolved), true)
-            }
-            NodeJobLane::Place => (EvalResolution::Full, None, false),
-        };
+                let has_targets = lane == NodeJobLane::Preview
+                    && !self
+                        .session
+                        .document()
+                        .connected_image_preview_targets(sink_id)
+                        .is_empty();
+                (res, path, force_tm, settings.format, has_targets)
+            };
 
         let images = &self.images;
-        let has_image_targets = lane == NodeJobLane::Preview
-            && !self
-                .session
-                .document()
-                .connected_image_preview_targets(sink_id)
-                .is_empty();
         let bundled_fonts = super::rasterize::collect_bundled_fonts(cx);
         let Some(snapshot) = NodeEvalSnapshot::capture_with_fonts(
             self.session.document(),
@@ -2016,9 +2182,11 @@ impl Editor {
             bundled_fonts,
         )
         .map(|snap| {
-            snap.with_save_format(settings.format)
+            snap.with_save_format(save_format)
                 .with_encode_asset(has_image_targets)
-                .with_encode_preview_cache(lane == NodeJobLane::Preview && !has_image_targets)
+                .with_encode_preview_cache(
+                    !is_ascii && lane == NodeJobLane::Preview && !has_image_targets,
+                )
         }) else {
             if lane != NodeJobLane::Place {
                 let sink = self.nodes.sinks.entry(sink_id).or_default();
@@ -2420,6 +2588,90 @@ impl Editor {
                 }
                 Err(err) => {
                     self.nodes.fill_stroke_status.insert(node_id, err);
+                }
+            }
+        }
+    }
+
+    fn sync_driven_text_targets(&mut self) {
+        let editing_id = self.inline_edit.target.as_ref().map(|t| t.object_id());
+        let updates: Vec<(ObjectId, String)> = {
+            let doc = self.session.document();
+            let mut out = Vec::new();
+            for (id, obj) in doc.iter_objects() {
+                if editing_id == Some(id) {
+                    continue;
+                }
+                let is_text_target = matches!(
+                    doc.payload_ref(obj.payload()),
+                    Some(Payload::Text(_) | Payload::Markdown(_) | Payload::CodeBlock(_))
+                );
+                if !is_text_target {
+                    continue;
+                }
+                let Some((from_obj, from_sock)) = doc.effective_input(id, SocketKey::TEXT) else {
+                    continue;
+                };
+                // ImageToAscii updates wired targets asynchronously when its worker completes.
+                if let Some(Payload::Node(src_node)) = doc.object_payload(from_obj)
+                    && src_node.kind() == NodeKind::ImageToAscii
+                {
+                    continue;
+                }
+                let Some(val) = doc.eval_lightweight_output(from_obj, from_sock) else {
+                    continue;
+                };
+                let next_text = match val {
+                    duckx_core::ScalarValue::Text(s) => s,
+                    other => other.format_compact(),
+                };
+                out.push((id, next_text));
+            }
+            out
+        };
+        for (target_id, text) in updates {
+            let _ = self.session.overwrite_text_from_node(target_id, &text);
+        }
+    }
+
+    fn apply_ascii_sink_to_targets(&mut self, sink_id: ObjectId) {
+        let (seq, ascii_out) = {
+            let Some(sink) = self.nodes.sinks.get(&sink_id) else {
+                return;
+            };
+            let Some(out) = sink.ascii_output.clone() else {
+                return;
+            };
+            (sink.preview_seq, out)
+        };
+        let (ascii_targets, text_targets) = {
+            let doc = self.session.document();
+            (
+                doc.connected_ascii_targets(sink_id),
+                doc.connected_text_targets(sink_id),
+            )
+        };
+        if ascii_targets.is_empty() && text_targets.is_empty() {
+            return;
+        }
+        for &target_id in &ascii_targets {
+            let _ = self.session.overwrite_ascii_grid_from_node(
+                target_id,
+                ascii_out.width,
+                ascii_out.height,
+                &ascii_out.cells,
+                ascii_out.resize_board,
+            );
+            if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
+                sink.applied_targets.insert(target_id, seq);
+            }
+        }
+        if !text_targets.is_empty() {
+            let plain = ascii_out.to_plain_text();
+            for &target_id in &text_targets {
+                let _ = self.session.overwrite_text_from_node(target_id, &plain);
+                if let Some(sink) = self.nodes.sinks.get_mut(&sink_id) {
+                    sink.applied_targets.insert(target_id, seq);
                 }
             }
         }
@@ -3333,6 +3585,8 @@ impl Editor {
             || self.nodes.output_popover.is_some()
             || self.nodes.color_ramp_tools_popover.is_some()
             || self.nodes.model_info_popover.is_some()
+            || self.ai_nodes.attach_popover.is_some()
+            || self.ai_nodes.is_picking()
             || self.nodes.place_picker.is_some()
             || self.nodes.wire_move_picker.is_some()
             || self.chrome.settings_open
@@ -4261,10 +4515,13 @@ mod tests {
         );
 
         let live_sinks = vec![
-            (offscreen, OutputSettings::default()),
-            (far_visible, OutputSettings::default()),
-            (near_visible, OutputSettings::default()),
-            (offscreen_with_visible_target, OutputSettings::default()),
+            (offscreen, LiveSinkKind::Image(OutputSettings::default())),
+            (far_visible, LiveSinkKind::Image(OutputSettings::default())),
+            (near_visible, LiveSinkKind::Image(OutputSettings::default())),
+            (
+                offscreen_with_visible_target,
+                LiveSinkKind::Image(OutputSettings::default()),
+            ),
         ];
         let mut sinks = HashMap::new();
         for (id, _) in &live_sinks {

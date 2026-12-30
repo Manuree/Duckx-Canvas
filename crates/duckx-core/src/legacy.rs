@@ -1137,6 +1137,8 @@ fn convert_ascii_artboard(object: serde_json::Value) -> Option<(String, Transfor
             .map(DocumentTheme::parse)
             .unwrap_or(DocumentTheme::Light),
         show_grid: ascii.show_grid,
+        layers: Vec::new(),
+        next_layer_id: 1,
     };
     let size = payload.size();
     Some((

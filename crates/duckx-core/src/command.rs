@@ -12,11 +12,16 @@ use std::path::{Component, Path, PathBuf};
 use duckx_geom::{AnchorRef, FillRule, StrokeAlign};
 use serde::{Deserialize, Serialize};
 
+use crate::clipboard::ClipboardBundle;
 use crate::data::{
-    CustomNodeData, Document, Flow, FlowAnchor, FlowDirection, FlowEnd, FlowPointer, FlowSide,
-    Frame, Line,
-    NodeParams, NodePayload, Paint, Payload, Rgba, SocketKey, Text, TextAlign, VectorPath,
-    expand_frame_members, group_tight_aabb, is_frame,
+    AsciiArtboard, AsciiBannerFont, AsciiBoxStyle, AsciiCharsetKind, AsciiDither, AsciiFill,
+    AsciiImageOptions, AsciiLayerKind, AsciiStroke, AsciiTextAlign, CustomNodeData, Document, Flow,
+    FlowAnchor, FlowDirection, FlowEnd,
+    FlowPointer, FlowSide, Frame, Line, NodeParams, NodePayload, Paint, Payload, Rgba, SocketKey,
+    Text, TextAlign, VectorPath, apply_ascii_grid_to_board, draw_arrow, draw_diamond,
+    draw_ellipse, draw_filled_rect, draw_line_styled, draw_rect, draw_table_sized,
+    draw_tree_template, expand_frame_members, find_ascii_ui_stamp, group_tight_aabb,
+    image_bytes_to_ascii_grid, is_frame, is_node_group, stamp_ascii_banner, stamp_ascii_ui,
 };
 use crate::math::{Aabb, Transform2D, Vec2};
 use crate::ops::{
@@ -26,11 +31,11 @@ use crate::ops::{
     DuplicateObjectIds, GroupNodes, GroupObjects, GroupObjectsNamed, ImportSharedNodes,
     MakeClippingMask, MakeClippingMaskNamed,
     MakeCompoundPath, MergePathPoints, NewObject, NudgeObjectIds, OpResult, OutlineStroke,
-    PastePathSubpaths, PathfinderApply, PathfinderOp, PlaceNodeOnWire, ReleaseClippingMask,
-    ReleaseCompoundPath, RemoveBlendLayer, RenameObject, ReorderBlendLayer, ReorderObjectIds,
-    ReplaceImageBytes, ReplaceImageItem, RerouteBundleSpec, RewireSocket, SetDocumentMeta,
-    SetFlowEnd, SetNode, SetObjectMeta, SetObjectSize, SetObjectUrl, SetParents, SetPathFillRule,
-    SpliceReroutesOnWires, StackMove, TransformPathPoints, UngroupObjects,
+    PasteObjects, PastePathSubpaths, PathfinderApply, PathfinderOp, PlaceNodeOnWire,
+    ReleaseClippingMask, ReleaseCompoundPath, RemoveBlendLayer, RenameObject, ReorderBlendLayer,
+    ReorderObjectIds, ReplaceImageBytes, ReplaceImageItem, RerouteBundleSpec, RewireSocket,
+    SetDocumentMeta, SetFlowEnd, SetNode, SetObjectMeta, SetObjectSize, SetObjectUrl, SetParents,
+    SetPathFillRule, SpliceReroutesOnWires, StackMove, TransformPathPoints, UngroupObjects,
 };
 use crate::schema::{
     decode_base64, node_from_json, patch_existing_payload, payload_from_kind_and_json,
@@ -601,6 +606,34 @@ pub enum Command {
     DeleteByKeys {
         keys: Vec<String>,
     },
+    CopyByKeys {
+        keys: Vec<String>,
+        #[serde(default)]
+        out_path: Option<String>,
+    },
+    CutByKeys {
+        keys: Vec<String>,
+        #[serde(default)]
+        out_path: Option<String>,
+    },
+    Paste {
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
+        #[serde(default)]
+        offset_x: Option<f32>,
+        #[serde(default)]
+        offset_y: Option<f32>,
+        #[serde(default)]
+        in_place: bool,
+        #[serde(default)]
+        from_path: Option<String>,
+        #[serde(default)]
+        bundle_base64: Option<String>,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
     DuplicateByKeys {
         keys: Vec<String>,
         #[serde(default)]
@@ -860,6 +893,129 @@ pub enum Command {
         leaf_id: u32,
         #[serde(default)]
         fill: Option<Rgba>,
+    },
+    /// Converts an image file or canvas image object into an `AsciiArtboard`.
+    AsciiImageConvert {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        image_key: Option<String>,
+        #[serde(default)]
+        target_key: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
+        #[serde(default)]
+        parent_key: Option<String>,
+        #[serde(default)]
+        charset: Option<AsciiCharsetKind>,
+        #[serde(default)]
+        custom_chars: Option<String>,
+        #[serde(default)]
+        dither: Option<AsciiDither>,
+        #[serde(default)]
+        width: Option<usize>,
+        #[serde(default)]
+        height: Option<usize>,
+        #[serde(default)]
+        brightness: Option<f32>,
+        #[serde(default)]
+        contrast: Option<f32>,
+        #[serde(default)]
+        invert: Option<bool>,
+        #[serde(default)]
+        threshold: Option<f32>,
+        #[serde(default = "default_true")]
+        resize_board: bool,
+        #[serde(rename = "as", default)]
+        as_ref: Option<String>,
+    },
+    /// Runs a structured drawing, banner, stamp, or transform op on an `AsciiArtboard`.
+    AsciiEdit {
+        key: String,
+        op: String,
+        #[serde(default)]
+        x: Option<usize>,
+        #[serde(default)]
+        y: Option<usize>,
+        #[serde(default)]
+        x1: Option<usize>,
+        #[serde(default)]
+        y1: Option<usize>,
+        #[serde(default)]
+        width: Option<usize>,
+        #[serde(default)]
+        height: Option<usize>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        stamp: Option<String>,
+        #[serde(default)]
+        font: Option<AsciiBannerFont>,
+        #[serde(default)]
+        style: Option<AsciiBoxStyle>,
+        #[serde(default)]
+        ch: Option<String>,
+        #[serde(default)]
+        padding: Option<usize>,
+        #[serde(default)]
+        resize_to_fit: Option<bool>,
+    },
+    /// Manages non-destructive Object & Layer entries inside an `AsciiArtboard`.
+    AsciiLayer {
+        key: String,
+        action: String,
+        #[serde(default)]
+        layer_id: Option<u32>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        layer_type: Option<String>,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        width: Option<usize>,
+        #[serde(default)]
+        height: Option<usize>,
+        #[serde(default)]
+        x1: Option<i32>,
+        #[serde(default)]
+        y1: Option<i32>,
+        #[serde(default)]
+        fill: Option<String>,
+        #[serde(default)]
+        stroke: Option<String>,
+        #[serde(default)]
+        border_radius: Option<u8>,
+        #[serde(default)]
+        shadow: Option<bool>,
+        #[serde(default)]
+        merge_junctions: Option<bool>,
+        #[serde(default)]
+        elbow: Option<bool>,
+        #[serde(default)]
+        arrow_start: Option<bool>,
+        #[serde(default)]
+        arrow_end: Option<bool>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        align: Option<AsciiTextAlign>,
+        #[serde(default)]
+        banner_font: Option<String>,
+        #[serde(default)]
+        stamp: Option<String>,
+        #[serde(default)]
+        visible: Option<bool>,
+        #[serde(default)]
+        locked: Option<bool>,
+        #[serde(default)]
+        to_index: Option<usize>,
     },
 }
 
@@ -1967,12 +2123,31 @@ impl Session {
                 if let Some(out) = output {
                     spec.insert("output".to_string(), out);
                 }
-                let node = node_from_json(serde_json::Value::Object(spec))?;
+                let mut node = node_from_json(serde_json::Value::Object(spec))?;
                 if let NodeParams::Lut3d(ref lut) = node.params {
                     let trimmed = lut.path.trim();
                     if !trimmed.is_empty() {
                         let _ = fs_policy.check_read(std::path::Path::new(trimmed))?;
                     }
+                }
+                if let NodeParams::Prompt {
+                    ref mut attachments, ..
+                } = node.params
+                {
+                    for att in attachments.iter_mut() {
+                        match att {
+                            crate::PromptAttachment::CanvasObject { key } => {
+                                *key = resolve_key(key, aliases)?;
+                            }
+                            crate::PromptAttachment::File { path } => {
+                                let trimmed = path.trim();
+                                if !trimmed.is_empty() {
+                                    let _ = fs_policy.check_read(std::path::Path::new(trimmed))?;
+                                }
+                            }
+                        }
+                    }
+                    node.params.sanitize();
                 }
                 let id = match self.exec(AddObject {
                     name,
@@ -2177,13 +2352,33 @@ impl Session {
                 let Some(before) = self.document().object_payload(id) else {
                     return Err(format!("missing payload for `{key}`"));
                 };
-                let after = patch_existing_payload(&before, patch, self.document())?;
-                if let Payload::Node(ref node) = after
-                    && let NodeParams::Lut3d(ref lut) = node.params
-                {
-                    let trimmed = lut.path.trim();
-                    if !trimmed.is_empty() {
-                        let _ = fs_policy.check_read(std::path::Path::new(trimmed))?;
+                let mut after = patch_existing_payload(&before, patch, self.document())?;
+                if let Payload::Node(ref mut node) = after {
+                    if let NodeParams::Lut3d(ref lut) = node.params {
+                        let trimmed = lut.path.trim();
+                        if !trimmed.is_empty() {
+                            let _ = fs_policy.check_read(std::path::Path::new(trimmed))?;
+                        }
+                    }
+                    if let NodeParams::Prompt {
+                        ref mut attachments, ..
+                    } = node.params
+                    {
+                        for att in attachments.iter_mut() {
+                            match att {
+                                crate::PromptAttachment::CanvasObject { key } => {
+                                    *key = resolve_key(key, aliases)?;
+                                }
+                                crate::PromptAttachment::File { path } => {
+                                    let trimmed = path.trim();
+                                    if !trimmed.is_empty() {
+                                        let _ =
+                                            fs_policy.check_read(std::path::Path::new(trimmed))?;
+                                    }
+                                }
+                            }
+                        }
+                        node.params.sanitize();
                     }
                 }
                 if after == before {
@@ -2331,6 +2526,84 @@ impl Session {
                     OpResult::Rejected(r) => return Err(format!("delete rejected: {r:?}")),
                 };
                 Ok(CommandResult::Affected { count })
+            }
+            Command::CopyByKeys { keys, out_path } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                let expanded = expand_clipboard_ids(&self.document, &ids);
+                let bundle = ClipboardBundle::capture(&self.document, &expanded)
+                    .ok_or_else(|| "nothing to copy".to_string())?;
+                if let Some(path) = out_path.as_deref() {
+                    let checked = fs_policy.check_write(Path::new(path))?;
+                    bundle
+                        .write_package_atomic(&checked)
+                        .map_err(|e| format!("write clipboard bundle: {e}"))?;
+                }
+                let count = bundle.objects.len();
+                self.clipboard = Some(bundle);
+                Ok(CommandResult::Affected { count })
+            }
+            Command::CutByKeys { keys, out_path } => {
+                let ids = require_objects(self, &keys, aliases)?;
+                let expanded = expand_clipboard_ids(&self.document, &ids);
+                let bundle = ClipboardBundle::capture(&self.document, &expanded)
+                    .ok_or_else(|| "nothing to cut".to_string())?;
+                if let Some(path) = out_path.as_deref() {
+                    let checked = fs_policy.check_write(Path::new(path))?;
+                    bundle
+                        .write_package_atomic(&checked)
+                        .map_err(|e| format!("write clipboard bundle: {e}"))?;
+                }
+                self.clipboard = Some(bundle);
+                let count = match self.exec(DeleteObjectIds { ids: expanded }) {
+                    OpResult::Done(count) => count,
+                    OpResult::Rejected(r) => return Err(format!("cut delete rejected: {r:?}")),
+                };
+                Ok(CommandResult::Affected { count })
+            }
+            Command::Paste {
+                x,
+                y,
+                offset_x,
+                offset_y,
+                in_place,
+                from_path,
+                bundle_base64,
+                as_ref,
+            } => {
+                let bundle = if let Some(b64) = bundle_base64.as_deref() {
+                    let bytes = decode_base64(b64)?;
+                    decode_clipboard_bytes(&bytes)?
+                } else if let Some(path) = from_path.as_deref() {
+                    let checked = fs_policy.check_read(Path::new(path))?;
+                    let bytes = std::fs::read(&checked)
+                        .map_err(|e| format!("read clipboard bundle `{}`: {e}", checked.display()))?;
+                    decode_clipboard_bytes(&bytes)?
+                } else {
+                    self.clipboard
+                        .clone()
+                        .ok_or_else(|| "clipboard is empty".to_string())?
+                };
+                let orig_center = Vec2::new(
+                    bundle.bounds_min.x + bundle.bounds_size.x * 0.5,
+                    bundle.bounds_min.y + bundle.bounds_size.y * 0.5,
+                );
+                let default_offset = if in_place { 0.0 } else { 24.0 };
+                let anchor_center = Vec2::new(
+                    x.unwrap_or_else(|| orig_center.x + offset_x.unwrap_or(default_offset)),
+                    y.unwrap_or_else(|| orig_center.y + offset_y.unwrap_or(default_offset)),
+                );
+                let pasted = match self.exec(PasteObjects {
+                    bundle,
+                    anchor_center,
+                }) {
+                    OpResult::Done(ids) => ids,
+                    OpResult::Rejected(r) => return Err(format!("paste rejected: {r:?}")),
+                };
+                let res = CommandResult::ObjectsCreated {
+                    keys: keys_for_ids(self, &pasted),
+                };
+                bind_alias(aliases, as_ref, &res);
+                Ok(res)
             }
             Command::DuplicateByKeys {
                 keys,
@@ -3180,6 +3453,614 @@ impl Session {
                     OpResult::Rejected(r) => Err(format!("set_comic_panel_fill rejected: {r:?}")),
                 }
             }
+            Command::AsciiImageConvert {
+                path,
+                image_key,
+                target_key,
+                name,
+                x,
+                y,
+                parent_key,
+                charset,
+                custom_chars,
+                dither,
+                width,
+                height,
+                brightness,
+                contrast,
+                invert,
+                threshold,
+                resize_board,
+                as_ref,
+            } => {
+                let (bytes, default_title, auto_pos) = match (path, image_key) {
+                    (Some(_), Some(_)) => {
+                        return Err(
+                            "ascii_image_convert accepts either `path` or `image_key`, not both"
+                                .to_string(),
+                        );
+                    }
+                    (None, None) => {
+                        return Err(
+                            "ascii_image_convert requires either `path` or `image_key`".to_string()
+                        );
+                    }
+                    (Some(raw_path), None) => {
+                        let resolved = fs_policy.check_read(Path::new(&raw_path))?;
+                        let bytes = std::fs::read(&resolved).map_err(|e| {
+                            format!("failed to read image `{}`: {e}", resolved.display())
+                        })?;
+                        let stem = resolved
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("ASCII");
+                        (bytes, format!("{stem} (ASCII)"), None)
+                    }
+                    (None, Some(img_key)) => {
+                        let img_id = require_object(self, &img_key, aliases)?;
+                        let asset = match self.document().object_payload(img_id) {
+                            Some(Payload::Image(img)) => img.asset,
+                            Some(Payload::AnimatedImage(anim)) => anim.asset,
+                            _ => {
+                                return Err(format!("object `{img_key}` is not an image"));
+                            }
+                        };
+                        let bytes = self
+                            .document()
+                            .asset_bytes(asset)
+                            .ok_or_else(|| format!("missing image bytes for `{img_key}`"))?
+                            .to_vec();
+                        let title = self
+                            .document()
+                            .object(img_id)
+                            .map(|o| format!("{} (ASCII)", o.name()))
+                            .unwrap_or_else(|| "ASCII".to_string());
+                        let pos = self
+                            .document()
+                            .world_aabb(img_id)
+                            .map(|b| (b.max.x + 24.0, b.min.y));
+                        (bytes, title, pos)
+                    }
+                };
+
+                let mut opts = AsciiImageOptions {
+                    charset: charset.unwrap_or_default(),
+                    custom_chars: custom_chars.unwrap_or_default(),
+                    dither: dither.unwrap_or_default(),
+                    width: width.unwrap_or(64),
+                    height,
+                    brightness: brightness.unwrap_or(0.0),
+                    contrast: contrast.unwrap_or(0.0),
+                    invert: invert.unwrap_or(false),
+                    threshold: threshold.unwrap_or(0.5),
+                    resize_board,
+                    ..AsciiImageOptions::default()
+                };
+
+                if let Some(tkey) = target_key {
+                    let tid = require_object(self, &tkey, aliases)?;
+                    let Some(Payload::AsciiArtboard(mut board)) =
+                        self.document().object_payload(tid)
+                    else {
+                        return Err(format!("object `{tkey}` is not an ascii_artboard"));
+                    };
+                    if board.cell_height > 0.0 {
+                        opts.cell_aspect = (board.cell_width / board.cell_height).clamp(0.2, 2.0);
+                    }
+                    let (w, h, cells) = image_bytes_to_ascii_grid(&bytes, &opts)?;
+                    let before = board.clone();
+                    apply_ascii_grid_to_board(&mut board, w, h, cells, resize_board);
+                    let changed = board != before;
+                    if changed {
+                        match self.exec(crate::ops::SetAsciiArtboard {
+                            id: tid,
+                            ascii: board,
+                            coalesce: false,
+                        }) {
+                            OpResult::Done(()) => {}
+                            OpResult::Rejected(r) => {
+                                return Err(format!("ascii_image_convert rejected: {r:?}"));
+                            }
+                        }
+                    }
+                    Ok(CommandResult::Changed { changed })
+                } else {
+                    let mut board = AsciiArtboard::new();
+                    if board.cell_height > 0.0 {
+                        opts.cell_aspect = (board.cell_width / board.cell_height).clamp(0.2, 2.0);
+                    }
+                    let (w, h, cells) = image_bytes_to_ascii_grid(&bytes, &opts)?;
+                    apply_ascii_grid_to_board(&mut board, w, h, cells, true);
+                    board.set_title(name.as_deref().unwrap_or(&default_title));
+                    let parent = match parent_key {
+                        Some(pk) => Some(require_object(self, &pk, aliases)?),
+                        None => None,
+                    };
+                    let (px, py) = match (x, y, auto_pos) {
+                        (Some(xv), Some(yv), _) => (xv, yv),
+                        (Some(xv), None, Some((_, ay))) => (xv, ay),
+                        (None, Some(yv), Some((ax, _))) => (ax, yv),
+                        (None, None, Some((ax, ay))) => (ax, ay),
+                        (xv, yv, None) => (xv.unwrap_or(0.0), yv.unwrap_or(0.0)),
+                    };
+                    let obj_name = name.unwrap_or(default_title);
+                    match self.exec(AddObject {
+                        name: obj_name,
+                        object: NewObject::AsciiArtboard(board),
+                        transform: Transform2D {
+                            translation: Vec2::new(px, py),
+                            ..Transform2D::IDENTITY
+                        },
+                        parent,
+                    }) {
+                        OpResult::Done(id) => {
+                            let key = self
+                                .document()
+                                .object(id)
+                                .map(|o| o.key().to_string())
+                                .unwrap_or_default();
+                            if let Some(alias) = as_ref {
+                                aliases.insert(alias, vec![key.clone()]);
+                            }
+                            Ok(CommandResult::ObjectCreated { key })
+                        }
+                        OpResult::Rejected(r) => Err(format!("ascii_image_convert rejected: {r:?}")),
+                    }
+                }
+            }
+            Command::AsciiEdit {
+                key,
+                op,
+                x,
+                y,
+                x1,
+                y1,
+                width,
+                height,
+                text,
+                stamp,
+                font,
+                style,
+                ch,
+                padding,
+                resize_to_fit,
+            } => {
+                let id = require_object(self, &key, aliases)?;
+                let Some(Payload::AsciiArtboard(mut board)) = self.document().object_payload(id)
+                else {
+                    return Err(format!("object `{key}` is not an ascii_artboard"));
+                };
+                let before = board.clone();
+                let x0 = x.unwrap_or(0);
+                let y0 = y.unwrap_or(0);
+                let bx1 = x1.unwrap_or(x0);
+                let by1 = y1.unwrap_or(y0);
+                let box_style = style.unwrap_or(AsciiBoxStyle::Light);
+                let glyph = ch
+                    .as_deref()
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or(board.primary_char);
+
+                match op.trim().to_ascii_lowercase().as_str() {
+                    "banner" => {
+                        let txt = text.as_deref().unwrap_or("");
+                        stamp_ascii_banner(
+                            &mut board,
+                            x0,
+                            y0,
+                            txt,
+                            font.unwrap_or_default(),
+                            resize_to_fit.unwrap_or(true),
+                        );
+                    }
+                    "stamp" => {
+                        let sid = stamp
+                            .as_deref()
+                            .ok_or_else(|| "ascii_edit op `stamp` requires `stamp` id".to_string())?;
+                        let st = find_ascii_ui_stamp(sid)
+                            .ok_or_else(|| format!("unknown ascii UI stamp `{sid}`"))?;
+                        stamp_ascii_ui(&mut board, x0, y0, st, box_style);
+                    }
+                    "arrow" => draw_arrow(&mut board, x0, y0, bx1, by1, box_style),
+                    "line" => draw_line_styled(&mut board, x0, y0, bx1, by1, glyph, box_style),
+                    "rect" => draw_rect(&mut board, x0, y0, bx1, by1, box_style),
+                    "fill_rect" => draw_filled_rect(&mut board, x0, y0, bx1, by1, glyph, box_style),
+                    "ellipse" => draw_ellipse(&mut board, x0, y0, bx1, by1, glyph),
+                    "diamond" => draw_diamond(&mut board, x0, y0, bx1, by1, glyph),
+                    "table" => draw_table_sized(&mut board, x0, y0, bx1, by1, box_style),
+                    "tree" => draw_tree_template(&mut board, x0, y0, box_style),
+                    "paste" => {
+                        let txt = text.as_deref().unwrap_or("");
+                        board.paste_text(x0, y0, txt);
+                    }
+                    "flip_h" => {
+                        board.flip_horizontal();
+                    }
+                    "flip_v" => {
+                        board.flip_vertical();
+                    }
+                    "trim" => {
+                        board.trim_to_content(padding.unwrap_or(1));
+                    }
+                    "clear" => {
+                        let (w, h) = (board.grid_width, board.grid_height);
+                        if w > 0 && h > 0 {
+                            board.clear_region((0, 0), (w - 1, h - 1));
+                        }
+                    }
+                    "resize" => {
+                        let nw = width.unwrap_or(board.grid_width);
+                        let nh = height.unwrap_or(board.grid_height);
+                        board.resize_grid(nw, nh);
+                    }
+                    other => {
+                        return Err(format!("unknown ascii_edit op `{other}`"));
+                    }
+                }
+
+                let changed = board != before;
+                if changed {
+                    match self.exec(crate::ops::SetAsciiArtboard {
+                        id,
+                        ascii: board,
+                        coalesce: false,
+                    }) {
+                        OpResult::Done(()) => {}
+                        OpResult::Rejected(r) => {
+                            return Err(format!("ascii_edit rejected: {r:?}"));
+                        }
+                    }
+                }
+                Ok(CommandResult::Changed { changed })
+            }
+            Command::AsciiLayer {
+                key,
+                action,
+                layer_id,
+                name,
+                layer_type,
+                x,
+                y,
+                width,
+                height,
+                x1,
+                y1,
+                fill,
+                stroke,
+                border_radius,
+                shadow,
+                merge_junctions,
+                elbow,
+                arrow_start,
+                arrow_end,
+                text,
+                align,
+                banner_font,
+                stamp,
+                visible,
+                locked,
+                to_index,
+            } => {
+                let id = require_object(self, &key, aliases)?;
+                let Some(Payload::AsciiArtboard(mut board)) = self.document().object_payload(id)
+                else {
+                    return Err(format!("object `{key}` is not an ascii_artboard"));
+                };
+                let before = board.clone();
+                let parse_opt_stroke_char = |s: &str| -> Option<char> {
+                    let t = s.trim();
+                    if t.is_empty() || t.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        t.chars().find(|c| !c.is_control())
+                    }
+                };
+                let parse_opt_banner = |s: &str| -> Option<AsciiBannerFont> {
+                    let t = s.trim();
+                    if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("plain") {
+                        None
+                    } else {
+                        Some(AsciiBannerFont::parse(t))
+                    }
+                };
+                let parse_box_style = |s: Option<&str>| -> AsciiBoxStyle {
+                    s.map(AsciiBoxStyle::parse).unwrap_or_default()
+                };
+
+                match action.trim().to_ascii_lowercase().as_str() {
+                    "add" => {
+                        let ltype = layer_type.as_deref().unwrap_or("rect").to_ascii_lowercase();
+                        let lx = x.unwrap_or(1);
+                        let ly = y.unwrap_or(1);
+                        let lw = width.unwrap_or(12).max(1);
+                        let lh = height.unwrap_or(6).max(1);
+                        let kind = match ltype.as_str() {
+                            "rect" => AsciiLayerKind::Rect {
+                                x: lx,
+                                y: ly,
+                                width: lw,
+                                height: lh,
+                                fill: fill
+                                    .as_deref()
+                                    .map(AsciiFill::parse_shorthand)
+                                    .unwrap_or(AsciiFill::None),
+                                stroke: stroke
+                                    .as_deref()
+                                    .map(AsciiStroke::parse_shorthand)
+                                    .unwrap_or_default(),
+                                border_radius: border_radius.unwrap_or(0),
+                                shadow: shadow.unwrap_or(false),
+                                merge_junctions: merge_junctions.unwrap_or(true),
+                            },
+                            "ellipse" => AsciiLayerKind::Ellipse {
+                                x: lx,
+                                y: ly,
+                                width: lw,
+                                height: lh,
+                                fill: fill
+                                    .as_deref()
+                                    .map(AsciiFill::parse_shorthand)
+                                    .unwrap_or(AsciiFill::None),
+                                stroke: stroke
+                                    .as_deref()
+                                    .map(parse_opt_stroke_char)
+                                    .unwrap_or(Some('o')),
+                            },
+                            "diamond" => AsciiLayerKind::Diamond {
+                                x: lx,
+                                y: ly,
+                                width: lw,
+                                height: lh,
+                                fill: fill
+                                    .as_deref()
+                                    .map(AsciiFill::parse_shorthand)
+                                    .unwrap_or(AsciiFill::None),
+                                stroke: stroke
+                                    .as_deref()
+                                    .map(parse_opt_stroke_char)
+                                    .unwrap_or(Some('*')),
+                            },
+                            "line" | "arrow" => AsciiLayerKind::Line {
+                                x0: lx,
+                                y0: ly,
+                                x1: x1.unwrap_or(lx + lw as i32 - 1),
+                                y1: y1.unwrap_or(ly),
+                                stroke: stroke
+                                    .as_deref()
+                                    .map(AsciiStroke::parse_shorthand)
+                                    .unwrap_or_default(),
+                                elbow: elbow.unwrap_or(ltype == "arrow"),
+                                arrow_start: arrow_start.unwrap_or(false),
+                                arrow_end: arrow_end.unwrap_or(ltype == "arrow"),
+                                merge_junctions: merge_junctions.unwrap_or(true),
+                            },
+                            "text" | "banner" => AsciiLayerKind::Text {
+                                x: lx,
+                                y: ly,
+                                width: width.unwrap_or(0),
+                                text: text.unwrap_or_else(|| "Text".to_string()),
+                                align: align.unwrap_or_default(),
+                                banner_font: banner_font
+                                    .as_deref()
+                                    .and_then(parse_opt_banner)
+                                    .or_else(|| (ltype == "banner").then_some(AsciiBannerFont::Block)),
+                            },
+                            "table" => AsciiLayerKind::Table {
+                                x: lx,
+                                y: ly,
+                                width: lw,
+                                height: lh,
+                                cols: 0,
+                                rows: 0,
+                                style: parse_box_style(stroke.as_deref()),
+                                fill: fill
+                                    .as_deref()
+                                    .map(AsciiFill::parse_shorthand)
+                                    .unwrap_or(AsciiFill::Blank),
+                            },
+                            "stamp" => AsciiLayerKind::Stamp {
+                                x: lx,
+                                y: ly,
+                                stamp_id: stamp.unwrap_or_else(|| "card".to_string()),
+                                style: parse_box_style(stroke.as_deref()),
+                                fill: fill
+                                    .as_deref()
+                                    .map(AsciiFill::parse_shorthand)
+                                    .unwrap_or(AsciiFill::Blank),
+                            },
+                            other => return Err(format!("unknown ascii_layer type `{other}`")),
+                        };
+                        let label = name.unwrap_or_else(|| ltype.clone());
+                        let new_id = board.add_layer(label, kind);
+                        if let Some(layer) = board.layer_mut(new_id) {
+                            if let Some(v) = visible {
+                                layer.visible = v;
+                            }
+                            if let Some(l) = locked {
+                                layer.locked = l;
+                            }
+                        }
+                        board.recompute_cells();
+                    }
+                    "update" => {
+                        let lid = layer_id.ok_or_else(|| {
+                            "ascii_layer `update` requires `layer_id`".to_string()
+                        })?;
+                        let Some(layer) = board.layer_mut(lid) else {
+                            return Err(format!("ascii layer `{lid}` not found"));
+                        };
+                        if let Some(n) = name {
+                            layer.name = n;
+                        }
+                        if let Some(v) = visible {
+                            layer.visible = v;
+                        }
+                        if let Some(l) = locked {
+                            layer.locked = l;
+                        }
+                        if x.is_some() || y.is_some() || width.is_some() || height.is_some() {
+                            let (bx, by, bw, bh) = layer.bounds();
+                            layer.set_bounds(
+                                x.unwrap_or(bx),
+                                y.unwrap_or(by),
+                                width.unwrap_or(bw),
+                                height.unwrap_or(bh),
+                            );
+                        }
+                        match &mut layer.kind {
+                            AsciiLayerKind::Rect {
+                                fill: lf,
+                                stroke: ls,
+                                border_radius: lr,
+                                shadow: lsh,
+                                merge_junctions: lm,
+                                ..
+                            } => {
+                                if let Some(f) = fill.as_deref() {
+                                    *lf = AsciiFill::parse_shorthand(f);
+                                }
+                                if let Some(s) = stroke.as_deref() {
+                                    *ls = AsciiStroke::parse_shorthand(s);
+                                }
+                                if let Some(r) = border_radius {
+                                    *lr = r;
+                                }
+                                if let Some(sh) = shadow {
+                                    *lsh = sh;
+                                }
+                                if let Some(m) = merge_junctions {
+                                    *lm = m;
+                                }
+                            }
+                            AsciiLayerKind::Ellipse {
+                                fill: lf,
+                                stroke: ls,
+                                ..
+                            }
+                            | AsciiLayerKind::Diamond {
+                                fill: lf,
+                                stroke: ls,
+                                ..
+                            } => {
+                                if let Some(f) = fill.as_deref() {
+                                    *lf = AsciiFill::parse_shorthand(f);
+                                }
+                                if let Some(s) = stroke.as_deref() {
+                                    *ls = parse_opt_stroke_char(s);
+                                }
+                            }
+                            AsciiLayerKind::Line {
+                                x1: lx1,
+                                y1: ly1,
+                                stroke: ls,
+                                elbow: le,
+                                arrow_start: las,
+                                arrow_end: lae,
+                                merge_junctions: lm,
+                                ..
+                            } => {
+                                if let Some(v) = x1 {
+                                    *lx1 = v;
+                                }
+                                if let Some(v) = y1 {
+                                    *ly1 = v;
+                                }
+                                if let Some(s) = stroke.as_deref() {
+                                    *ls = AsciiStroke::parse_shorthand(s);
+                                }
+                                if let Some(v) = elbow {
+                                    *le = v;
+                                }
+                                if let Some(v) = arrow_start {
+                                    *las = v;
+                                }
+                                if let Some(v) = arrow_end {
+                                    *lae = v;
+                                }
+                                if let Some(v) = merge_junctions {
+                                    *lm = v;
+                                }
+                            }
+                            AsciiLayerKind::Text {
+                                text: lt,
+                                align: la,
+                                banner_font: lbf,
+                                ..
+                            } => {
+                                if let Some(t) = text {
+                                    *lt = t;
+                                }
+                                if let Some(a) = align {
+                                    *la = a;
+                                }
+                                if let Some(bf) = banner_font.as_deref() {
+                                    *lbf = parse_opt_banner(bf);
+                                }
+                            }
+                            AsciiLayerKind::Table {
+                                style: ls,
+                                fill: lf,
+                                ..
+                            }
+                            | AsciiLayerKind::Stamp {
+                                style: ls,
+                                fill: lf,
+                                ..
+                            } => {
+                                if let Some(s) = stroke.as_deref() {
+                                    *ls = AsciiBoxStyle::parse(s);
+                                }
+                                if let Some(f) = fill.as_deref() {
+                                    *lf = AsciiFill::parse_shorthand(f);
+                                }
+                            }
+                            AsciiLayerKind::Image { .. } | AsciiLayerKind::Paint { .. } => {}
+                        }
+                        board.recompute_cells();
+                    }
+                    "delete" | "remove" => {
+                        let lid = layer_id.ok_or_else(|| {
+                            "ascii_layer `delete` requires `layer_id`".to_string()
+                        })?;
+                        board.remove_layer(lid);
+                    }
+                    "duplicate" => {
+                        let lid = layer_id.ok_or_else(|| {
+                            "ascii_layer `duplicate` requires `layer_id`".to_string()
+                        })?;
+                        board.duplicate_layer(lid, 2, 1);
+                    }
+                    "reorder" => {
+                        let lid = layer_id.ok_or_else(|| {
+                            "ascii_layer `reorder` requires `layer_id`".to_string()
+                        })?;
+                        let idx = to_index.ok_or_else(|| {
+                            "ascii_layer `reorder` requires `to_index`".to_string()
+                        })?;
+                        board.reorder_layer(lid, idx);
+                    }
+                    "flatten" => {
+                        board.flatten_layers();
+                    }
+                    other => return Err(format!("unknown ascii_layer action `{other}`")),
+                }
+
+                let changed = board != before;
+                if changed {
+                    match self.exec(crate::ops::SetAsciiArtboard {
+                        id,
+                        ascii: board,
+                        coalesce: false,
+                    }) {
+                        OpResult::Done(()) => {}
+                        OpResult::Rejected(r) => {
+                            return Err(format!("ascii_layer rejected: {r:?}"));
+                        }
+                    }
+                }
+                Ok(CommandResult::Changed { changed })
+            }
         }
     }
 }
@@ -3484,6 +4365,159 @@ mod tests {
         ]))
         .unwrap();
         assert!(session.dispatch_batch(bad_cmds).is_err());
+    }
+
+    #[test]
+    fn ascii_image_convert_and_edit_commands_work() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let img = image::RgbaImage::from_fn(16, 8, |x, _y| {
+            let v = if x < 8 { 0 } else { 255 };
+            image::Rgba([v, v, v, 255])
+        });
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let OpResult::Done(img_id) = session.exec(AddObject {
+            name: "SampleImg".into(),
+            object: NewObject::Image {
+                bytes: png_bytes,
+                width: 16.0,
+                height: 8.0,
+            },
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add image");
+        };
+        let img_key = key_for_id(&session, img_id);
+
+        let cmds: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "cmd": "ascii_image_convert",
+                "image_key": img_key,
+                "charset": "blocks",
+                "width": 16,
+                "height": 6,
+                "name": "Converted",
+                "as": "board"
+            },
+            {
+                "cmd": "ascii_edit",
+                "key": "$board",
+                "op": "arrow",
+                "x": 0,
+                "y": 0,
+                "x1": 5,
+                "y1": 0,
+                "style": "ascii"
+            },
+            {
+                "cmd": "ascii_edit",
+                "key": "$board",
+                "op": "stamp",
+                "stamp": "badge",
+                "x": 0,
+                "y": 2
+            },
+            {
+                "cmd": "ascii_edit",
+                "key": "$board",
+                "op": "flip_h"
+            },
+            {
+                "cmd": "ascii_edit",
+                "key": "$board",
+                "op": "trim",
+                "padding": 1
+            }
+        ]))
+        .unwrap();
+        let results = session.dispatch_batch(cmds).unwrap();
+        assert_eq!(results.len(), 5);
+        let CommandResult::ObjectCreated { key: board_key } = &results[0] else {
+            panic!("expected ObjectCreated");
+        };
+        let board_id = session.document().object_by_key(board_key).unwrap();
+        let Payload::AsciiArtboard(board) = session.document().object_payload(board_id).unwrap()
+        else {
+            panic!("expected ascii artboard");
+        };
+        assert!(board.cells.iter().any(|&c| c != ' '));
+        assert!(session.undo()); // undoes trim
+    }
+
+    #[test]
+    fn ascii_layer_command_adds_updates_reorders_and_undoes() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let OpResult::Done(board_id) = session.exec(AddObject {
+            name: "Layered".into(),
+            object: NewObject::AsciiArtboard(AsciiArtboard::new()),
+            transform: Transform2D::IDENTITY,
+            parent: None,
+        }) else {
+            panic!("add ascii");
+        };
+        let key = key_for_id(&session, board_id);
+        let cmds: Vec<Command> = serde_json::from_value(serde_json::json!([
+            {
+                "cmd": "ascii_layer",
+                "key": key,
+                "action": "add",
+                "layer_type": "rect",
+                "name": "Card",
+                "x": 2, "y": 2, "width": 12, "height": 6,
+                "fill": "░",
+                "stroke": "light",
+                "border_radius": 1,
+                "shadow": true
+            },
+            {
+                "cmd": "ascii_layer",
+                "key": key,
+                "action": "update",
+                "layer_id": 1,
+                "stroke": "#",
+                "border_radius": 0
+            },
+            {
+                "cmd": "ascii_layer",
+                "key": key,
+                "action": "add",
+                "layer_type": "rect",
+                "name": "GradCard",
+                "x": 16, "y": 2, "width": 7, "height": 3,
+                "fill": "gradient:horizontal:█▓▒░ ",
+                "stroke": "light"
+            },
+            {
+                "cmd": "ascii_layer",
+                "key": key,
+                "action": "add",
+                "layer_type": "text",
+                "name": "Label",
+                "x": 4, "y": 4,
+                "text": "HI"
+            }
+        ]))
+        .unwrap();
+        session.dispatch_batch(cmds).unwrap();
+        let Payload::AsciiArtboard(board) = session.document().object_payload(board_id).unwrap()
+        else {
+            panic!("expected ascii");
+        };
+        assert_eq!(board.layers.len(), 3);
+        assert_eq!(board.char_at(2, 2), '#');
+        assert_eq!(board.char_at(4, 4), 'H');
+        assert_eq!(board.char_at(17, 3), '█');
+        assert_eq!(board.char_at(18, 3), '▓');
+        assert_eq!(board.char_at(19, 3), '▒');
+        assert_eq!(board.char_at(20, 3), '░');
+        assert_eq!(board.char_at(21, 3), ' ');
+        assert!(session.undo());
     }
 
     #[test]
@@ -4277,6 +5311,93 @@ mod tests {
     }
 
     #[test]
+    fn prompt_attachments_resolve_aliases_and_enforce_fs_policy() {
+        let tmp = std::env::temp_dir().join(format!(
+            "duckx_prompt_att_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let ref_file = tmp.join("note.txt");
+        std::fs::write(&ref_file, "hello").unwrap();
+
+        let mut session = Session::new(Vec2::new(1280.0, 720.0));
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_rect", "name": "Card", "width": 100.0, "height": 60.0, "as": "card" },
+            {
+                "cmd": "add_node",
+                "name": "Prompt",
+                "kind": "prompt",
+                "params": {
+                    "text": "Review this",
+                    "attachments": [
+                        { "kind": "canvas_object", "key": "$card" },
+                        { "kind": "canvas_object", "key": "$card" },
+                        { "kind": "file", "path": ref_file.to_string_lossy() }
+                    ]
+                },
+                "as": "prompt"
+            }
+        ]))
+        .unwrap();
+
+        // FsPolicy::Disabled rejects file attachments.
+        assert!(
+            session
+                .dispatch_batch_with_policy(batch.clone(), &FsPolicy::Disabled)
+                .is_err()
+        );
+
+        // AllowDir permits files inside the directory and resolves $card alias + deduplicates.
+        let out = session
+            .dispatch_batch_with_policy(batch, &FsPolicy::AllowDir(tmp.clone()))
+            .unwrap();
+        let CommandResult::ObjectCreated { key: card_key } = out[0].clone() else {
+            panic!("expected ObjectCreated for card");
+        };
+        let CommandResult::ObjectCreated { key: prompt_key } = out[1].clone() else {
+            panic!("expected ObjectCreated for prompt");
+        };
+        let prompt_id = session.document().object_by_key(&prompt_key).unwrap();
+        let Some(Payload::Node(node)) = session.document().object_payload(prompt_id) else {
+            panic!("expected prompt node");
+        };
+        match &node.params {
+            NodeParams::Prompt { text, attachments } => {
+                assert_eq!(text, "Review this");
+                assert_eq!(attachments.len(), 2);
+                assert_eq!(
+                    attachments[0],
+                    crate::PromptAttachment::CanvasObject { key: card_key }
+                );
+                assert_eq!(
+                    attachments[1],
+                    crate::PromptAttachment::File {
+                        path: ref_file.to_string_lossy().to_string()
+                    }
+                );
+            }
+            other => panic!("expected Prompt params, got {other:?}"),
+        }
+
+        // Legacy V2AiParams JSON with prompt and file_path still deserializes cleanly,
+        // and re-serializing omits them.
+        let legacy_ai = crate::node_from_json(serde_json::json!({
+            "kind": "ai",
+            "params": {
+                "prompt": "old inline prompt",
+                "file_path": "C:\\old.png",
+                "output_mode": "text"
+            }
+        }))
+        .unwrap();
+        let (_kind, encoded) = crate::payload_to_json(&Payload::Node(legacy_ai));
+        assert!(encoded["params"].get("prompt").is_none());
+        assert!(encoded["params"].get("file_path").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn add_path_svg_d_normalizes_origin_and_supports_named_group() {
         let mut session = Session::new(Vec2::new(1280.0, 720.0));
         let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
@@ -4469,4 +5590,188 @@ mod tests {
             "expected explicit empty key error, got: {err}"
         );
     }
+
+    #[test]
+    fn copy_cut_paste_round_trip_with_aliases_undo_and_policy() {
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "add_rect", "name": "BoxA", "x": 100.0, "y": 50.0, "width": 80.0, "height": 40.0, "as": "a" },
+            { "cmd": "copy_by_keys", "keys": ["$a"] },
+            { "cmd": "paste", "offset_x": 10.0, "offset_y": 20.0, "as": "copy1" },
+            { "cmd": "paste", "in_place": true, "as": "copy2" }
+        ]))
+        .unwrap();
+        let results = session.dispatch_batch(batch).unwrap();
+        assert_eq!(results[1], CommandResult::Affected { count: 1 });
+        let CommandResult::ObjectsCreated { keys: copy1_keys } = &results[2] else {
+            panic!("expected created keys for paste 1");
+        };
+        let CommandResult::ObjectsCreated { keys: copy2_keys } = &results[3] else {
+            panic!("expected created keys for paste 2");
+        };
+        let copy1_id = session.document().object_by_key(&copy1_keys[0]).unwrap();
+        let copy2_id = session.document().object_by_key(&copy2_keys[0]).unwrap();
+        let b1 = session.document().world_aabb(copy1_id).unwrap();
+        let b2 = session.document().world_aabb(copy2_id).unwrap();
+        assert!((b1.min.x - 110.0).abs() < 0.01);
+        assert!((b1.min.y - 70.0).abs() < 0.01);
+        assert!((b2.min.x - 100.0).abs() < 0.01);
+        assert!((b2.min.y - 50.0).abs() < 0.01);
+
+        // Cut removes original and saves to clipboard; paste restores; undo restores original.
+        let cut_batch: Vec<Command> = serde_json::from_value(serde_json::json!([
+            { "cmd": "cut_by_keys", "keys": [copy1_keys[0].clone()] },
+            { "cmd": "paste", "x": 300.0, "y": 200.0, "as": "restored" }
+        ]))
+        .unwrap();
+        let cut_res = session.dispatch_batch(cut_batch).unwrap();
+        assert_eq!(cut_res[0], CommandResult::Affected { count: 1 });
+        assert!(session.document().object_by_key(&copy1_keys[0]).is_none());
+        let CommandResult::ObjectsCreated { keys: restored_keys } = &cut_res[1] else {
+            panic!("expected created keys for restored paste");
+        };
+        assert!(session.document().object_by_key(&restored_keys[0]).is_some());
+        assert!(session.undo()); // undoes paste
+        assert!(session.undo()); // undoes cut delete
+        assert!(session.document().object_by_key(&copy1_keys[0]).is_some());
+
+        // File round-trip & FsPolicy::Disabled check
+        let dir = std::env::temp_dir().join(format!(
+            "duckx_cmd_clip_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip_path = dir.join("item.duckxclip");
+        let disabled_err = session
+            .dispatch_command_with_policy(
+                Command::CopyByKeys {
+                    keys: vec![copy2_keys[0].clone()],
+                    out_path: Some(clip_path.display().to_string()),
+                },
+                &FsPolicy::Disabled,
+            )
+            .unwrap_err();
+        assert!(disabled_err.contains("disabled"), "{disabled_err}");
+
+        session
+            .dispatch_command_with_policy(
+                Command::CopyByKeys {
+                    keys: vec![copy2_keys[0].clone()],
+                    out_path: Some(clip_path.display().to_string()),
+                },
+                &FsPolicy::Unrestricted,
+            )
+            .unwrap();
+        let pkg_bytes = std::fs::read(&clip_path).unwrap();
+        let b64 = crate::encode_base64(&pkg_bytes);
+        let mut dst = Session::new(Vec2::new(800.0, 600.0));
+        dst.dispatch_command_with_policy(
+            Command::Paste {
+                x: Some(50.0),
+                y: Some(60.0),
+                offset_x: None,
+                offset_y: None,
+                in_place: false,
+                from_path: Some(clip_path.display().to_string()),
+                bundle_base64: None,
+                as_ref: None,
+            },
+            &FsPolicy::Unrestricted,
+        )
+        .unwrap();
+        assert_eq!(dst.document().object_count(), 1);
+        dst.dispatch_command_with_policy(
+            Command::Paste {
+                x: None,
+                y: None,
+                offset_x: Some(10.0),
+                offset_y: Some(10.0),
+                in_place: false,
+                from_path: None,
+                bundle_base64: Some(b64),
+                as_ref: None,
+            },
+            &FsPolicy::Disabled,
+        )
+        .unwrap();
+        assert_eq!(dst.document().object_count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_nodes_command_batch_and_catalog_parity() {
+        use crate::{NodeKind, ScalarValue, SocketKey};
+
+        let catalog = crate::schema::node_catalog();
+        for kind in [
+            NodeKind::Text,
+            NodeKind::ToText,
+            NodeKind::ParseText,
+            NodeKind::JoinText,
+            NodeKind::TextTemplate,
+            NodeKind::ReplaceText,
+            NodeKind::TextTransform,
+            NodeKind::SliceSplitText,
+            NodeKind::TextInfo,
+            NodeKind::TextMatch,
+        ] {
+            assert!(
+                catalog.iter().any(|entry| entry.kind == kind.as_str()),
+                "missing node catalog entry for {}",
+                kind.as_str()
+            );
+        }
+
+        let mut session = Session::new(Vec2::new(800.0, 600.0));
+        let batch = serde_json::json!([
+            { "cmd": "add_node", "name": "Src", "kind": "text", "params": { "value": "Hello Duckx!" }, "as": "src" },
+            { "cmd": "add_node", "name": "Tpl", "kind": "text_template", "params": { "template": "Tag: {a}" }, "as": "tpl" },
+            { "cmd": "add_node", "name": "Slug", "kind": "text_transform", "params": { "op": "slugify" }, "as": "slug" },
+            { "cmd": "add_node", "name": "Out", "kind": "output", "as": "out" },
+            { "cmd": "connect_by_keys", "from_key": "$src", "from_socket": "text", "to_key": "$tpl", "to_socket": "a" },
+            { "cmd": "connect_by_keys", "from_key": "$tpl", "from_socket": "text", "to_key": "$slug", "to_socket": "text" },
+            { "cmd": "connect_by_keys", "from_key": "$slug", "from_socket": "text", "to_key": "$out", "to_socket": "input" }
+        ]);
+        let cmds: Vec<Command> = serde_json::from_value(batch).unwrap();
+        let results = session.dispatch_batch(cmds).unwrap();
+        let CommandResult::ObjectCreated { key: out_key, .. } = &results[3] else {
+            panic!("expected ObjectCreated for Out");
+        };
+        let out_id = session.document().object_by_key(out_key).unwrap();
+        assert_eq!(
+            session
+                .document()
+                .eval_lightweight_output(out_id, SocketKey::INPUT),
+            Some(ScalarValue::Text("tag-hello-duckx".into()))
+        );
+    }
+}
+
+fn expand_clipboard_ids(doc: &Document, ids: &[ObjectId]) -> Vec<ObjectId> {
+    let mut expanded = expand_frame_members(doc, ids);
+    let mut cursor = 0;
+    while cursor < expanded.len() {
+        let id = expanded[cursor];
+        if is_node_group(doc, id) {
+            for child in doc.children(id) {
+                if !expanded.contains(&child) {
+                    expanded.push(child);
+                }
+            }
+        }
+        cursor += 1;
+    }
+    expanded
+}
+
+fn decode_clipboard_bytes(bytes: &[u8]) -> Result<ClipboardBundle, String> {
+    ClipboardBundle::decode_package(bytes).or_else(|pkg_err| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| ClipboardBundle::decode_json(s).ok())
+            .ok_or_else(|| format!("decode clipboard bundle: {pkg_err}"))
+    })
 }

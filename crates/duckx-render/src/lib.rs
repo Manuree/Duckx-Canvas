@@ -71,11 +71,10 @@ pub use multichannel::{
     inspect_image_metadata_from_path, is_exr_bytes, is_tiff_bytes,
 };
 pub use node_eval::{
-    CustomNodeEvalInput, CustomNodeExecutor, CustomSocketValue, EvalNodeSpec, EvalResolution,
-    NodeEvalEngine,
-    NodeEvalEvent, NodeEvalSnapshot, NodeJobLane, NodeJobPriority, SharedNodeCache,
-    SourceImageInput, encode_decoded_asset, eval_custom_node_blocking, eval_snapshot_blocking,
-    eval_snapshot_blocking_with_cache,
+    AsciiEvalOutput, CustomNodeEvalInput, CustomNodeExecutor, CustomSocketValue, EvalNodeSpec,
+    EvalResolution, NodeEvalEngine, NodeEvalEvent, NodeEvalSnapshot, NodeJobLane, NodeJobPriority,
+    SharedNodeCache, SourceImageInput, encode_decoded_asset, eval_ascii_snapshot_blocking,
+    eval_custom_node_blocking, eval_snapshot_blocking, eval_snapshot_blocking_with_cache,
 };
 pub use photo_ops::{LinearRgbaBuffer, NodeScopeTelemetry};
 pub use rasterize::{
@@ -86,8 +85,9 @@ pub use rasterize::{
 pub use svg::{
     MAX_SVG_BYTES, SvgExportOutput, SvgTree, SvgVectorImport, can_export_objects_to_svg,
     document_scene_svg, export_document_objects_to_svg, is_svg_exportable_payload, parse_svg_tree,
-    rasterize_svg_bgra, rasterize_svg_thumbnail_bgra, svg_intrinsic_size, svg_to_vector,
-    svg_to_vector_in_world, vector_paths_to_svg, vector_paths_to_svg_output,
+    rasterize_svg_bgra, rasterize_svg_thumbnail_bgra, svg_intrinsic_size,
+    svg_to_compound_vector_path, svg_to_vector, svg_to_vector_in_world, vector_paths_to_svg,
+    vector_paths_to_svg_output,
 };
 pub use tessellate::{Mesh, PathGeometryCache, TessellationCache};
 pub use text_engine::{

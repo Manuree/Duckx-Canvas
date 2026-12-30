@@ -17,6 +17,42 @@ use gpui_duckx_theme::{Appearance, Color, Elevation, FrameTier, MONO_FONT_FAMILY
 
 use crate::canvas::CanvasShape;
 
+/// Resize handle on a selected scene layer inside an Ascii Artboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsciiLayerHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+impl AsciiLayerHandle {
+    pub const ALL: [Self; 8] = [
+        Self::TopLeft,
+        Self::Top,
+        Self::TopRight,
+        Self::Right,
+        Self::BottomRight,
+        Self::Bottom,
+        Self::BottomLeft,
+        Self::Left,
+    ];
+
+    /// Directional resize cursor matching this handle's drag axis.
+    pub fn cursor(self) -> CursorStyle {
+        match self {
+            Self::TopLeft | Self::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+            Self::TopRight | Self::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+            Self::Top | Self::Bottom => CursorStyle::ResizeUpDown,
+            Self::Left | Self::Right => CursorStyle::ResizeLeftRight,
+        }
+    }
+}
+
 /// Core-agnostic view model for an Ascii Artboard card on [`CanvasStage`](crate::canvas::CanvasStage).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CanvasAsciiArtboard {
@@ -45,6 +81,8 @@ pub struct CanvasAsciiArtboard {
     pub selection: Option<((usize, usize), (usize, usize))>,
     pub text_cursor: Option<(usize, usize)>,
     pub editing_title: bool,
+    pub selected_layer_bounds: Option<((usize, usize), (usize, usize))>,
+    pub selected_layer_locked: bool,
 }
 
 /// Semantic hit target inside an Ascii Artboard card.
@@ -76,15 +114,16 @@ impl AsciiArtboardLayout {
     pub fn from_view(card_bounds: Bounds<Pixels>, ascii: &CanvasAsciiArtboard) -> Self {
         let z = ascii.zoom.max(0.05);
         let scale = (ascii.header_height / 28.0).clamp(0.25, 8.0);
-        let border_w = px((ascii.border_width * z).max(0.5));
+        let outer_b = px(1.0);
+        let inner_b = px(1.0);
         let pad = px(ascii_frame_padding(ascii.header_height) * z);
         let header_h = px(ascii.header_height * z);
         let cell_w = px(ascii.cell_width.max(1.0) * z);
         let cell_h = px(ascii.cell_height.max(1.0) * z);
 
-        let inner_x = card_bounds.origin.x + border_w + pad;
-        let inner_y = card_bounds.origin.y + border_w + pad;
-        let inner_w = (card_bounds.size.width - (border_w + pad) * 2.0).max(px(0.0));
+        let inner_x = card_bounds.origin.x + outer_b + pad;
+        let inner_y = card_bounds.origin.y + outer_b + pad;
+        let inner_w = (card_bounds.size.width - (outer_b + pad) * 2.0).max(px(0.0));
         let header_bounds = Bounds {
             origin: point(inner_x, inner_y),
             size: size(inner_w, header_h),
@@ -100,8 +139,8 @@ impl AsciiArtboardLayout {
         };
         let body_bounds = Bounds {
             origin: point(
-                inner_x + border_w,
-                inner_y + header_h + pad + border_w,
+                inner_x + inner_b,
+                inner_y + header_h + pad + inner_b,
             ),
             size: size(
                 cell_w * ascii.grid_width as f32,
@@ -154,6 +193,18 @@ impl AsciiArtboardLayout {
         Some((gx, gy))
     }
 
+    /// Maps a stage-local point to the nearest clamped grid boundary line `(0..=grid_width, 0..=grid_height)`.
+    pub fn grid_line_clamped(&self, pt: Point<Pixels>) -> Option<(i32, i32)> {
+        if self.grid_width == 0 || self.grid_height == 0 {
+            return None;
+        }
+        let local_x = pt.x - self.body_bounds.origin.x;
+        let local_y = pt.y - self.body_bounds.origin.y;
+        let col = ((local_x / self.cell_width).round() as i32).clamp(0, self.grid_width as i32);
+        let row = ((local_y / self.cell_height).round() as i32).clamp(0, self.grid_height as i32);
+        Some((col, row))
+    }
+
     /// Hit-tests `pt` against the header or cell grid.
     pub fn hit_test(&self, pt: Point<Pixels>) -> Option<AsciiHitZone> {
         if self.header_bounds.contains(&pt) {
@@ -163,6 +214,49 @@ impl AsciiArtboardLayout {
             return self
                 .cell_at(pt)
                 .map(|(gx, gy)| AsciiHitZone::GridCell(gx, gy));
+        }
+        None
+    }
+
+    /// Stage-local center points of the 8 resize handles for an inclusive cell rectangle.
+    pub fn layer_handle_points(
+        &self,
+        rect: ((usize, usize), (usize, usize)),
+    ) -> [(AsciiLayerHandle, Point<Pixels>); 8] {
+        let (a, b) = rect;
+        let sx = a.0.min(b.0);
+        let sy = a.1.min(b.1);
+        let ex = a.0.max(b.0);
+        let ey = a.1.max(b.1);
+        let left = self.body_bounds.origin.x + self.cell_width * sx as f32;
+        let top = self.body_bounds.origin.y + self.cell_height * sy as f32;
+        let right = self.body_bounds.origin.x + self.cell_width * (ex + 1) as f32;
+        let bottom = self.body_bounds.origin.y + self.cell_height * (ey + 1) as f32;
+        let mid_x = (left + right) * 0.5;
+        let mid_y = (top + bottom) * 0.5;
+        [
+            (AsciiLayerHandle::TopLeft, point(left, top)),
+            (AsciiLayerHandle::Top, point(mid_x, top)),
+            (AsciiLayerHandle::TopRight, point(right, top)),
+            (AsciiLayerHandle::Right, point(right, mid_y)),
+            (AsciiLayerHandle::BottomRight, point(right, bottom)),
+            (AsciiLayerHandle::Bottom, point(mid_x, bottom)),
+            (AsciiLayerHandle::BottomLeft, point(left, bottom)),
+            (AsciiLayerHandle::Left, point(left, mid_y)),
+        ]
+    }
+
+    /// Hit-tests the 8 resize handles around `rect` using an `8.0` px radius.
+    pub fn hit_test_layer_handle(
+        &self,
+        pt: Point<Pixels>,
+        rect: ((usize, usize), (usize, usize)),
+    ) -> Option<AsciiLayerHandle> {
+        let r = px(8.0);
+        for (handle, center) in self.layer_handle_points(rect) {
+            if (pt.x - center.x).abs() <= r && (pt.y - center.y).abs() <= r {
+                return Some(handle);
+            }
         }
         None
     }
@@ -186,7 +280,8 @@ pub(crate) fn render_canvas_ascii_artboard(
     let cell_w = px(ascii.cell_width.max(1.0) * z);
     let cell_h = px(ascii.cell_height.max(1.0) * z);
     let header_h = px(ascii.header_height * z);
-    let border_w = px((ascii.border_width * z).max(0.5));
+    let outer_b = px(1.0);
+    let inner_b = px(1.0);
     let grid_w = ascii.grid_width;
     let grid_h = ascii.grid_height;
     let font_size = px(ascii.font_size * z).max(px(4.0));
@@ -230,7 +325,7 @@ pub(crate) fn render_canvas_ascii_artboard(
         shell_border
     };
 
-    let inner_w = (shape.size.width - (border_w + pad) * 2.0).max(px(0.0));
+    let inner_w = (shape.size.width - (outer_b + pad) * 2.0).max(px(0.0));
     let title_bar = div()
         .absolute()
         .left(pad)
@@ -280,14 +375,16 @@ pub(crate) fn render_canvas_ascii_artboard(
     let hover_cell = ascii.hover_cell;
     let selection = ascii.selection;
     let text_cursor = ascii.text_cursor;
+    let selected_layer_bounds = ascii.selected_layer_bounds;
+    let selected_layer_locked = ascii.selected_layer_locked;
+    let handle_fill = to_hsla(theme.panel.bg);
 
     let body = div()
         .absolute()
         .left(pad)
         .top(pad + header_h + pad)
-        .w(cell_w * grid_w as f32 + border_w * 2.0)
-        .h(cell_h * grid_h as f32 + border_w * 2.0)
-        .p(border_w)
+        .w(cell_w * grid_w as f32 + inner_b * 2.0)
+        .h(cell_h * grid_h as f32 + inner_b * 2.0)
         .bg(well_bg)
         .rounded(small_radius)
         .border_1()
@@ -440,6 +537,61 @@ pub(crate) fn render_canvas_ascii_artboard(
                                     accent,
                                 ));
                             }
+
+                            if let Some((a, b)) = selected_layer_bounds
+                                && grid_w > 0
+                                && grid_h > 0
+                            {
+                                let sx = a.0.min(b.0).min(grid_w - 1);
+                                let sy = a.1.min(b.1).min(grid_h - 1);
+                                let ex = a.0.max(b.0).min(grid_w - 1);
+                                let ey = a.1.max(b.1).min(grid_h - 1);
+                                let left = bounds.origin.x + cell_w * sx as f32;
+                                let top = bounds.origin.y + cell_h * sy as f32;
+                                let rw = cell_w * (ex - sx + 1) as f32;
+                                let rh = cell_h * (ey - sy + 1) as f32;
+                                window.paint_quad(quad(
+                                    Bounds {
+                                        origin: point(left, top),
+                                        size: size(rw, rh),
+                                    },
+                                    px(0.0),
+                                    gpui::transparent_black(),
+                                    Edges::all(px(1.5)),
+                                    accent,
+                                    BorderStyle::Solid,
+                                ));
+                                if !selected_layer_locked {
+                                    let right = left + rw;
+                                    let bottom = top + rh;
+                                    let mid_x = (left + right) * 0.5;
+                                    let mid_y = (top + bottom) * 0.5;
+                                    let hs = px(7.0);
+                                    let half = px(3.5);
+                                    for (hx, hy) in [
+                                        (left, top),
+                                        (mid_x, top),
+                                        (right, top),
+                                        (right, mid_y),
+                                        (right, bottom),
+                                        (mid_x, bottom),
+                                        (left, bottom),
+                                        (left, mid_y),
+                                    ] {
+                                        window.paint_quad(quad(
+                                            Bounds {
+                                                origin: point(hx - half, hy - half),
+                                                size: size(hs, hs),
+                                            },
+                                            px(1.0),
+                                            handle_fill,
+                                            Edges::all(px(1.5)),
+                                            accent,
+                                            BorderStyle::Solid,
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     });
                 },
@@ -495,6 +647,8 @@ mod tests {
             selection: None,
             text_cursor: None,
             editing_title: false,
+            selected_layer_bounds: None,
+            selected_layer_locked: false,
         }
     }
 
@@ -523,5 +677,67 @@ mod tests {
             Some((9, 4))
         );
         assert_eq!(layout.cell_clamped(point(px(0.0), px(0.0))), Some((0, 0)));
+    }
+
+    #[test]
+    fn ascii_layer_handles_hit_test_grid_lines_and_cursors() {
+        for zoom in [1.0f32, 2.0f32] {
+            let mut ascii = sample_ascii();
+            ascii.zoom = zoom;
+            let layout = AsciiArtboardLayout::from_view(
+                Bounds {
+                    origin: point(px(100.0), px(50.0)),
+                    size: size(px(112.0 * zoom), px(129.0 * zoom)),
+                },
+                &ascii,
+            );
+            let rect = ((2, 1), (6, 3));
+            let pts = layout.layer_handle_points(rect);
+            assert_eq!(pts.len(), 8);
+            for (handle, center) in pts {
+                assert_eq!(
+                    layout.hit_test_layer_handle(center, rect),
+                    Some(handle),
+                    "zoom={zoom} handle={handle:?}"
+                );
+            }
+            // Corner & edge handle centers map to exact grid boundary lines without off-by-one jump.
+            assert_eq!(layout.grid_line_clamped(pts[0].1), Some((2, 1))); // TopLeft
+            assert_eq!(layout.grid_line_clamped(pts[2].1), Some((7, 1))); // TopRight
+            assert_eq!(layout.grid_line_clamped(pts[4].1), Some((7, 4))); // BottomRight
+            assert_eq!(layout.grid_line_clamped(pts[6].1), Some((2, 4))); // BottomLeft
+            assert_eq!(layout.grid_line_clamped(point(px(0.0), px(0.0))), Some((0, 0)));
+            assert_eq!(
+                layout.grid_line_clamped(point(px(5000.0), px(5000.0))),
+                Some((10, 5))
+            );
+        }
+
+        assert_eq!(
+            AsciiLayerHandle::TopLeft.cursor(),
+            CursorStyle::ResizeUpLeftDownRight
+        );
+        assert_eq!(
+            AsciiLayerHandle::BottomRight.cursor(),
+            CursorStyle::ResizeUpLeftDownRight
+        );
+        assert_eq!(
+            AsciiLayerHandle::TopRight.cursor(),
+            CursorStyle::ResizeUpRightDownLeft
+        );
+        assert_eq!(
+            AsciiLayerHandle::BottomLeft.cursor(),
+            CursorStyle::ResizeUpRightDownLeft
+        );
+        assert_eq!(AsciiLayerHandle::Top.cursor(), CursorStyle::ResizeUpDown);
+        assert_eq!(AsciiLayerHandle::Bottom.cursor(), CursorStyle::ResizeUpDown);
+        assert_eq!(
+            AsciiLayerHandle::Left.cursor(),
+            CursorStyle::ResizeLeftRight
+        );
+        assert_eq!(
+            AsciiLayerHandle::Right.cursor(),
+            CursorStyle::ResizeLeftRight
+        );
     }
 }

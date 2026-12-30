@@ -469,7 +469,7 @@ impl StoryId {
                 "Bottom-right Floating Island ProcessManager pill & expandable task list"
             }
             StoryId::CanvasCards => {
-                "CanvasDocument (Code/Markdown), CanvasTodoList, CanvasScheduledTasks, CanvasCopyFiles, CanvasAsciiArtboard & CanvasComicGrid"
+                "CanvasDocument (Code/Markdown), CanvasTodoList, CanvasScheduledTasks, CanvasCopyFiles, CanvasAsciiArtboard, CanvasComicGrid & CanvasColorPalette"
             }
             StoryId::AssetsPanel => {
                 "Right-edge Object Info column with Assets / SVG / PNG / Emoji tabs and the reopen button"
@@ -586,7 +586,7 @@ impl StoryId {
                 "ProcessManager::new(items).expanded(b).phase(0.0..=1.0).on_toggle(cb).on_cancel(cb).on_dismiss(cb)"
             }
             StoryId::CanvasCards => {
-                "CanvasShape { document, todo, scheduled_tasks, copy_files, ascii_artboard, comic_grid, .. }"
+                "CanvasShape { document, todo, scheduled_tasks, copy_files, ascii_artboard, comic_grid, color_palette, .. }"
             }
             StoryId::AssetsPanel => {
                 "AssetsPanel::new(AssetsTab).object_rows(rows).items(entries).on_close(cb) | AssetsReopenButton::new()"

@@ -165,7 +165,7 @@ fn intersect_bounds(a: Bounds<Pixels>, b: Bounds<Pixels>) -> Option<Bounds<Pixel
 
 fn granularity_button_width_local(label: &str, small_font_size: f32) -> f32 {
     let chars = label.chars().count().max(3) as f32;
-    chars * small_font_size * 0.62 + 28.0
+    chars * small_font_size * 0.72 + 34.0
 }
 
 impl ScheduledTasksLayout {

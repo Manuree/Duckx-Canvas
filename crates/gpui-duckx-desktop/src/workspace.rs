@@ -195,6 +195,7 @@ pub struct CanvasWorkspace {
     on_save_as: Option<RcAction>,
     on_settings: Option<RcAction>,
     on_search: Option<RcAction>,
+    on_prompt_palette: Option<RcAction>,
     window_controls_leading: Option<AnyElement>,
     assets: Option<AnyElement>,
     on_open_assets: Option<RcAction>,
@@ -230,6 +231,7 @@ enum PageCommand {
     Open,
     Save,
     SaveAs,
+    PromptPalette,
     ResetZoom,
     SelectTool,
     ImageTool,
@@ -449,6 +451,7 @@ impl CanvasWorkspace {
             on_save_as: None,
             on_settings: None,
             on_search: None,
+            on_prompt_palette: None,
             window_controls_leading: None,
             assets: None,
             on_open_assets: None,
@@ -859,6 +862,11 @@ impl CanvasWorkspace {
     /// Search button in the sidebar tool dock (`Shift+A` object/share-code search).
     pub fn on_search(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_search = Some(std::rc::Rc::new(cb));
+        self
+    }
+
+    pub fn on_prompt_palette(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_prompt_palette = Some(std::rc::Rc::new(cb));
         self
     }
 
@@ -1344,6 +1352,7 @@ impl RenderOnce for CanvasWorkspace {
             let on_paste_in_place = self.on_paste_in_place.clone();
             let on_duplicate = self.on_duplicate.clone();
             let on_duplicate_with_wires = self.on_duplicate_with_wires.clone();
+            let on_prompt_palette = self.on_prompt_palette.clone();
             let on_key_down = self.on_key_down.clone();
             let dock_submenu_key = dock_submenu.clone();
             let workspace_focus = focus.clone();
@@ -1499,6 +1508,7 @@ impl RenderOnce for CanvasWorkspace {
                         PageCommand::Open => fire(&on_open, window, cx),
                         PageCommand::Save => fire(&on_save, window, cx),
                         PageCommand::SaveAs => fire(&on_save_as, window, cx),
+                        PageCommand::PromptPalette => fire(&on_prompt_palette, window, cx),
                         PageCommand::ResetZoom => fire(&on_zoom_reset, window, cx),
                     }
                 });
@@ -2340,6 +2350,7 @@ impl PageCommand {
                 | Self::Open
                 | Self::Save
                 | Self::SaveAs
+                | Self::PromptPalette
                 | Self::ResetZoom
         )
     }
@@ -2454,6 +2465,8 @@ fn page_command_for(key: &str, mods: gpui::Modifiers) -> Option<PageCommand> {
         } else {
             PageCommand::Duplicate
         })
+    } else if key.eq_ignore_ascii_case("p") && mods.shift && !mods.function {
+        Some(PageCommand::PromptPalette)
     } else if (key == "0" || key.eq_ignore_ascii_case("digit0")) && !mods.shift {
         Some(PageCommand::ResetZoom)
     } else {

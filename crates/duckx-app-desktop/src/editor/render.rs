@@ -10,7 +10,11 @@ impl Render for Editor {
         self.ensure_autosave_timer(window, cx);
         self.run_startup_file_check(window, cx);
         if window.focused(cx).is_none() {
-            if let Some(session) = &self.inline_edit.session {
+            if self.prompt_palette.is_open()
+                && let Some(handle) = self.prompt_palette.focus_handle(cx)
+            {
+                handle.focus(window, cx);
+            } else if let Some(session) = &self.inline_edit.session {
                 let handle = session.read(cx).focus_handle.clone();
                 handle.focus(window, cx);
             } else {
@@ -310,13 +314,14 @@ impl Render for Editor {
                 .and_then(EditTarget::copy_files_label_id),
             copy_files_scans: Some(&self.copy_files.widget_scans),
             ascii_edit_id,
-            ascii_pan_cursor: self.ascii.tool == AsciiEditTool::Pan,
+            ascii_pan_cursor: false,
             ascii_hover_cell: self.ascii.hover_cell,
             ascii_selection: self.ascii.selection,
             ascii_text_cursor: self
                 .ascii
                 .text_cursor
                 .map(|(id, col, row, _)| (id, (col, row))),
+            ascii_selected_layer_bounds: self.active_selected_ascii_layer_bounds(),
             code_scroll: Some(&self.inline_edit.code_scroll),
             markdown_scroll_line: Some(&self.inline_edit.markdown_scroll_line),
             markdown_scroll_offset: Some(&self.inline_edit.markdown_scroll_offset),
@@ -623,6 +628,21 @@ impl Render for Editor {
                                     return None;
                                 };
                                 let layout = ascii_artboard_layout_for(&this.session, id, &ascii)?;
+                                if this.ascii.tool == AsciiEditTool::Select
+                                    && let Some((oid, lid)) =
+                                        this.active_single_selected_ascii_layer_id()
+                                    && oid == id
+                                    && let Some(layer) = ascii.layer(lid)
+                                    && !layer.locked
+                                    && layer.is_resizable()
+                                    && let Some(rect) =
+                                        layer.clamped_rect(ascii.grid_width, ascii.grid_height)
+                                    && layout
+                                        .hit_test_layer_handle(pointer.position, rect)
+                                        .is_some()
+                                {
+                                    return None;
+                                }
                                 layout.cell_at(pointer.position).map(|cell| (id, cell))
                             });
                             if next != this.ascii.hover_cell {
@@ -658,6 +678,32 @@ impl Render for Editor {
                             }
                         } else if this.session.context().mode() == EditorMode::EditPath {
                             this.update_path_edit_hover(screen, window.modifiers().alt, cx);
+                        }
+                        if this.prompt_palette.is_picking() {
+                            let world = this
+                                .session
+                                .context()
+                                .viewport()
+                                .screen_to_world(screen);
+                            this.update_prompt_palette_pick_hover(
+                                pointer.hit.as_deref(),
+                                world,
+                                cx,
+                            );
+                            return;
+                        }
+                        if this.ai_nodes.is_picking() {
+                            let world = this
+                                .session
+                                .context()
+                                .viewport()
+                                .screen_to_world(screen);
+                            this.update_prompt_node_pick_hover(
+                                pointer.hit.as_deref(),
+                                world,
+                                cx,
+                            );
+                            return;
                         }
                         if this.inline_edit.target.is_none()
                             && this.session.context().mode() == EditorMode::Object
@@ -875,6 +921,14 @@ impl Render for Editor {
                     });
                 }
             })
+            .on_prompt_palette({
+                let view = cx.entity();
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.toggle_prompt_palette(window, cx);
+                    });
+                }
+            })
             .theme(theme.clone())
             .density(density);
         if let Some(bottom_left) = self.bottom_left_controls(&theme, density, cx) {
@@ -886,7 +940,7 @@ impl Render for Editor {
         if self.themes.topbar_recent_enabled {
             workspace = workspace.recent_files(self.chrome.topbar_recent_entries());
         }
-        let node_stage_layer = self.node_graph_stage_layer(&theme, density, cx);
+        let node_stage_layer = self.node_graph_stage_layer(&theme, density, window, cx);
         let mut extra_stage_overlay: Option<AnyElement> = None;
         if let Some(target) = self.inline_edit.target {
             let id = target.object_id();
@@ -1118,6 +1172,13 @@ impl Render for Editor {
         let link_badge_layer = self.link_badge_stage_layer(&theme, density, cx);
         let place_search =
             self.place_search_overlay(&theme, density, size(px(screen.x), px(screen.y)), cx);
+        let prompt_palette = self.prompt_palette_overlay(
+            &theme,
+            density,
+            size(px(screen.x), px(screen.y)),
+            window,
+            cx,
+        );
         self.sync_plugin_objects(window, cx);
         let flip_progress = self.flip_progress_overlay(&theme, density);
         let text_extract_progress = self.text_extract_progress_overlay(&theme, density);
@@ -1144,14 +1205,20 @@ impl Render for Editor {
         if let Some(guides) = self.snap_guide_layer(&theme) {
             stage_layers.push(guides);
         }
+        if let Some(pick_hl) = self.prompt_palette_pick_overlay(&theme) {
+            stage_layers.push(pick_hl);
+        }
+        if let Some(pick_hl) = self.prompt_node_pick_overlay(&theme, density, cx) {
+            stage_layers.push(pick_hl);
+        }
         if let Some(grad_handles) = self.gradient_handles_stage_layer(&theme) {
             stage_layers.push(grad_handles);
         }
+        if let Some(ascii_handles) = self.ascii_layer_handles_stage_layer(&theme, cx) {
+            stage_layers.push(ascii_handles);
+        }
         if let Some(extra) = extra_stage_overlay {
             stage_layers.push(extra);
-        }
-        if let Some(search) = place_search {
-            stage_layers.push(search);
         }
         if let Some(progress) = flip_progress {
             stage_layers.push(progress);
@@ -1165,7 +1232,7 @@ impl Render for Editor {
         if let Some(iso_bar) = self.group_isolation_bar_layer(&theme, density, cx) {
             stage_layers.push(iso_bar);
         }
-        if let Some(cursor_layer) = self.live_ai_cursor_layer(&theme, density) {
+        if let Some(cursor_layer) = self.live_ai_cursor_layer(&theme, density, window) {
             stage_layers.push(cursor_layer);
         }
         if let Some(presence_bar) = self.live_ai_presence_bar_layer(&theme, density, cx) {
@@ -1367,6 +1434,7 @@ impl Render for Editor {
         if let Some(dialog) = self.dialog_overlay(&theme, density, window, cx) {
             workspace = workspace.dialog(dialog);
         }
+        let mut has_modal_overlay = true;
         if let Some(file_op_modal) = self.file_op_overlay(&theme, density) {
             workspace = workspace.overlay(file_op_modal);
         } else if let Some(crop_modal) =
@@ -1434,7 +1502,7 @@ impl Render for Editor {
                             });
                         }
                     })
-                    .theme(theme)
+                    .theme(theme.clone())
                     .density(density),
             );
         } else if self.chrome.open_doc_modal_open {
@@ -1487,7 +1555,7 @@ impl Render for Editor {
                             });
                         }
                     })
-                    .theme(theme)
+                    .theme(theme.clone())
                     .density(density),
             );
         } else if let Some(frame_append_modal) =
@@ -1655,70 +1723,104 @@ impl Render for Editor {
                         }
                     })
                     .on_open_url(|url, _, cx| cx.open_url(url.as_ref()))
-                    .theme(theme)
+                    .theme(theme.clone())
                     .density(density),
             );
-        } else if let Some(translate_modal) = self.text_translate_modal_overlay(&theme, density, cx)
+        } else {
+            has_modal_overlay = false;
+        }
+        let mut top_overlays: Vec<AnyElement> = Vec::new();
+        if let Some(palette) = prompt_palette {
+            top_overlays.push(palette);
+        }
+        if !has_modal_overlay
+            && let Some(search) = place_search
         {
-            workspace = workspace.overlay(translate_modal);
+            top_overlays.push(search);
+        }
+        if let Some(translate_modal) = self.text_translate_modal_overlay(&theme, density, cx) {
+            top_overlays.push(translate_modal);
         } else if let Some(extract_modal) = self.text_extract_modal_overlay(&theme, density, cx) {
-            workspace = workspace.overlay(extract_modal);
+            top_overlays.push(extract_modal);
         } else if let Some(copy_files_modal) =
             self.copy_files_modal_overlay(window.viewport_size(), &theme, density, cx)
         {
-            workspace = workspace.overlay(copy_files_modal);
+            top_overlays.push(copy_files_modal);
         } else if let Some(recovery_modal) =
             crate::package_recovery_modal::package_recovery_modal_overlay(self, &theme, density, cx)
         {
-            workspace = workspace.overlay(recovery_modal);
+            top_overlays.push(recovery_modal);
         } else if let Some(quick_look) = self.quick_look_overlay(window, &theme, cx) {
-            workspace = workspace.overlay(quick_look);
+            top_overlays.push(quick_look);
         } else if let Some(svg_name_modal) =
             self.svg_name_modal_overlay(window, &theme, density, cx)
         {
-            workspace = workspace.overlay(svg_name_modal);
+            top_overlays.push(svg_name_modal);
         } else if let Some(svg_menu) = self.custom_svg.context_menu.clone() {
-            workspace = workspace.overlay(self.svg_library_context_menu(&svg_menu, &theme, density, cx));
+            top_overlays.push(
+                self.svg_library_context_menu(&svg_menu, &theme, density, cx)
+                    .into_any_element(),
+            );
         } else if let Some(palette_name_modal) =
             self.palette_name_modal_overlay(window, &theme, density, cx)
         {
-            workspace = workspace.overlay(palette_name_modal);
+            top_overlays.push(palette_name_modal);
         } else if let Some(palette_menu) = self.palette_library.context_menu.clone() {
-            workspace =
-                workspace.overlay(self.palette_library_context_menu(&palette_menu, &theme, density, cx));
+            top_overlays.push(self.palette_library_context_menu(&palette_menu, &theme, density, cx));
         } else if let Some(menu) = &self.menu {
-            workspace = workspace.overlay(self.context_menu(menu, &theme, density, cx));
+            top_overlays.push(self.context_menu(menu, &theme, density, cx).into_any_element());
         } else if let Some(param_menu) = &self.nodes.param_context_menu {
-            workspace =
-                workspace.overlay(self.node_param_context_menu(param_menu, &theme, density, cx));
+            top_overlays.push(
+                self.node_param_context_menu(param_menu, &theme, density, cx)
+                    .into_any_element(),
+            );
         } else if let Some(preset_menu) = &self.styles.preset_context_menu {
-            workspace =
-                workspace.overlay(self.style_preset_delete_menu(preset_menu, &theme, density, cx));
-        } else if let Some(picker_modal) =
-            self.ascii_char_picker_overlay(window.viewport_size(), &theme, density, cx)
+            top_overlays.push(
+                self.style_preset_delete_menu(preset_menu, &theme, density, cx)
+                    .into_any_element(),
+            );
+        } else if let Some(img_modal) =
+            self.ascii_image_modal_overlay(window.viewport_size(), &theme, density, cx)
         {
-            workspace = workspace.overlay(picker_modal);
+            top_overlays.push(img_modal);
+        } else if let Some(stamps_modal) =
+            self.ascii_stamps_modal_overlay(window.viewport_size(), &theme, density, cx)
+        {
+            top_overlays.push(stamps_modal);
         } else if let Some(layer_modal) =
             self.path_layer_overlay(window.viewport_size(), &theme, density, cx)
         {
-            workspace = workspace.overlay(layer_modal);
+            top_overlays.push(layer_modal);
         } else if let Some(group_layers_modal) =
             self.group_layers_overlay(window.viewport_size(), &theme, density, cx)
         {
-            workspace = workspace.overlay(group_layers_modal);
+            top_overlays.push(group_layers_modal);
         } else if let Some(group_interface_modal) =
             self.node_group_editor_overlay(window.viewport_size(), &theme, density, cx)
         {
-            workspace = workspace.overlay(group_interface_modal);
+            top_overlays.push(group_interface_modal);
+        }
+        if let Some(layers_modal) =
+            self.ascii_layers_modal_overlay(window.viewport_size(), &theme, density, cx)
+        {
+            top_overlays.push(layers_modal);
         }
         for plugin_overlay in self.plugin_ui_overlays(cx) {
-            workspace = workspace.overlay(
+            top_overlays.push(
                 div()
                     .absolute()
                     .top(px(64.0))
                     .right(px(16.0))
-                    .child(plugin_overlay),
+                    .child(plugin_overlay)
+                    .into_any_element(),
             );
+        }
+        if top_overlays.len() == 1 {
+            workspace = workspace.overlay(top_overlays.pop().unwrap());
+        } else if !top_overlays.is_empty()
+            && let Some(layer) = stack_stage_layers(top_overlays)
+        {
+            workspace = workspace.overlay(layer);
         }
         div()
             .size_full()

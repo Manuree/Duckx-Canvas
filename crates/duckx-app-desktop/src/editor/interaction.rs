@@ -11,6 +11,37 @@ impl Editor {
     ) {
         let screen = Vec2::new(pointer.position.x.as_f32(), pointer.position.y.as_f32());
         self.last_cursor_screen = Some(screen);
+        if self.prompt_palette.is_picking() {
+            if pointer.button == PointerButton::Secondary {
+                self.cancel_prompt_palette_pick(window, cx);
+                return;
+            }
+            if pointer.button == PointerButton::Primary {
+                self.complete_prompt_palette_pick(
+                    pointer.hit.as_deref(),
+                    screen,
+                    pointer.shift || window.modifiers().shift,
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
+        if self.ai_nodes.is_picking() {
+            if pointer.button == PointerButton::Secondary {
+                self.cancel_prompt_node_pick(cx);
+                return;
+            }
+            if pointer.button == PointerButton::Primary {
+                self.complete_prompt_node_pick(
+                    pointer.hit.as_deref(),
+                    screen,
+                    pointer.shift || window.modifiers().shift,
+                    cx,
+                );
+                return;
+            }
+        }
         if self.place_search.is_open() {
             self.close_place_search(window, cx);
             return;
@@ -540,6 +571,18 @@ impl Editor {
             self.close_text_extract_modal(cx);
             return;
         }
+        if self.prompt_palette.is_picking() {
+            self.cancel_prompt_palette_pick(window, cx);
+            return;
+        }
+        if self.ai_nodes.attach_popover.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.ai_nodes.is_picking() {
+            self.cancel_prompt_node_pick(cx);
+            return;
+        }
         if self.place_search.is_open() {
             self.close_place_search(window, cx);
             return;
@@ -697,13 +740,33 @@ impl Editor {
             cx.notify();
             return;
         }
-        if self.ascii.style_popover_open {
-            self.ascii.style_popover_open = false;
+        if self.ascii.image_modal.is_some() {
+            self.ascii.image_modal = None;
             cx.notify();
             return;
         }
-        if self.ascii.char_picker_open {
-            self.ascii.char_picker_open = false;
+        if self.ascii.stamps_modal_open {
+            self.ascii.stamps_modal_open = false;
+            cx.notify();
+            return;
+        }
+        if self.ascii.fill_popover_open
+            || self.ascii.stroke_popover_open
+            || self.ascii.text_popover_open
+            || self.ascii.transform_popover_open
+            || self.ascii.export_popover_open
+        {
+            self.ascii.fill_popover_open = false;
+            self.ascii.stroke_popover_open = false;
+            self.ascii.text_popover_open = false;
+            self.ascii.transform_popover_open = false;
+            self.ascii.export_popover_open = false;
+            cx.notify();
+            return;
+        }
+        if self.session.context().mode() == EditorMode::EditAscii
+            && self.ascii.clear_selected_layers()
+        {
             cx.notify();
             return;
         }
@@ -771,7 +834,6 @@ impl Editor {
                 | Some(Drag::ScheduledScrollbar(_))
                 | Some(Drag::CopyFilesScroll(_))
                 | Some(Drag::AsciiEdit(_))
-                | Some(Drag::AsciiPan { .. })
                 | Some(Drag::ComicKnife(_))
         ) {
             if let Some(Drag::Point(drag)) = &self.drag
@@ -1279,14 +1341,6 @@ impl Editor {
                     return;
                 }
             }
-            Some(Drag::AsciiPan { last_screen }) => {
-                let delta = Vec2::new(screen.x - last_screen.x, screen.y - last_screen.y);
-                *last_screen = screen;
-                self.session
-                    .context_mut()
-                    .viewport_mut()
-                    .pan_by_screen(delta);
-            }
             Some(Drag::AsciiEdit(_)) => {
                 self.update_ascii_edit_drag(screen);
             }
@@ -1460,7 +1514,6 @@ impl Editor {
             }
             Some(Drag::ScheduledScrollbar(_)) => {}
             Some(Drag::CopyFilesScroll(_)) => {}
-            Some(Drag::AsciiPan { .. }) => {}
             Some(Drag::AsciiEdit(drag)) => self.finish_ascii_edit_drag(drag),
             Some(Drag::ComicKnife(mut drag)) => {
                 self.update_comic_knife_drag(&mut drag, at, keys);

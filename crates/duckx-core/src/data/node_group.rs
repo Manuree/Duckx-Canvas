@@ -837,6 +837,21 @@ fn configure_port_from_member(
         NodeParams::Threshold { threshold } if socket == SocketKey::THRESHOLD => {
             set_num(port, *threshold, 0.0, 255.0, 1.0, 0, "", true, false);
         }
+        NodeParams::ImageToAscii(opts) => match socket {
+            s if s == SocketKey::WIDTH => {
+                set_num(port, opts.width as f32, 4.0, 200.0, 1.0, 0, "cols", true, true)
+            }
+            s if s == SocketKey::BRIGHTNESS => {
+                set_num(port, opts.brightness, -1.0, 1.0, 0.02, 2, "", true, false)
+            }
+            s if s == SocketKey::CONTRAST => {
+                set_num(port, opts.contrast, -1.0, 1.0, 0.02, 2, "", true, false)
+            }
+            s if s == SocketKey::THRESHOLD => {
+                set_num(port, opts.threshold, 0.0, 1.0, 0.02, 2, "", true, false)
+            }
+            _ => {}
+        },
         NodeParams::ChromaKey {
             similarity,
             smoothness,
@@ -1328,6 +1343,193 @@ fn configure_port_from_member(
                 } else {
                     port.default_value = false_value.clone();
                 }
+            }
+            _ => {}
+        },
+        NodeParams::ToText {
+            data_type,
+            number,
+            bool_val,
+            vec2,
+            color,
+            decimals,
+            ..
+        } => match socket {
+            s if s == SocketKey::VALUE => match data_type {
+                crate::ToTextDataType::Number => {
+                    set_num(port, *number, -10_000.0, 10_000.0, 0.1, 2, "", false, false);
+                }
+                crate::ToTextDataType::Bool => port.default_value = GroupPortValue::Bool(*bool_val),
+                crate::ToTextDataType::Vec2 => port.default_value = GroupPortValue::Vec2(*vec2),
+                crate::ToTextDataType::Color => port.default_value = GroupPortValue::Color(*color),
+            },
+            s if s == SocketKey::DECIMALS => {
+                set_num(
+                    port,
+                    *decimals as f32,
+                    -1.0,
+                    crate::MAX_TEXT_DECIMALS as f32,
+                    1.0,
+                    0,
+                    "",
+                    false,
+                    false,
+                );
+            }
+            _ => {}
+        },
+        NodeParams::ParseText {
+            target,
+            text,
+            fallback_num,
+            fallback_bool,
+            fallback_color,
+        } => match socket {
+            s if s == SocketKey::TEXT => port.default_value = GroupPortValue::Text(text.clone()),
+            s if s == SocketKey::FALLBACK => match target {
+                crate::ParseTextTarget::Number => {
+                    set_num(
+                        port,
+                        *fallback_num,
+                        -10_000.0,
+                        10_000.0,
+                        0.1,
+                        2,
+                        "",
+                        false,
+                        false,
+                    );
+                }
+                crate::ParseTextTarget::Bool => {
+                    port.default_value = GroupPortValue::Bool(*fallback_bool);
+                }
+                crate::ParseTextTarget::Color => {
+                    port.default_value = GroupPortValue::Color(*fallback_color);
+                }
+            },
+            _ => {}
+        },
+        NodeParams::JoinText { delimiter, .. } => {
+            if socket == SocketKey::DELIMITER {
+                port.default_value = GroupPortValue::Text(delimiter.clone());
+            }
+        }
+        NodeParams::TextTemplate {
+            template,
+            slot_defaults,
+            ..
+        } => {
+            if socket == SocketKey::TEMPLATE {
+                port.default_value = GroupPortValue::Text(template.clone());
+            } else if let Some(idx) = socket.template_slot_index() {
+                port.default_value =
+                    GroupPortValue::Text(slot_defaults.get(idx).cloned().unwrap_or_default());
+            }
+        }
+        NodeParams::ReplaceText {
+            text,
+            find,
+            replace,
+            ..
+        } => match socket {
+            s if s == SocketKey::TEXT => port.default_value = GroupPortValue::Text(text.clone()),
+            s if s == SocketKey::FIND => port.default_value = GroupPortValue::Text(find.clone()),
+            s if s == SocketKey::REPLACE => {
+                port.default_value = GroupPortValue::Text(replace.clone());
+            }
+            _ => {}
+        },
+        NodeParams::TextTransform { text, width, .. } => match socket {
+            s if s == SocketKey::TEXT => port.default_value = GroupPortValue::Text(text.clone()),
+            s if s == SocketKey::WIDTH => {
+                set_num(
+                    port,
+                    *width as f32,
+                    1.0,
+                    crate::MAX_TEXT_WRAP_WIDTH as f32,
+                    1.0,
+                    0,
+                    "",
+                    false,
+                    false,
+                );
+            }
+            _ => {}
+        },
+        NodeParams::SliceSplitText {
+            text,
+            start,
+            length,
+            delimiter,
+            index,
+            pattern,
+            ..
+        } => match socket {
+            s if s == SocketKey::TEXT => port.default_value = GroupPortValue::Text(text.clone()),
+            s if s == SocketKey::START => {
+                set_num(port, *start as f32, -10_000.0, 10_000.0, 1.0, 0, "", false, false);
+            }
+            s if s == SocketKey::LENGTH => {
+                set_num(port, *length as f32, -1.0, 10_000.0, 1.0, 0, "", false, false);
+            }
+            s if s == SocketKey::DELIMITER => {
+                port.default_value = GroupPortValue::Text(delimiter.clone());
+            }
+            s if s == SocketKey::INDEX => {
+                set_num(port, *index as f32, -10_000.0, 10_000.0, 1.0, 0, "", false, false);
+            }
+            s if s == SocketKey::PATTERN => {
+                port.default_value = GroupPortValue::Text(pattern.clone());
+            }
+            _ => {}
+        },
+        NodeParams::TextInfo { text } => {
+            if socket == SocketKey::TEXT {
+                port.default_value = GroupPortValue::Text(text.clone());
+            }
+        }
+        NodeParams::TextMatch { text, pattern, .. } => match socket {
+            s if s == SocketKey::TEXT => port.default_value = GroupPortValue::Text(text.clone()),
+            s if s == SocketKey::PATTERN => {
+                port.default_value = GroupPortValue::Text(pattern.clone());
+            }
+            _ => {}
+        },
+        NodeParams::TextToImage(params) => match socket {
+            s if s == SocketKey::TEXT => {
+                port.default_value = GroupPortValue::Text(params.text.clone());
+            }
+            s if s == SocketKey::COLOR => {
+                port.default_value = GroupPortValue::Color(params.color);
+            }
+            s if s == SocketKey::BACKGROUND => {
+                port.default_value = GroupPortValue::Color(params.bg_color);
+            }
+            s if s == SocketKey::SIZE => {
+                set_num(
+                    port,
+                    params.font_size,
+                    crate::MIN_TEXT_IMAGE_SIZE,
+                    crate::MAX_TEXT_IMAGE_SIZE,
+                    1.0,
+                    1,
+                    "px",
+                    false,
+                    false,
+                );
+            }
+            s if s == SocketKey::WIDTH => {
+                set_num(
+                    port,
+                    params.width as f32,
+                    crate::MIN_TEXT_IMAGE_DIM as f32,
+                    crate::MAX_TEXT_IMAGE_DIM as f32,
+                    1.0,
+                    0,
+                    "px",
+                    false,
+                    false,
+                );
             }
             _ => {}
         },

@@ -18,7 +18,7 @@ workspace crates that are part of the app under Apache-2.0; they are left out of
 
 | Asset | Version | License | Source |
 |-------|---------|---------|--------|
-| Tabler Icons | 3.52.0 | `MIT` | [tabler/tabler-icons](https://github.com/tabler/tabler-icons) |
+| Tabler Icons | 3.64.0 | `MIT` | [tabler/tabler-icons](https://github.com/tabler/tabler-icons) |
 
 ## Overview of licenses
 
@@ -6874,7 +6874,7 @@ the following restrictions:
 ### MIT License (`MIT`) — Tabler Icons
 
 Used by:
-- Tabler Icons 3.52.0 ([https://github.com/tabler/tabler-icons](https://github.com/tabler/tabler-icons))
+- Tabler Icons 3.64.0 ([https://github.com/tabler/tabler-icons](https://github.com/tabler/tabler-icons))
 
 ```text
 MIT License

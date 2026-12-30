@@ -44,6 +44,18 @@ const COMPARE_SEARCH_TEXT: &str =
     "compare, less than, greater than, equal, not equal, epsilon, number, vector, color, text, bool";
 const IF_ELSE_SEARCH_TEXT: &str =
     "if, else, switch, branch, condition, ternary, select, route, true, false";
+const TEXT_NODE_SEARCH_TEXT: &str = "text, string, literal, constant, value, input";
+const TO_TEXT_SEARCH_TEXT: &str = "format, number, bool, vector, color, hex, rgb, rgba, pad, decimals, to string";
+const PARSE_TEXT_SEARCH_TEXT: &str = "parse, number, bool, color, hex, rgb, rgba, string to number, valid";
+const JOIN_TEXT_SEARCH_TEXT: &str = "join, concat, combine, merge, delimiter, separator, string";
+const TEXT_TEMPLATE_SEARCH_TEXT: &str = "template, format, interpolate, placeholder, braces, prompt, filename";
+const REPLACE_TEXT_SEARCH_TEXT: &str = "replace, find, substitute, regex, case sensitive, string";
+const TEXT_TRANSFORM_SEARCH_TEXT: &str = "uppercase, lowercase, title, sentence, swap, camelcase, snakecase, kebabcase, trim, collapse, single line, blank lines, reverse, sort, unique, wrap, slugify, markdown, strip";
+const SLICE_SPLIT_TEXT_SEARCH_TEXT: &str = "slice, substring, split, pick, index, line, regex, extract, group, delimiter";
+const TEXT_INFO_SEARCH_TEXT: &str = "length, count, chars, characters, words, lines, empty, stats";
+const TEXT_MATCH_SEARCH_TEXT: &str = "match, contains, starts with, ends with, equals, regex, is empty, check, condition";
+const TEXT_TO_IMAGE_SEARCH_TEXT: &str = "render text, watermark, caption, badge, typography, label, raster, image";
+const IMAGE_TO_TEXT_SEARCH_TEXT: &str = "ocr, extract text, scan, read image, openthai, ppocr, vision";
 const REROUTE_SEARCH_TEXT: &str =
     "reroute, hub, junction, relay, dot, pass, wire, split, merge, route, switch";
 
@@ -314,6 +326,30 @@ fn placeable_node_item(kind: NodeKind) -> DropdownItem {
         option = option.description(COMPARE_SEARCH_TEXT);
     } else if kind == NodeKind::IfElse {
         option = option.description(IF_ELSE_SEARCH_TEXT);
+    } else if kind == NodeKind::Text {
+        option = option.description(TEXT_NODE_SEARCH_TEXT);
+    } else if kind == NodeKind::ToText {
+        option = option.description(TO_TEXT_SEARCH_TEXT);
+    } else if kind == NodeKind::ParseText {
+        option = option.description(PARSE_TEXT_SEARCH_TEXT);
+    } else if kind == NodeKind::JoinText {
+        option = option.description(JOIN_TEXT_SEARCH_TEXT);
+    } else if kind == NodeKind::TextTemplate {
+        option = option.description(TEXT_TEMPLATE_SEARCH_TEXT);
+    } else if kind == NodeKind::ReplaceText {
+        option = option.description(REPLACE_TEXT_SEARCH_TEXT);
+    } else if kind == NodeKind::TextTransform {
+        option = option.description(TEXT_TRANSFORM_SEARCH_TEXT);
+    } else if kind == NodeKind::SliceSplitText {
+        option = option.description(SLICE_SPLIT_TEXT_SEARCH_TEXT);
+    } else if kind == NodeKind::TextInfo {
+        option = option.description(TEXT_INFO_SEARCH_TEXT);
+    } else if kind == NodeKind::TextMatch {
+        option = option.description(TEXT_MATCH_SEARCH_TEXT);
+    } else if kind == NodeKind::TextToImage {
+        option = option.description(TEXT_TO_IMAGE_SEARCH_TEXT);
+    } else if kind == NodeKind::ImageToText {
+        option = option.description(IMAGE_TO_TEXT_SEARCH_TEXT);
     } else if kind == NodeKind::Reroute {
         option = option.description(REROUTE_SEARCH_TEXT);
     }
@@ -413,6 +449,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.ai_nodes.any_prompt_input_focused(window, cx) {
+            return false;
+        }
         if is_place_search_shortcut(ev.keystroke.key.as_str(), ev.keystroke.modifiers)
             && (self.place_search_allowed() || self.place_search.is_open())
         {
@@ -544,7 +583,7 @@ impl Editor {
             return;
         }
         self.menu = None;
-        self.nodes.place_picker = None;
+        self.close_transient_popovers();
         self.place_search.open();
         cx.notify();
     }

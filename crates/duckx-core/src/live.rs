@@ -66,6 +66,15 @@ impl LiveInstanceInfo {
         if self.instance_id == t || self.addr == t || self.pid.to_string() == t {
             return true;
         }
+        if !self.title.is_empty() {
+            let t_stem = t
+                .strip_suffix(".duckx")
+                .or_else(|| t.strip_suffix(".DUCKX"))
+                .unwrap_or(t);
+            if name_eq(&self.title, t) || name_eq(&self.title, t_stem) {
+                return true;
+            }
+        }
         if let Some(fp) = &self.file_path {
             if paths_match(Path::new(fp), Path::new(t)) {
                 return true;
@@ -336,6 +345,8 @@ pub enum LiveRequest {
         #[serde(default)]
         in_rect: Option<[f32; 4]>,
         #[serde(default)]
+        in_viewport: bool,
+        #[serde(default)]
         full: bool,
         #[serde(default)]
         sockets: bool,
@@ -450,12 +461,135 @@ pub struct LiveContextSnapshot {
     pub dirty: bool,
     #[serde(default)]
     pub object_count: usize,
+    #[serde(default)]
+    pub visible_object_count: usize,
     pub tool: String,
     pub mode: String,
     pub viewport: LiveViewportSnapshot,
     pub selection: Vec<LiveSelectionItem>,
     pub playback_pending: usize,
     pub following_ai: bool,
+}
+
+/// Returns a JSON snapshot of the active viewport geometry and visible objects
+/// in back-to-front stack order (for CLI, MCP, Live Bridge, and AI tool calling).
+pub fn inspect_viewport_json(
+    doc: &crate::data::Document,
+    viewport: &crate::context::Viewport,
+    include_objects: bool,
+) -> Value {
+    let wb = viewport.world_bounds();
+    let center = viewport.pan();
+    let screen = viewport.screen_size();
+    let zoom = viewport.zoom();
+
+    let mut visible_count = 0usize;
+    let mut fully_inside_count = 0usize;
+    let mut objects = Vec::new();
+
+    for id in doc.stack_order() {
+        let Some(b) = doc.world_aabb(id) else {
+            continue;
+        };
+        if !b.intersects(wb) {
+            continue;
+        }
+        visible_count += 1;
+        let fully_inside =
+            b.min.x >= wb.min.x && b.min.y >= wb.min.y && b.max.x <= wb.max.x && b.max.y <= wb.max.y;
+        if fully_inside {
+            fully_inside_count += 1;
+        }
+        if include_objects && let Some(obj) = doc.object(id) {
+            let kind = doc
+                .object_payload_ref(id)
+                .map(crate::schema::payload_kind)
+                .unwrap_or("unknown");
+            objects.push(serde_json::json!({
+                "key": obj.key(),
+                "name": obj.name(),
+                "kind": kind,
+                "bounds": [b.min.x, b.min.y, b.max.x, b.max.y],
+                "fully_inside": fully_inside,
+            }));
+        }
+    }
+
+    let mut out = serde_json::json!({
+        "center": [center.x, center.y],
+        "zoom": zoom,
+        "screen_size": [screen.x, screen.y],
+        "world_bounds": [wb.min.x, wb.min.y, wb.max.x, wb.max.y],
+        "world_rect": [wb.min.x, wb.min.y, wb.width(), wb.height()],
+        "total_objects": doc.object_count(),
+        "visible_count": visible_count,
+        "fully_inside_count": fully_inside_count,
+        "partially_visible_count": visible_count.saturating_sub(fully_inside_count),
+    });
+    if include_objects {
+        out["objects"] = Value::Array(objects);
+    }
+    out
+}
+
+/// Formats a compact plain-text viewport summary and visible object listing.
+pub fn format_viewport_text(
+    doc: &crate::data::Document,
+    viewport: &crate::context::Viewport,
+) -> String {
+    let wb = viewport.world_bounds();
+    let center = viewport.pan();
+    let screen = viewport.screen_size();
+    let zoom = viewport.zoom();
+    let total = doc.object_count();
+
+    let mut lines = Vec::new();
+    let mut visible_count = 0usize;
+    let mut obj_lines = Vec::new();
+    for id in doc.stack_order() {
+        let Some(b) = doc.world_aabb(id) else {
+            continue;
+        };
+        if !b.intersects(wb) {
+            continue;
+        }
+        visible_count += 1;
+        let fully_inside =
+            b.min.x >= wb.min.x && b.min.y >= wb.min.y && b.max.x <= wb.max.x && b.max.y <= wb.max.y;
+        let tag = if fully_inside { "in" } else { "partial" };
+        if let Some(obj) = doc.object(id) {
+            let kind = doc
+                .object_payload_ref(id)
+                .map(crate::schema::payload_kind)
+                .unwrap_or("unknown");
+            obj_lines.push(format!(
+                "  [{tag}] {} \"{}\" ({kind}) [{:.0},{:.0}]..[{:.0},{:.0}]",
+                obj.key(),
+                obj.name(),
+                b.min.x,
+                b.min.y,
+                b.max.x,
+                b.max.y
+            ));
+        }
+    }
+
+    lines.push(format!(
+        "viewport: bounds=[{:.0},{:.0}]..[{:.0},{:.0}] center=[{:.0},{:.0}] size={:.0}x{:.0} zoom={:.2} screen={:.0}x{:.0} visible={visible_count}/{total}",
+        wb.min.x,
+        wb.min.y,
+        wb.max.x,
+        wb.max.y,
+        center.x,
+        center.y,
+        wb.width(),
+        wb.height(),
+        zoom,
+        screen.x,
+        screen.y,
+    ));
+    lines.extend(obj_lines);
+    lines.join("\n")
 }
 
 /// A single derived cursor choreography step generated client-side from a command batch.
@@ -929,5 +1063,78 @@ mod tests {
             LiveRequest::RenderNode { max_edge, .. } => assert_eq!(max_edge, None),
             _ => panic!("expected RenderNode"),
         }
+    }
+
+    #[test]
+    fn inspect_viewport_json_counts_inside_partial_and_outside_objects() {
+        let mut doc = Document::new();
+        // Viewport centered at (100, 50), screen 400x200, zoom 1.0 -> [-100, -50]..[300, 150]
+        let mut vp = crate::context::Viewport::new(Vec2::new(400.0, 200.0));
+        vp.set_pan(Vec2::new(100.0, 50.0));
+
+        // Fully inside
+        doc.add_path(
+            "Inside",
+            crate::data::VectorPath::rectangle(40.0, 40.0, 0.0),
+            crate::math::Transform2D {
+                translation: Vec2::new(80.0, 30.0),
+                ..crate::math::Transform2D::IDENTITY
+            },
+            None,
+        )
+        .unwrap();
+        // Partially intersecting right edge
+        doc.add_path(
+            "Partial",
+            crate::data::VectorPath::rectangle(100.0, 40.0, 0.0),
+            crate::math::Transform2D {
+                translation: Vec2::new(260.0, 30.0),
+                ..crate::math::Transform2D::IDENTITY
+            },
+            None,
+        )
+        .unwrap();
+        // Outside viewport
+        doc.add_path(
+            "Outside",
+            crate::data::VectorPath::rectangle(40.0, 40.0, 0.0),
+            crate::math::Transform2D {
+                translation: Vec2::new(900.0, 900.0),
+                ..crate::math::Transform2D::IDENTITY
+            },
+            None,
+        )
+        .unwrap();
+
+        let report = inspect_viewport_json(&doc, &vp, true);
+        assert_eq!(report["center"], serde_json::json!([100.0, 50.0]));
+        assert_eq!(report["world_rect"], serde_json::json!([-100.0, -50.0, 400.0, 200.0]));
+        assert_eq!(report["total_objects"], 3);
+        assert_eq!(report["visible_count"], 2);
+        assert_eq!(report["fully_inside_count"], 1);
+        assert_eq!(report["partially_visible_count"], 1);
+        assert_eq!(report["objects"].as_array().unwrap().len(), 2);
+
+        let text = format_viewport_text(&doc, &vp);
+        assert!(text.contains("visible=2/3"), "{text}");
+        assert!(text.contains("[in]"), "{text}");
+        assert!(text.contains("[partial]"), "{text}");
+    }
+
+    #[test]
+    fn live_instance_matches_unsaved_title_with_duckx_extension() {
+        let info = LiveInstanceInfo {
+            version: LIVE_PROTOCOL_VERSION,
+            instance_id: "duckx-1-test".into(),
+            pid: 1,
+            addr: "127.0.0.1:12345".into(),
+            token: "tok".into(),
+            file_path: None,
+            title: "Untitled".into(),
+            started_at_ms: 0,
+        };
+        assert!(info.matches_target("Untitled"));
+        assert!(info.matches_target("Untitled.duckx"));
+        assert!(!info.matches_target("Other.duckx"));
     }
 }

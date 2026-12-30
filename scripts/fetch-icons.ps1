@@ -5,7 +5,7 @@
 # Usage:  powershell -ExecutionPolicy Bypass -File scripts/fetch-icons.ps1 [-Force]
 
 param(
-    [string]$Version = "3.52.0",
+    [string]$Version = "3.64.0",
     [switch]$Force
 )
 

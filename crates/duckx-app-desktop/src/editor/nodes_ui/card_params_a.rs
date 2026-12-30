@@ -817,7 +817,35 @@ impl Editor {
                 }
             }
             NodeParams::Output => {
-                let text = scalar_display(doc.eval_lightweight_output(obj_id, SocketKey::INPUT));
+                let text = match doc.eval_lightweight_output(obj_id, SocketKey::INPUT) {
+                    Some(duckx_core::ScalarValue::Text(s)) => {
+                        let flat = s.replace("\r\n", " ↵ ").replace(['\n', '\r'], " ↵ ");
+                        if flat.chars().count() > 160 {
+                            let mut out: String = flat.chars().take(160).collect();
+                            out.push('…');
+                            out
+                        } else if flat.is_empty() {
+                            "—".to_string()
+                        } else {
+                            flat
+                        }
+                    }
+                    Some(val) => scalar_display(Some(val)),
+                    None => doc
+                        .effective_input(obj_id, SocketKey::INPUT)
+                        .and_then(|(src, sock)| doc.eval_color_output(src, sock))
+                        .map(|c| {
+                            duckx_core::eval_to_text_color(
+                                [c.r, c.g, c.b, c.a],
+                                if c.a < 0.999 {
+                                    duckx_core::ToTextColorFormat::HexAlpha
+                                } else {
+                                    duckx_core::ToTextColorFormat::Hex
+                                },
+                            )
+                        })
+                        .unwrap_or_else(|| "—".to_string()),
+                };
                 card = card.child(NodeField::display("out", text).label("Value"));
             }
             NodeParams::ImageInput { source } => {

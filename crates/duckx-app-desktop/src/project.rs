@@ -164,6 +164,8 @@ pub struct DocumentViewState<'a> {
     pub ascii_hover_cell: Option<(ObjectId, (usize, usize))>,
     pub ascii_selection: Option<AsciiCellSelection>,
     pub ascii_text_cursor: Option<(ObjectId, (usize, usize))>,
+    /// Selected scene layer bounds `(object_id, ((sx, sy), (ex, ey)), locked)` inside EditAscii.
+    pub ascii_selected_layer_bounds: Option<(ObjectId, ((usize, usize), (usize, usize)), bool)>,
     pub code_scroll: Option<&'a HashMap<ObjectId, usize>>,
     pub markdown_scroll_line: Option<&'a HashMap<ObjectId, usize>>,
     pub markdown_scroll_offset: Option<&'a HashMap<ObjectId, f32>>,
@@ -218,6 +220,7 @@ impl Default for DocumentViewState<'_> {
             ascii_hover_cell: None,
             ascii_selection: None,
             ascii_text_cursor: None,
+            ascii_selected_layer_bounds: None,
             code_scroll: None,
             markdown_scroll_line: None,
             markdown_scroll_offset: None,
@@ -1118,6 +1121,14 @@ pub fn project_with_documents(
                 } else {
                     None
                 };
+                let (selected_layer_bounds, selected_layer_locked) = if edit_mode {
+                    docs.ascii_selected_layer_bounds
+                        .filter(|(oid, _, _)| *oid == id)
+                        .map(|(_, rect, locked)| (Some(rect), locked))
+                        .unwrap_or((None, false))
+                } else {
+                    (None, false)
+                };
                 let card = build_canvas_ascii_artboard(
                     ascii,
                     zoom,
@@ -1128,6 +1139,8 @@ pub fn project_with_documents(
                     selection,
                     text_cursor,
                     docs.editing_ascii_title == Some(id),
+                    selected_layer_bounds,
+                    selected_layer_locked,
                 );
                 (
                     Color::TRANSPARENT,
@@ -3051,6 +3064,8 @@ fn build_canvas_ascii_artboard(
     selection: Option<((usize, usize), (usize, usize))>,
     text_cursor: Option<(usize, usize)>,
     editing_title: bool,
+    selected_layer_bounds: Option<((usize, usize), (usize, usize))>,
+    selected_layer_locked: bool,
 ) -> CanvasAsciiArtboard {
     let (bg, header_bg, border, text_color, muted_color, grid_color) = ascii_palette(ascii.theme);
     CanvasAsciiArtboard {
@@ -3079,6 +3094,8 @@ fn build_canvas_ascii_artboard(
         selection,
         text_cursor,
         editing_title,
+        selected_layer_bounds,
+        selected_layer_locked,
     }
 }
 
@@ -3090,8 +3107,9 @@ pub fn ascii_artboard_layout_for(
 ) -> Option<AsciiArtboardLayout> {
     let bounds = project_bounds(session, id)?;
     let zoom = session.context().viewport().zoom();
-    let view =
-        build_canvas_ascii_artboard(ascii, zoom, false, false, false, None, None, None, false);
+    let view = build_canvas_ascii_artboard(
+        ascii, zoom, false, false, false, None, None, None, false, None, false,
+    );
     Some(AsciiArtboardLayout::from_view(bounds, &view))
 }
 

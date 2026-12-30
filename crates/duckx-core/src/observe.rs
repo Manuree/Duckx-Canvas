@@ -599,8 +599,15 @@ pub fn format_live_context_text(ctx: &LiveContextSnapshot) -> String {
     let vp = &ctx.viewport;
     let mut lines = vec![
         format!(
-            "live {} {:?} epoch={} dirty={} objects={} tool={} mode={}",
-            ctx.instance_id, ctx.title, ctx.epoch, ctx.dirty, ctx.object_count, ctx.tool, ctx.mode
+            "live {} {:?} epoch={} dirty={} objects={} visible={} tool={} mode={}",
+            ctx.instance_id,
+            ctx.title,
+            ctx.epoch,
+            ctx.dirty,
+            ctx.object_count,
+            ctx.visible_object_count,
+            ctx.tool,
+            ctx.mode
         ),
         format!(
             "viewport: [{},{}]..[{},{}] center=[{},{}] zoom={:.2} screen={}x{}",
@@ -837,6 +844,7 @@ mod tests {
             epoch: 9,
             dirty: true,
             object_count: 1,
+            visible_object_count: 1,
             tool: "select".into(),
             mode: "Idle".into(),
             viewport: LiveViewportSnapshot {

@@ -190,6 +190,19 @@ pub enum RasterItemKind {
         text: Text,
         default_font_family: String,
     },
+    /// Pixel-exact monospace cell grid (e.g. `AsciiArtboard` wired into `TextToImage`).
+    AsciiGrid {
+        cells: Arc<Vec<char>>,
+        grid_width: usize,
+        grid_height: usize,
+        cell_width: f32,
+        cell_height: f32,
+        font_size: f32,
+        color: Rgba,
+        bg_color: Rgba,
+        padding: f32,
+        corner_radius: f32,
+    },
     Line(Line),
     /// World-space cubic connector. The item transform is ignored.
     Flow {
@@ -270,6 +283,18 @@ enum PreparedKind {
     Text {
         text: Text,
         default_font_family: String,
+    },
+    AsciiGrid {
+        cells: Arc<Vec<char>>,
+        grid_width: usize,
+        grid_height: usize,
+        cell_width: f32,
+        cell_height: f32,
+        font_size: f32,
+        color: Rgba,
+        bg_color: Rgba,
+        padding: f32,
+        corner_radius: f32,
     },
     Line(Line),
     Flow {
@@ -744,6 +769,34 @@ fn draw_prepared_items(
                     extra_fonts,
                 )?;
             }
+            PreparedKind::AsciiGrid {
+                cells,
+                grid_width,
+                grid_height,
+                cell_width,
+                cell_height,
+                font_size,
+                color,
+                bg_color,
+                padding,
+                corner_radius,
+            } => {
+                draw_ascii_grid(
+                    pixmap,
+                    ctx,
+                    cells,
+                    *grid_width,
+                    *grid_height,
+                    *cell_width,
+                    *cell_height,
+                    *font_size,
+                    *color,
+                    *bg_color,
+                    *padding,
+                    *corner_radius,
+                    extra_fonts,
+                )?;
+            }
             PreparedKind::Line(line) => {
                 draw_line(pixmap, ctx, item.transform, line);
             }
@@ -989,6 +1042,40 @@ fn prepare_item(item: &RasterItem) -> Result<(PreparedKind, Aabb), String> {
                 PreparedKind::Text {
                     text: text.clone(),
                     default_font_family: default_font_family.clone(),
+                },
+                bounds,
+            ))
+        }
+        RasterItemKind::AsciiGrid {
+            cells,
+            grid_width,
+            grid_height,
+            cell_width,
+            cell_height,
+            font_size,
+            color,
+            bg_color,
+            padding,
+            corner_radius,
+        } => {
+            let lw = (*grid_width).max(1) as f32 * (*cell_width).max(1.0) + (*padding).max(0.0) * 2.0;
+            let lh = (*grid_height).max(1) as f32 * (*cell_height).max(1.0) + (*padding).max(0.0) * 2.0;
+            let bounds = Aabb {
+                min: transform.translation,
+                max: Vec2::new(transform.translation.x + lw, transform.translation.y + lh),
+            };
+            Ok((
+                PreparedKind::AsciiGrid {
+                    cells: Arc::clone(cells),
+                    grid_width: *grid_width,
+                    grid_height: *grid_height,
+                    cell_width: *cell_width,
+                    cell_height: *cell_height,
+                    font_size: *font_size,
+                    color: *color,
+                    bg_color: *bg_color,
+                    padding: *padding,
+                    corner_radius: *corner_radius,
                 },
                 bounds,
             ))
@@ -2421,6 +2508,158 @@ fn draw_ink(pixmap: &mut Pixmap, ctx: RasterSpace, transform: Transform2D, draw:
         }
         pixmap.stroke_path(&path, &paint, &stroke, SkiaTransform::identity(), None);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ascii_grid(
+    pixmap: &mut Pixmap,
+    ctx: RasterSpace,
+    cells: &[char],
+    grid_width: usize,
+    grid_height: usize,
+    cell_width: f32,
+    cell_height: f32,
+    font_size: f32,
+    color: Rgba,
+    bg_color: Rgba,
+    padding: f32,
+    corner_radius: f32,
+    extra_fonts: &[RasterTextFont],
+) -> Result<(), String> {
+    let gw = grid_width.max(1);
+    let gh = grid_height.max(1);
+    let cw = cell_width.max(1.0);
+    let ch = cell_height.max(1.0);
+    let pad = padding.max(0.0);
+    let lw = gw as f32 * cw + pad * 2.0;
+    let lh = gh as f32 * ch + pad * 2.0;
+
+    if bg_color.a > 0.0 {
+        let bg_rect = VectorPath::rectangle(lw, lh, corner_radius.max(0.0));
+        let resolved = bg_rect.resolved_geometry(Vec2::new(1.0, 1.0));
+        if let Some(path) = build_skia_geometry(ctx, Transform2D::IDENTITY, &resolved, bg_rect.size())
+        {
+            let mut paint = Paint::default();
+            paint.set_color(
+                SkiaColor::from_rgba(
+                    bg_color.r.clamp(0.0, 1.0),
+                    bg_color.g.clamp(0.0, 1.0),
+                    bg_color.b.clamp(0.0, 1.0),
+                    bg_color.a.clamp(0.0, 1.0),
+                )
+                .unwrap_or(SkiaColor::TRANSPARENT),
+            );
+            paint.anti_alias = true;
+            pixmap.fill_path(&path, &paint, FillRule::Winding, SkiaTransform::identity(), None);
+        }
+    }
+
+    if color.a <= 0.0 || cells.is_empty() {
+        return Ok(());
+    }
+
+    let pix_w = pixmap.width();
+    let pix_h = pixmap.height();
+    let pix_data = pixmap.data_mut();
+    let sx = ctx.sx;
+    let sy = ctx.sy;
+    let scale = sx.min(sy).max(1e-3);
+    let scaled_font_size = (font_size.max(1.0) * scale).max(1.0);
+    let scaled_line_h = (ch.max(font_size.max(1.0)) * scale).max(1.0);
+    let base_color = rgba_to_u8(color);
+    let clip_x0 = 0i32;
+    let clip_y0 = 0i32;
+    let clip_x1 = pix_w as i32;
+    let clip_y1 = pix_h as i32;
+
+    struct CachedGlyph {
+        font_id: cosmic_text::fontdb::ID,
+        glyph_id: u16,
+        font_size: f32,
+        rel_x: f32,
+        rel_y: f32,
+        font_weight: cosmic_text::Weight,
+        flags: CacheKeyFlags,
+    }
+
+    with_text_engine(extra_fonts, |font_system, swash_cache| {
+        let mut cache: HashMap<char, Vec<CachedGlyph>> = HashMap::new();
+        for y in 0..gh {
+            let row_base = y * gw;
+            if row_base >= cells.len() {
+                break;
+            }
+            let cell_origin_y = (pad + y as f32 * ch) * sy;
+            for x in 0..gw {
+                let idx = row_base + x;
+                let Some(&c) = cells.get(idx) else {
+                    break;
+                };
+                if c == ' ' || c == '\0' {
+                    continue;
+                }
+                let glyphs = cache.entry(c).or_insert_with(|| {
+                    let mut buf = cosmic_text::Buffer::new(
+                        font_system,
+                        cosmic_text::Metrics::new(scaled_font_size, scaled_line_h),
+                    );
+                    buf.set_hinting(cosmic_text::Hinting::Disabled);
+                    buf.set_wrap(cosmic_text::Wrap::None);
+                    let mut s = [0u8; 4];
+                    let text_str = c.encode_utf8(&mut s);
+                    let attrs = cosmic_text::Attrs::new()
+                        .family(cosmic_text::Family::Name("CaskaydiaMono Nerd Font Mono"));
+                    buf.set_text(text_str, &attrs, cosmic_text::Shaping::Advanced, None);
+                    buf.shape_until_scroll(font_system, false);
+                    let mut out = Vec::new();
+                    for run in buf.layout_runs() {
+                        for glyph in run.glyphs {
+                            let mut flags = glyph.cache_key_flags;
+                            flags.insert(CacheKeyFlags::DISABLE_HINTING);
+                            let x_off = glyph.font_size * glyph.x_offset;
+                            let y_off = glyph.font_size * glyph.y_offset;
+                            out.push(CachedGlyph {
+                                font_id: glyph.font_id,
+                                glyph_id: glyph.glyph_id,
+                                font_size: glyph.font_size,
+                                rel_x: glyph.x + x_off,
+                                rel_y: run.line_y + glyph.y - y_off,
+                                font_weight: glyph.font_weight,
+                                flags,
+                            });
+                        }
+                    }
+                    out
+                });
+                let cell_origin_x = (pad + x as f32 * cw) * sx;
+                for g in glyphs.iter() {
+                    let (cache_key, px_x, px_y) = CacheKey::new(
+                        g.font_id,
+                        g.glyph_id,
+                        g.font_size,
+                        (cell_origin_x + g.rel_x, cell_origin_y + g.rel_y),
+                        g.font_weight,
+                        g.flags,
+                    );
+                    let Some(img) = swash_cache.get_image(font_system, cache_key) else {
+                        continue;
+                    };
+                    blend_swash_glyph(
+                        pix_data,
+                        pix_w,
+                        img,
+                        px_x + img.placement.left,
+                        px_y - img.placement.top,
+                        base_color,
+                        clip_x0,
+                        clip_y0,
+                        clip_x1,
+                        clip_y1,
+                    );
+                }
+            }
+        }
+    })
 }
 
 fn draw_text(

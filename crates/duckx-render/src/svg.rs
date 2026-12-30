@@ -241,6 +241,43 @@ pub fn svg_to_vector_in_world(
     svg_tree_to_vector(&tree, world_affine, tint)
 }
 
+/// Converts raw SVG bytes into a single compound [`VectorPath`] in local space
+/// with origin shifted to `(0, 0)`, preserving relative sub-path positions and
+/// carrying the first path's fill/stroke styling.
+pub fn svg_to_compound_vector_path(bytes: &[u8]) -> Result<VectorPath, String> {
+    let (w, h) = svg_intrinsic_size(bytes).unwrap_or((240.0, 240.0));
+    let imported = svg_to_vector(bytes, w, h, None)?;
+    let mut geoms = Vec::with_capacity(imported.items.len());
+    let mut carrier: Option<VectorPath> = None;
+    for (_, mut item_path, transform) in imported.items {
+        let tx = transform.translation.x;
+        let ty = transform.translation.y;
+        if tx != 0.0 || ty != 0.0 {
+            item_path.geometry =
+                item_path
+                    .geometry
+                    .transformed(Affine::translate((f64::from(tx), f64::from(ty))));
+        }
+        if carrier.is_none() {
+            carrier = Some(item_path.clone());
+        }
+        geoms.push(item_path.geometry);
+    }
+    let rule = carrier
+        .as_ref()
+        .map(|p| p.fill_rule())
+        .unwrap_or(FillRule::NonZero);
+    let geometry =
+        PathData::make_compound(geoms, rule).ok_or_else(|| "SVG path is empty".to_string())?;
+    let mut path = carrier.unwrap_or_else(|| VectorPath::from_geometry(geometry.clone()));
+    path.geometry = geometry;
+    path.shift_to_origin();
+    if !path.is_valid() {
+        return Err("SVG path is empty".to_string());
+    }
+    Ok(path)
+}
+
 fn svg_tree_to_vector(
     tree: &usvg::Tree,
     world_affine: Affine,

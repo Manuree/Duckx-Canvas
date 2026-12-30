@@ -20,7 +20,7 @@ bundles `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `THIRD_PARTY_LICENSES.md` into 
 
 | Work | License | Source | Shipped as | License text |
 |------|---------|--------|------------|--------------|
-| Tabler Icons `3.52.0` | MIT | [tabler/tabler-icons](https://github.com/tabler/tabler-icons) | Fetched at build time (`scripts/fetch-icons.ps1`, not committed); copied into the release zip as files under `assets/icons/tabler/` and loaded from disk at runtime | `assets/icons/tabler/LICENSE` (fetched) |
+| Tabler Icons `3.64.0` | MIT | [tabler/tabler-icons](https://github.com/tabler/tabler-icons) | Fetched at build time (`scripts/fetch-icons.ps1`, not committed); copied into the release zip as files under `assets/icons/tabler/` and loaded from disk at runtime | `assets/icons/tabler/LICENSE` (fetched) |
 | CaskaydiaMono Nerd Font Mono | SIL OFL 1.1 | [ryanoasis/nerd-fonts](https://github.com/ryanoasis/nerd-fonts) v3.4.0 (patched [Cascadia Code](https://github.com/microsoft/cascadia-code)) | Bundled monospace font (`assets/fonts/CaskaydiaMono/*.ttf`, code blocks & ASCII Artboard) | `assets/fonts/CaskaydiaMono/OFL.txt` |
 | Google Sans | SIL OFL 1.1 | [googlefonts/googlesans](https://github.com/googlefonts/googlesans) (Google Fonts) | Bundled UI font (`assets/fonts/Google_Sans/*.ttf`, includes Thai glyphs) | `assets/fonts/Google_Sans/OFL.txt` |
 | Catppuccin Mocha palette | MIT | [catppuccin/catppuccin](https://github.com/catppuccin/catppuccin) | Theme preset colors | MIT notice below |

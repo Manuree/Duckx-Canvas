@@ -637,17 +637,7 @@ impl Editor {
         let center_y = drag.current_screen.y - 4.0;
         let angle = drag.angle_rad;
         let radius = theme.frame.radius(FrameTier::Small);
-        let mut shadows = elevation_shadows(theme, Elevation::Floating);
-        if theme.panel_shadow_opacity > 0.0 {
-            let key_alpha = (theme.panel_shadow_opacity * 1.6).clamp(0.12, 0.35);
-            shadows.push(gpui::BoxShadow {
-                color: to_hsla(Color::BLACK.with_alpha(key_alpha)),
-                offset: point(px(0.0), px(3.0)),
-                blur_radius: px(8.0),
-                spread_radius: px(0.0),
-                inset: false,
-            });
-        }
+        let shadows = floating_drag_shadows(theme);
         let fill_color = to_hsla(ui_color(drag.color));
 
         let overlay = canvas(
@@ -679,6 +669,23 @@ impl Editor {
         .inset_0();
         Some(overlay.into_any_element())
     }
+}
+
+/// Shared floating drag-and-drop shadow stack used by the color palette preview
+/// swatch and the live bridge cursor/badge.
+pub(super) fn floating_drag_shadows(theme: &Theme) -> Vec<gpui::BoxShadow> {
+    let mut shadows = elevation_shadows(theme, Elevation::Floating);
+    if theme.panel_shadow_opacity > 0.0 {
+        let key_alpha = (theme.panel_shadow_opacity * 1.6).clamp(0.12, 0.35);
+        shadows.push(gpui::BoxShadow {
+            color: to_hsla(Color::BLACK.with_alpha(key_alpha)),
+            offset: point(px(0.0), px(3.0)),
+            blur_radius: px(8.0),
+            spread_radius: px(0.0),
+            inset: false,
+        });
+    }
+    shadows
 }
 
 fn rotated_rounded_rect_path(

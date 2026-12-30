@@ -65,6 +65,7 @@ pub struct AiProvidersProps {
     pub default_server: SharedString,
     pub server: SharedString,
     pub model: SharedString,
+    pub image_model: SharedString,
     pub available_models: Vec<SharedString>,
     pub api_key: SharedString,
     pub api_key_revealed: bool,
@@ -120,6 +121,13 @@ impl Default for AiProvidersProps {
                     is_local: false,
                     is_custom: false,
                 },
+                AiProviderOption {
+                    id: "builtin:gemini".into(),
+                    label: "Google Gemini".into(),
+                    description: Some("Google AI Studio (AIza…) & Vertex AI Express (AQ…)".into()),
+                    is_local: false,
+                    is_custom: false,
+                },
             ],
             protocols: vec![
                 AiProtocolOption {
@@ -138,6 +146,10 @@ impl Default for AiProvidersProps {
                     id: "openrouter".into(),
                     label: "OpenRouter".into(),
                 },
+                AiProtocolOption {
+                    id: "gemini".into(),
+                    label: "Google Gemini".into(),
+                },
             ],
             active_provider_id: "builtin:lmstudio".into(),
             active_protocol_id: "lmstudio".into(),
@@ -147,6 +159,7 @@ impl Default for AiProvidersProps {
             default_server: "http://127.0.0.1:1234/v1".into(),
             server: SharedString::default(),
             model: SharedString::default(),
+            image_model: SharedString::default(),
             available_models: Vec::new(),
             api_key: SharedString::default(),
             api_key_revealed: false,
@@ -189,6 +202,8 @@ pub enum AiProvidersEvent {
     ResetServer,
     ModelChanged(String),
     SelectModel(SharedString),
+    ImageModelChanged(String),
+    SelectImageModel(SharedString),
     ApiKeyChanged(String),
     ToggleApiKeyVisible,
     TestConnection,
@@ -682,6 +697,103 @@ impl RenderOnce for AiProvidersPanel {
             .child(model_dd);
 
         conn_card = conn_card.child(model_header).child(model_row);
+
+        // Image / Media Model (optional override)
+        let image_model_header = Row::new()
+            .fill()
+            .justify_between()
+            .gap_small()
+            .theme(theme.clone())
+            .density(density)
+            .child(
+                Text::new("Image / Media Model (Optional)")
+                    .sm()
+                    .medium()
+                    .secondary()
+                    .theme(theme.clone()),
+            );
+
+        let mut image_model_input =
+            TextInput::new("set-ai-image-model", props.image_model.clone())
+                .icon("photo")
+                .mono(true)
+                .placeholder("Auto / same as Model (e.g. gemini-2.5-flash-image)")
+                .clearable(true)
+                .theme(theme.clone())
+                .density(density);
+        if let Some(ref cb) = on_event {
+            let f = cb.clone();
+            image_model_input = image_model_input
+                .on_change(move |v, w, cx| f(AiProvidersEvent::ImageModelChanged(v), w, cx));
+        }
+
+        let is_img_model = |m: &str| {
+            let lower = m.to_ascii_lowercase();
+            [
+                "image",
+                "imagen",
+                "nano-banana",
+                "dall-e",
+                "gpt-image",
+                "flux",
+                "sdxl",
+                "stable-diffusion",
+                "recraft",
+                "ideogram",
+                "seedream",
+                "qwen-image",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        };
+        let mut prioritized_img_models: Vec<&SharedString> = props
+            .available_models
+            .iter()
+            .filter(|m| is_img_model(m.as_ref()))
+            .collect();
+        prioritized_img_models.extend(
+            props
+                .available_models
+                .iter()
+                .filter(|m| !is_img_model(m.as_ref())),
+        );
+        let mut image_model_options = Vec::with_capacity(prioritized_img_models.len() + 1);
+        image_model_options.push(DropdownOption::new("", "Auto (same as main)"));
+        for m in prioritized_img_models {
+            image_model_options.push(DropdownOption::new(m.clone(), m.clone()));
+        }
+        let selected_img_in_list = if props.image_model.trim().is_empty() {
+            Some(SharedString::from(""))
+        } else {
+            props
+                .available_models
+                .iter()
+                .find(|m| m.as_ref() == props.image_model.as_ref())
+                .cloned()
+        };
+        let mut image_model_dd =
+            Dropdown::new("set-ai-image-model-pick", image_model_options, selected_img_in_list)
+                .placeholder("Auto (same as main)")
+                .empty_text("Click Test & Fetch to load models")
+                .width(px(200.0))
+                .theme(theme.clone())
+                .density(density);
+        if let Some(ref cb) = on_event {
+            let f = cb.clone();
+            image_model_dd = image_model_dd
+                .on_select(move |v, w, cx| f(AiProvidersEvent::SelectImageModel(v), w, cx));
+        }
+
+        let image_model_row = Row::new()
+            .fill()
+            .wrap()
+            .gap_small()
+            .theme(theme.clone())
+            .density(density)
+            .child(div().flex_1().min_w(px(150.0)).child(image_model_input))
+            .child(image_model_dd);
+
+        conn_card = conn_card.child(image_model_header).child(image_model_row);
 
         // Connection test status
         if let Some((tone, msg)) = props.status {

@@ -235,6 +235,7 @@ pub fn section_card(
     let header = Frame::medium()
         .transparent()
         .row()
+        .wrap()
         .align_center()
         .justify_between()
         .fill_width()

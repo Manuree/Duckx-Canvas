@@ -216,24 +216,33 @@ fn resolve_geometry(
         Payload::Node(node) if matches!(node.params, NodeParams::CreateOutline { .. }) => {
             outline_path(doc, id, default_font_family, extra_fonts)
         }
-        Payload::Node(node) if matches!(node.params, NodeParams::FillStroke { .. }) => {
-            let Some((from_object, _)) = doc.effective_input(id, SocketKey::PATH) else {
-                return Err("Connect a Path".to_string());
-            };
-            let params = node.params.clone();
-            let mut path = resolve_geometry(
-                doc,
-                from_object,
-                seen,
-                default_font_family,
-                extra_fonts,
-                false,
-            )?;
-            if apply_own_paint {
-                apply_paint(doc, id, &params, &mut path);
+        Payload::Node(node) => match &node.params {
+            NodeParams::Ai(ai) => {
+                if ai.last_svg.trim().is_empty() {
+                    return Err("Run AI node (SVG output) first".to_string());
+                }
+                crate::svg::svg_to_compound_vector_path(ai.last_svg.as_bytes())
             }
-            Ok(path)
-        }
+            NodeParams::FillStroke { .. } => {
+                let Some((from_object, _)) = doc.effective_input(id, SocketKey::PATH) else {
+                    return Err("Connect a Path".to_string());
+                };
+                let params = node.params.clone();
+                let mut path = resolve_geometry(
+                    doc,
+                    from_object,
+                    seen,
+                    default_font_family,
+                    extra_fonts,
+                    false,
+                )?;
+                if apply_own_paint {
+                    apply_paint(doc, id, &params, &mut path);
+                }
+                Ok(path)
+            }
+            _ => Err("Connect a Path".to_string()),
+        },
         _ => Err("Connect a Path".to_string()),
     }
 }
@@ -537,5 +546,59 @@ mod tests {
         assert_eq!(grouped_outer.fill, direct_path.fill);
         assert_eq!(grouped_outer.contour_count(), direct_path.contour_count());
         assert_eq!(grouped_outer.tight_bounds(), direct_path.tight_bounds());
+    }
+
+    #[test]
+    fn ai_node_outputs_path_to_vector_path_and_fill_stroke() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80">
+            <rect x="10" y="10" width="40" height="30" fill="#ff0000"/>
+            <rect x="70" y="30" width="40" height="40" fill="#00ff00"/>
+        </svg>"##;
+
+        let compound = crate::svg::svg_to_compound_vector_path(svg.as_bytes()).unwrap();
+        assert_eq!(compound.contour_count(), 2);
+        let bounds = compound.tight_bounds();
+        assert!((bounds.width() - 100.0).abs() < 1.0, "w={}", bounds.width());
+        assert!((bounds.height() - 60.0).abs() < 1.0, "h={}", bounds.height());
+
+        let mut doc = Document::new();
+        let ai_id = doc
+            .add_node(
+                "AI",
+                NodePayload::from_params(
+                    NodeParams::Ai(duckx_core::AiNodeParams {
+                        last_svg: svg.to_string(),
+                        ..Default::default()
+                    }),
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let path_id = doc
+            .add_path(
+                "Target",
+                VectorPath::from_geometry(compound.geometry.clone()),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(ai_id, SocketKey::PATH, path_id, SocketKey::PATH)
+            .unwrap();
+        assert_eq!(doc.connected_path_targets(ai_id), vec![path_id]);
+
+        let fs_id = doc
+            .add_node(
+                "FillStroke",
+                NodePayload::new(NodeKind::FillStroke),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(ai_id, SocketKey::PATH, fs_id, SocketKey::PATH)
+            .unwrap();
+        let styled = styled_path_from_fill_stroke(&doc, fs_id, "Google Sans", &[]).unwrap();
+        assert_eq!(styled.contour_count(), 2);
     }
 }

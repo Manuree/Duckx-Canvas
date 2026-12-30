@@ -282,6 +282,19 @@ impl SharedNodeGraph {
                     }
                     _ => {}
                 },
+                NodeParams::Prompt { attachments, .. } => {
+                    attachments.retain(|att| match att {
+                        crate::data::PromptAttachment::CanvasObject { .. } => false,
+                        crate::data::PromptAttachment::File { path } => {
+                            if !options.keep_local_paths && !path.trim().is_empty() {
+                                stripped_local_paths += 1;
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                    });
+                }
                 NodeParams::ImageOutput(settings) => {
                     settings.auto_save_enabled = false;
                     settings.auto_save_path = None;
@@ -923,6 +936,29 @@ const BUILTIN_SOCKETS_V1: &[SocketKey] = &[
     SocketKey::OPACITY_6,
     SocketKey::OPACITY_7,
     SocketKey::OPACITY_0,
+    SocketKey::DECIMALS,
+    SocketKey::FALLBACK,
+    SocketKey::VALID,
+    SocketKey::TEXTS,
+    SocketKey::DELIMITER,
+    SocketKey::TEMPLATE,
+    SocketKey::D,
+    SocketKey::E,
+    SocketKey::F,
+    SocketKey::H,
+    SocketKey::FIND,
+    SocketKey::REPLACE,
+    SocketKey::COUNT,
+    SocketKey::START,
+    SocketKey::LENGTH,
+    SocketKey::INDEX,
+    SocketKey::PATTERN,
+    SocketKey::FOUND,
+    SocketKey::CHARS,
+    SocketKey::WORDS,
+    SocketKey::LINES,
+    SocketKey::EMPTY,
+    SocketKey::ARTBOARD,
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -1813,6 +1849,21 @@ enum WireNodeParamsV1 {
     Threshold {
         threshold: f32,
     },
+    ImageToAscii {
+        charset: String,
+        #[serde(default)]
+        custom_chars: String,
+        dither: String,
+        width: usize,
+        #[serde(default)]
+        height: Option<usize>,
+        brightness: f32,
+        contrast: f32,
+        invert: bool,
+        threshold: f32,
+        cell_aspect: f32,
+        resize_board: bool,
+    },
     ChromaKey {
         key_r: f32,
         key_g: f32,
@@ -1975,6 +2026,17 @@ enum WireNodeParamsV1 {
     Boolean {
         value: bool,
     },
+    Prompt {
+        text: String,
+    },
+    Ai {
+        prompt: String,
+        system_prompt: String,
+        provider_id: String,
+        model: String,
+        output_mode: String,
+        file_path: String,
+    },
     Compare {
         data_type: WireCompareDataTypeV1,
         op: WireCompareOpV1,
@@ -1996,6 +2058,414 @@ enum WireNodeParamsV1 {
         false_value: WireGroupPortValueV1,
     },
     Reroute,
+    PromptV2 {
+        text: String,
+        attachments: Vec<WirePromptAttachmentV1>,
+    },
+    Text {
+        value: String,
+    },
+    ToText {
+        data_type: WireToTextDataTypeV1,
+        number: f32,
+        bool_val: bool,
+        vec2: [f32; 2],
+        color: [f32; 4],
+        decimals: i32,
+        pad_width: u8,
+        color_format: WireToTextColorFormatV1,
+    },
+    ParseText {
+        target: WireParseTextTargetV1,
+        text: String,
+        fallback_num: f32,
+        fallback_bool: bool,
+        fallback_color: [f32; 4],
+    },
+    JoinText {
+        delimiter: String,
+        skip_empty: bool,
+    },
+    TextTemplate {
+        template: String,
+        slot_count: usize,
+        slot_defaults: Vec<String>,
+    },
+    ReplaceText {
+        text: String,
+        find: String,
+        replace: String,
+        use_regex: bool,
+        case_sensitive: bool,
+        replace_all: bool,
+    },
+    TextTransform {
+        op: WireTextTransformOpV1,
+        text: String,
+        width: u32,
+    },
+    SliceSplitText {
+        mode: WireSliceSplitModeV1,
+        text: String,
+        start: i32,
+        length: i32,
+        delimiter: String,
+        index: i32,
+        pattern: String,
+    },
+    TextInfo {
+        text: String,
+    },
+    TextMatch {
+        op: WireTextMatchOpV1,
+        text: String,
+        pattern: String,
+        case_sensitive: bool,
+    },
+    TextToImage {
+        text: String,
+        font_family: String,
+        font_size: f32,
+        font_weight: u16,
+        italic: bool,
+        align: WireTextAlignV1,
+        line_height: f32,
+        color: [f32; 4],
+        bg_color: [f32; 4],
+        width: u32,
+        height: u32,
+        padding: u32,
+        corner_radius: u32,
+    },
+    ImageToText {
+        engine: WireOcrNodeEngineV1,
+        output_mode: WireOcrNodeOutputModeV1,
+        last_text: String,
+    },
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum WireTextAlignV1 {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+impl From<crate::TextAlign> for WireTextAlignV1 {
+    fn from(v: crate::TextAlign) -> Self {
+        match v {
+            crate::TextAlign::Left => Self::Left,
+            crate::TextAlign::Center => Self::Center,
+            crate::TextAlign::Right => Self::Right,
+            crate::TextAlign::Justify => Self::Justify,
+        }
+    }
+}
+
+impl From<WireTextAlignV1> for crate::TextAlign {
+    fn from(v: WireTextAlignV1) -> Self {
+        match v {
+            WireTextAlignV1::Left => Self::Left,
+            WireTextAlignV1::Center => Self::Center,
+            WireTextAlignV1::Right => Self::Right,
+            WireTextAlignV1::Justify => Self::Justify,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum WireOcrNodeEngineV1 {
+    Auto,
+    OpenThaiV2,
+    PpOcrV6,
+    Ocrs,
+    AiVision,
+}
+
+impl From<crate::OcrNodeEngine> for WireOcrNodeEngineV1 {
+    fn from(v: crate::OcrNodeEngine) -> Self {
+        match v {
+            crate::OcrNodeEngine::Auto => Self::Auto,
+            crate::OcrNodeEngine::OpenThaiV2 => Self::OpenThaiV2,
+            crate::OcrNodeEngine::PpOcrV6 => Self::PpOcrV6,
+            crate::OcrNodeEngine::Ocrs => Self::Ocrs,
+            crate::OcrNodeEngine::AiVision => Self::AiVision,
+        }
+    }
+}
+
+impl From<WireOcrNodeEngineV1> for crate::OcrNodeEngine {
+    fn from(v: WireOcrNodeEngineV1) -> Self {
+        match v {
+            WireOcrNodeEngineV1::Auto => Self::Auto,
+            WireOcrNodeEngineV1::OpenThaiV2 => Self::OpenThaiV2,
+            WireOcrNodeEngineV1::PpOcrV6 => Self::PpOcrV6,
+            WireOcrNodeEngineV1::Ocrs => Self::Ocrs,
+            WireOcrNodeEngineV1::AiVision => Self::AiVision,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum WireOcrNodeOutputModeV1 {
+    Plain,
+    Markdown,
+}
+
+impl From<crate::OcrNodeOutputMode> for WireOcrNodeOutputModeV1 {
+    fn from(v: crate::OcrNodeOutputMode) -> Self {
+        match v {
+            crate::OcrNodeOutputMode::Plain => Self::Plain,
+            crate::OcrNodeOutputMode::Markdown => Self::Markdown,
+        }
+    }
+}
+
+impl From<WireOcrNodeOutputModeV1> for crate::OcrNodeOutputMode {
+    fn from(v: WireOcrNodeOutputModeV1) -> Self {
+        match v {
+            WireOcrNodeOutputModeV1::Plain => Self::Plain,
+            WireOcrNodeOutputModeV1::Markdown => Self::Markdown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum WireToTextDataTypeV1 {
+    Number,
+    Bool,
+    Vec2,
+    Color,
+}
+
+impl From<crate::ToTextDataType> for WireToTextDataTypeV1 {
+    fn from(v: crate::ToTextDataType) -> Self {
+        match v {
+            crate::ToTextDataType::Number => Self::Number,
+            crate::ToTextDataType::Bool => Self::Bool,
+            crate::ToTextDataType::Vec2 => Self::Vec2,
+            crate::ToTextDataType::Color => Self::Color,
+        }
+    }
+}
+
+impl From<WireToTextDataTypeV1> for crate::ToTextDataType {
+    fn from(v: WireToTextDataTypeV1) -> Self {
+        match v {
+            WireToTextDataTypeV1::Number => Self::Number,
+            WireToTextDataTypeV1::Bool => Self::Bool,
+            WireToTextDataTypeV1::Vec2 => Self::Vec2,
+            WireToTextDataTypeV1::Color => Self::Color,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum WireToTextColorFormatV1 {
+    Hex,
+    HexAlpha,
+    Rgb,
+    Rgba,
+}
+
+impl From<crate::ToTextColorFormat> for WireToTextColorFormatV1 {
+    fn from(v: crate::ToTextColorFormat) -> Self {
+        match v {
+            crate::ToTextColorFormat::Hex => Self::Hex,
+            crate::ToTextColorFormat::HexAlpha => Self::HexAlpha,
+            crate::ToTextColorFormat::Rgb => Self::Rgb,
+            crate::ToTextColorFormat::Rgba => Self::Rgba,
+        }
+    }
+}
+
+impl From<WireToTextColorFormatV1> for crate::ToTextColorFormat {
+    fn from(v: WireToTextColorFormatV1) -> Self {
+        match v {
+            WireToTextColorFormatV1::Hex => Self::Hex,
+            WireToTextColorFormatV1::HexAlpha => Self::HexAlpha,
+            WireToTextColorFormatV1::Rgb => Self::Rgb,
+            WireToTextColorFormatV1::Rgba => Self::Rgba,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum WireParseTextTargetV1 {
+    Number,
+    Bool,
+    Color,
+}
+
+impl From<crate::ParseTextTarget> for WireParseTextTargetV1 {
+    fn from(v: crate::ParseTextTarget) -> Self {
+        match v {
+            crate::ParseTextTarget::Number => Self::Number,
+            crate::ParseTextTarget::Bool => Self::Bool,
+            crate::ParseTextTarget::Color => Self::Color,
+        }
+    }
+}
+
+impl From<WireParseTextTargetV1> for crate::ParseTextTarget {
+    fn from(v: WireParseTextTargetV1) -> Self {
+        match v {
+            WireParseTextTargetV1::Number => Self::Number,
+            WireParseTextTargetV1::Bool => Self::Bool,
+            WireParseTextTargetV1::Color => Self::Color,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum WireTextTransformOpV1 {
+    Uppercase,
+    Lowercase,
+    TitleCase,
+    SentenceCase,
+    SwapCase,
+    CamelCase,
+    SnakeCase,
+    KebabCase,
+    Trim,
+    TrimStart,
+    TrimEnd,
+    CollapseSpaces,
+    SingleLine,
+    RemoveBlankLines,
+    Reverse,
+    SortLines,
+    UniqueLines,
+    WrapLines,
+    Slugify,
+    StripMarkdown,
+}
+
+impl From<crate::TextTransformOp> for WireTextTransformOpV1 {
+    fn from(v: crate::TextTransformOp) -> Self {
+        match v {
+            crate::TextTransformOp::Uppercase => Self::Uppercase,
+            crate::TextTransformOp::Lowercase => Self::Lowercase,
+            crate::TextTransformOp::TitleCase => Self::TitleCase,
+            crate::TextTransformOp::SentenceCase => Self::SentenceCase,
+            crate::TextTransformOp::SwapCase => Self::SwapCase,
+            crate::TextTransformOp::CamelCase => Self::CamelCase,
+            crate::TextTransformOp::SnakeCase => Self::SnakeCase,
+            crate::TextTransformOp::KebabCase => Self::KebabCase,
+            crate::TextTransformOp::Trim => Self::Trim,
+            crate::TextTransformOp::TrimStart => Self::TrimStart,
+            crate::TextTransformOp::TrimEnd => Self::TrimEnd,
+            crate::TextTransformOp::CollapseSpaces => Self::CollapseSpaces,
+            crate::TextTransformOp::SingleLine => Self::SingleLine,
+            crate::TextTransformOp::RemoveBlankLines => Self::RemoveBlankLines,
+            crate::TextTransformOp::Reverse => Self::Reverse,
+            crate::TextTransformOp::SortLines => Self::SortLines,
+            crate::TextTransformOp::UniqueLines => Self::UniqueLines,
+            crate::TextTransformOp::WrapLines => Self::WrapLines,
+            crate::TextTransformOp::Slugify => Self::Slugify,
+            crate::TextTransformOp::StripMarkdown => Self::StripMarkdown,
+        }
+    }
+}
+
+impl From<WireTextTransformOpV1> for crate::TextTransformOp {
+    fn from(v: WireTextTransformOpV1) -> Self {
+        match v {
+            WireTextTransformOpV1::Uppercase => Self::Uppercase,
+            WireTextTransformOpV1::Lowercase => Self::Lowercase,
+            WireTextTransformOpV1::TitleCase => Self::TitleCase,
+            WireTextTransformOpV1::SentenceCase => Self::SentenceCase,
+            WireTextTransformOpV1::SwapCase => Self::SwapCase,
+            WireTextTransformOpV1::CamelCase => Self::CamelCase,
+            WireTextTransformOpV1::SnakeCase => Self::SnakeCase,
+            WireTextTransformOpV1::KebabCase => Self::KebabCase,
+            WireTextTransformOpV1::Trim => Self::Trim,
+            WireTextTransformOpV1::TrimStart => Self::TrimStart,
+            WireTextTransformOpV1::TrimEnd => Self::TrimEnd,
+            WireTextTransformOpV1::CollapseSpaces => Self::CollapseSpaces,
+            WireTextTransformOpV1::SingleLine => Self::SingleLine,
+            WireTextTransformOpV1::RemoveBlankLines => Self::RemoveBlankLines,
+            WireTextTransformOpV1::Reverse => Self::Reverse,
+            WireTextTransformOpV1::SortLines => Self::SortLines,
+            WireTextTransformOpV1::UniqueLines => Self::UniqueLines,
+            WireTextTransformOpV1::WrapLines => Self::WrapLines,
+            WireTextTransformOpV1::Slugify => Self::Slugify,
+            WireTextTransformOpV1::StripMarkdown => Self::StripMarkdown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum WireSliceSplitModeV1 {
+    Slice,
+    SplitPick,
+    Line,
+    RegexExtract,
+}
+
+impl From<crate::SliceSplitMode> for WireSliceSplitModeV1 {
+    fn from(v: crate::SliceSplitMode) -> Self {
+        match v {
+            crate::SliceSplitMode::Slice => Self::Slice,
+            crate::SliceSplitMode::SplitPick => Self::SplitPick,
+            crate::SliceSplitMode::Line => Self::Line,
+            crate::SliceSplitMode::RegexExtract => Self::RegexExtract,
+        }
+    }
+}
+
+impl From<WireSliceSplitModeV1> for crate::SliceSplitMode {
+    fn from(v: WireSliceSplitModeV1) -> Self {
+        match v {
+            WireSliceSplitModeV1::Slice => Self::Slice,
+            WireSliceSplitModeV1::SplitPick => Self::SplitPick,
+            WireSliceSplitModeV1::Line => Self::Line,
+            WireSliceSplitModeV1::RegexExtract => Self::RegexExtract,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum WireTextMatchOpV1 {
+    Contains,
+    StartsWith,
+    EndsWith,
+    Equals,
+    RegexMatch,
+    IsEmpty,
+}
+
+impl From<crate::TextMatchOp> for WireTextMatchOpV1 {
+    fn from(v: crate::TextMatchOp) -> Self {
+        match v {
+            crate::TextMatchOp::Contains => Self::Contains,
+            crate::TextMatchOp::StartsWith => Self::StartsWith,
+            crate::TextMatchOp::EndsWith => Self::EndsWith,
+            crate::TextMatchOp::Equals => Self::Equals,
+            crate::TextMatchOp::RegexMatch => Self::RegexMatch,
+            crate::TextMatchOp::IsEmpty => Self::IsEmpty,
+        }
+    }
+}
+
+impl From<WireTextMatchOpV1> for crate::TextMatchOp {
+    fn from(v: WireTextMatchOpV1) -> Self {
+        match v {
+            WireTextMatchOpV1::Contains => Self::Contains,
+            WireTextMatchOpV1::StartsWith => Self::StartsWith,
+            WireTextMatchOpV1::EndsWith => Self::EndsWith,
+            WireTextMatchOpV1::Equals => Self::Equals,
+            WireTextMatchOpV1::RegexMatch => Self::RegexMatch,
+            WireTextMatchOpV1::IsEmpty => Self::IsEmpty,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WirePromptAttachmentV1 {
+    CanvasObject { key: String },
+    File { path: String },
 }
 
 fn wire_params_from_node(
@@ -2204,6 +2674,19 @@ fn wire_params_from_node(
         NodeParams::Threshold { threshold } => WireNodeParamsV1::Threshold {
             threshold: *threshold,
         },
+        NodeParams::ImageToAscii(opts) => WireNodeParamsV1::ImageToAscii {
+            charset: opts.charset.as_str().to_string(),
+            custom_chars: opts.custom_chars.clone(),
+            dither: opts.dither.as_str().to_string(),
+            width: opts.width,
+            height: opts.height,
+            brightness: opts.brightness,
+            contrast: opts.contrast,
+            invert: opts.invert,
+            threshold: opts.threshold,
+            cell_aspect: opts.cell_aspect,
+            resize_board: opts.resize_board,
+        },
         NodeParams::ChromaKey {
             key_r,
             key_g,
@@ -2317,6 +2800,34 @@ fn wire_params_from_node(
         NodeParams::Sum => WireNodeParamsV1::Sum,
         NodeParams::Reroute => WireNodeParamsV1::Reroute,
         NodeParams::Boolean { value } => WireNodeParamsV1::Boolean { value: *value },
+        NodeParams::Prompt { text, attachments } => {
+            if attachments.is_empty() {
+                WireNodeParamsV1::Prompt { text: text.clone() }
+            } else {
+                WireNodeParamsV1::PromptV2 {
+                    text: text.clone(),
+                    attachments: attachments
+                        .iter()
+                        .map(|att| match att {
+                            crate::data::PromptAttachment::CanvasObject { key } => {
+                                WirePromptAttachmentV1::CanvasObject { key: key.clone() }
+                            }
+                            crate::data::PromptAttachment::File { path } => {
+                                WirePromptAttachmentV1::File { path: path.clone() }
+                            }
+                        })
+                        .collect(),
+                }
+            }
+        }
+        NodeParams::Ai(ai) => WireNodeParamsV1::Ai {
+            prompt: String::new(),
+            system_prompt: ai.system_prompt.clone(),
+            provider_id: ai.provider_id.clone(),
+            model: ai.model.clone(),
+            output_mode: ai.output_mode.as_str().to_string(),
+            file_path: String::new(),
+        },
         NodeParams::Logic { op, a, b } => WireNodeParamsV1::Logic {
             op: (*op).into(),
             a: *a,
@@ -2359,6 +2870,126 @@ fn wire_params_from_node(
             condition: *condition,
             true_value: true_value.into(),
             false_value: false_value.into(),
+        },
+        NodeParams::Text { value } => WireNodeParamsV1::Text {
+            value: value.clone(),
+        },
+        NodeParams::ToText {
+            data_type,
+            number,
+            bool_val,
+            vec2,
+            color,
+            decimals,
+            pad_width,
+            color_format,
+        } => WireNodeParamsV1::ToText {
+            data_type: (*data_type).into(),
+            number: *number,
+            bool_val: *bool_val,
+            vec2: *vec2,
+            color: *color,
+            decimals: *decimals,
+            pad_width: *pad_width,
+            color_format: (*color_format).into(),
+        },
+        NodeParams::ParseText {
+            target,
+            text,
+            fallback_num,
+            fallback_bool,
+            fallback_color,
+        } => WireNodeParamsV1::ParseText {
+            target: (*target).into(),
+            text: text.clone(),
+            fallback_num: *fallback_num,
+            fallback_bool: *fallback_bool,
+            fallback_color: *fallback_color,
+        },
+        NodeParams::JoinText {
+            delimiter,
+            skip_empty,
+        } => WireNodeParamsV1::JoinText {
+            delimiter: delimiter.clone(),
+            skip_empty: *skip_empty,
+        },
+        NodeParams::TextTemplate {
+            template,
+            slot_count,
+            slot_defaults,
+        } => WireNodeParamsV1::TextTemplate {
+            template: template.clone(),
+            slot_count: *slot_count,
+            slot_defaults: slot_defaults.clone(),
+        },
+        NodeParams::ReplaceText {
+            text,
+            find,
+            replace,
+            use_regex,
+            case_sensitive,
+            replace_all,
+        } => WireNodeParamsV1::ReplaceText {
+            text: text.clone(),
+            find: find.clone(),
+            replace: replace.clone(),
+            use_regex: *use_regex,
+            case_sensitive: *case_sensitive,
+            replace_all: *replace_all,
+        },
+        NodeParams::TextTransform { op, text, width } => WireNodeParamsV1::TextTransform {
+            op: (*op).into(),
+            text: text.clone(),
+            width: *width,
+        },
+        NodeParams::SliceSplitText {
+            mode,
+            text,
+            start,
+            length,
+            delimiter,
+            index,
+            pattern,
+        } => WireNodeParamsV1::SliceSplitText {
+            mode: (*mode).into(),
+            text: text.clone(),
+            start: *start,
+            length: *length,
+            delimiter: delimiter.clone(),
+            index: *index,
+            pattern: pattern.clone(),
+        },
+        NodeParams::TextInfo { text } => WireNodeParamsV1::TextInfo { text: text.clone() },
+        NodeParams::TextMatch {
+            op,
+            text,
+            pattern,
+            case_sensitive,
+        } => WireNodeParamsV1::TextMatch {
+            op: (*op).into(),
+            text: text.clone(),
+            pattern: pattern.clone(),
+            case_sensitive: *case_sensitive,
+        },
+        NodeParams::TextToImage(params) => WireNodeParamsV1::TextToImage {
+            text: params.text.clone(),
+            font_family: params.font_family.clone(),
+            font_size: params.font_size,
+            font_weight: params.font_weight,
+            italic: params.italic,
+            align: params.align.into(),
+            line_height: params.line_height,
+            color: params.color,
+            bg_color: params.bg_color,
+            width: params.width,
+            height: params.height,
+            padding: params.padding,
+            corner_radius: params.corner_radius,
+        },
+        NodeParams::ImageToText(ocr) => WireNodeParamsV1::ImageToText {
+            engine: ocr.engine.into(),
+            output_mode: ocr.output_mode.into(),
+            last_text: ocr.last_text.clone(),
         },
         NodeParams::NodeGroup(data) => {
             let mut ports = Vec::with_capacity(data.ports.len());
@@ -2718,6 +3349,31 @@ fn wire_params_into_node(
             lightness,
         },
         WireNodeParamsV1::Threshold { threshold } => NodeParams::Threshold { threshold },
+        WireNodeParamsV1::ImageToAscii {
+            charset,
+            custom_chars,
+            dither,
+            width,
+            height,
+            brightness,
+            contrast,
+            invert,
+            threshold,
+            cell_aspect,
+            resize_board,
+        } => NodeParams::ImageToAscii(crate::data::AsciiImageOptions {
+            charset: crate::data::AsciiCharsetKind::parse(&charset),
+            custom_chars,
+            dither: crate::data::AsciiDither::parse(&dither),
+            width,
+            height,
+            brightness,
+            contrast,
+            invert,
+            threshold,
+            cell_aspect,
+            resize_board,
+        }),
         WireNodeParamsV1::ChromaKey {
             key_r,
             key_g,
@@ -2830,6 +3486,42 @@ fn wire_params_into_node(
         WireNodeParamsV1::Sum => NodeParams::Sum,
         WireNodeParamsV1::Reroute => NodeParams::Reroute,
         WireNodeParamsV1::Boolean { value } => NodeParams::Boolean { value },
+        WireNodeParamsV1::Prompt { text } => NodeParams::Prompt {
+            text,
+            attachments: Vec::new(),
+        },
+        WireNodeParamsV1::PromptV2 { text, attachments } => {
+            let mut params = NodeParams::Prompt {
+                text,
+                attachments: attachments
+                    .into_iter()
+                    .map(|att| match att {
+                        WirePromptAttachmentV1::CanvasObject { key } => {
+                            crate::data::PromptAttachment::CanvasObject { key }
+                        }
+                        WirePromptAttachmentV1::File { path } => {
+                            crate::data::PromptAttachment::File { path }
+                        }
+                    })
+                    .collect(),
+            };
+            params.sanitize();
+            params
+        }
+        WireNodeParamsV1::Ai {
+            prompt: _,
+            system_prompt,
+            provider_id,
+            model,
+            output_mode,
+            file_path: _,
+        } => NodeParams::Ai(crate::data::AiNodeParams {
+            system_prompt,
+            provider_id,
+            model,
+            output_mode: crate::data::AiOutputMode::parse(&output_mode).unwrap_or_default(),
+            ..Default::default()
+        }),
         WireNodeParamsV1::Logic { op, a, b } => NodeParams::Logic {
             op: op.into(),
             a,
@@ -2883,6 +3575,162 @@ fn wire_params_into_node(
                 false_value: f_val,
             }
         }
+        WireNodeParamsV1::Text { value } => NodeParams::Text { value },
+        WireNodeParamsV1::ToText {
+            data_type,
+            number,
+            bool_val,
+            vec2,
+            color,
+            decimals,
+            pad_width,
+            color_format,
+        } => {
+            let mut params = NodeParams::ToText {
+                data_type: data_type.into(),
+                number,
+                bool_val,
+                vec2,
+                color,
+                decimals,
+                pad_width,
+                color_format: color_format.into(),
+            };
+            params.sanitize();
+            params
+        }
+        WireNodeParamsV1::ParseText {
+            target,
+            text,
+            fallback_num,
+            fallback_bool,
+            fallback_color,
+        } => {
+            let mut params = NodeParams::ParseText {
+                target: target.into(),
+                text,
+                fallback_num,
+                fallback_bool,
+                fallback_color,
+            };
+            params.sanitize();
+            params
+        }
+        WireNodeParamsV1::JoinText {
+            delimiter,
+            skip_empty,
+        } => NodeParams::JoinText {
+            delimiter,
+            skip_empty,
+        },
+        WireNodeParamsV1::TextTemplate {
+            template,
+            slot_count,
+            slot_defaults,
+        } => {
+            let mut params = NodeParams::TextTemplate {
+                template,
+                slot_count,
+                slot_defaults,
+            };
+            params.sanitize();
+            params
+        }
+        WireNodeParamsV1::ReplaceText {
+            text,
+            find,
+            replace,
+            use_regex,
+            case_sensitive,
+            replace_all,
+        } => NodeParams::ReplaceText {
+            text,
+            find,
+            replace,
+            use_regex,
+            case_sensitive,
+            replace_all,
+        },
+        WireNodeParamsV1::TextTransform { op, text, width } => {
+            let mut params = NodeParams::TextTransform {
+                op: op.into(),
+                text,
+                width,
+            };
+            params.sanitize();
+            params
+        }
+        WireNodeParamsV1::SliceSplitText {
+            mode,
+            text,
+            start,
+            length,
+            delimiter,
+            index,
+            pattern,
+        } => NodeParams::SliceSplitText {
+            mode: mode.into(),
+            text,
+            start,
+            length,
+            delimiter,
+            index,
+            pattern,
+        },
+        WireNodeParamsV1::TextInfo { text } => NodeParams::TextInfo { text },
+        WireNodeParamsV1::TextMatch {
+            op,
+            text,
+            pattern,
+            case_sensitive,
+        } => NodeParams::TextMatch {
+            op: op.into(),
+            text,
+            pattern,
+            case_sensitive,
+        },
+        WireNodeParamsV1::TextToImage {
+            text,
+            font_family,
+            font_size,
+            font_weight,
+            italic,
+            align,
+            line_height,
+            color,
+            bg_color,
+            width,
+            height,
+            padding,
+            corner_radius,
+        } => {
+            let mut params = crate::TextToImageParams {
+                text,
+                font_family,
+                font_size,
+                font_weight,
+                italic,
+                align: align.into(),
+                line_height,
+                color,
+                bg_color,
+                width,
+                height,
+                padding,
+                corner_radius,
+            };
+            params.sanitize();
+            NodeParams::TextToImage(params)
+        }
+        WireNodeParamsV1::ImageToText {
+            engine,
+            output_mode,
+            last_text,
+        } => NodeParams::ImageToText(crate::ImageToTextParams {
+            engine: engine.into(),
+            output_mode: output_mode.into(),
+            last_text,
+        }),
         WireNodeParamsV1::NodeGroup(group) => {
             let mut ports = Vec::with_capacity(group.ports.len());
             for (port_idx, wp) in group.ports.into_iter().enumerate() {
@@ -3199,6 +4047,22 @@ mod tests {
             ),
             ("Threshold", NodeParams::Threshold { threshold: 135.0 }),
             (
+                "Image to ASCII",
+                NodeParams::ImageToAscii(crate::data::AsciiImageOptions {
+                    charset: crate::data::AsciiCharsetKind::Braille,
+                    custom_chars: String::new(),
+                    dither: crate::data::AsciiDither::Bayer4x4,
+                    width: 48,
+                    height: None,
+                    brightness: 0.1,
+                    contrast: -0.2,
+                    invert: true,
+                    threshold: 0.45,
+                    cell_aspect: 0.58,
+                    resize_board: false,
+                }),
+            ),
+            (
                 "Chroma Key",
                 NodeParams::ChromaKey {
                     key_r: 10.0,
@@ -3413,7 +4277,7 @@ mod tests {
                 }),
             ),
         ];
-        assert_eq!(all_params.len(), 31);
+        assert_eq!(all_params.len(), 32);
 
         let mut ids = Vec::new();
         for (i, (title, params)) in all_params.into_iter().enumerate() {
@@ -3442,14 +4306,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(encoded.node_count, 31);
+        assert_eq!(encoded.node_count, 32);
         assert!(
             encoded.code.chars().all(|c| c.is_ascii_alphanumeric()),
             "Base58 output must be strictly alphanumeric"
         );
 
         let decoded = decode_node_share_code(&encoded.code).unwrap();
-        assert_eq!(decoded.nodes.len(), 31);
+        assert_eq!(decoded.nodes.len(), 32);
 
         for (i, &orig_id) in ids.iter().enumerate() {
             let mut expected = match session.document().object_payload(orig_id).unwrap() {
@@ -4143,6 +5007,248 @@ mod tests {
                 ("Film Grain", NoiseKind::FilmGrain, NoiseColorMode::Grayscale),
             ]
         );
+    }
+
+    #[test]
+    fn prompt_attachments_share_code_roundtrip_and_stripping() {
+        let mut doc = Document::new();
+        let prompt_id = doc
+            .add_node(
+                "MyPrompt",
+                NodePayload::from_params(
+                    NodeParams::Prompt {
+                        text: "Describe these".to_string(),
+                        attachments: vec![
+                            crate::data::PromptAttachment::CanvasObject {
+                                key: "obj_123".to_string(),
+                            },
+                            crate::data::PromptAttachment::File {
+                                path: "C:\\tmp\\ref.png".to_string(),
+                            },
+                        ],
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+
+        // Default: keep_local_paths = false strips File and CanvasObject.
+        let encoded_stripped =
+            encode_nodes_share_code(&doc, &[prompt_id], ShareEncodeOptions::default()).unwrap();
+        assert_eq!(encoded_stripped.stripped_local_paths, 1);
+        let decoded_stripped = decode_node_share_code(&encoded_stripped.code).unwrap();
+        assert_eq!(decoded_stripped.nodes.len(), 1);
+        match &decoded_stripped.nodes[0].payload.params {
+            NodeParams::Prompt { text, attachments } => {
+                assert_eq!(text, "Describe these");
+                assert!(attachments.is_empty());
+            }
+            other => panic!("expected prompt, got {other:?}"),
+        }
+
+        // keep_local_paths = true keeps File, still drops CanvasObject.
+        let encoded_keep = encode_nodes_share_code(
+            &doc,
+            &[prompt_id],
+            ShareEncodeOptions {
+                keep_local_paths: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(encoded_keep.stripped_local_paths, 0);
+        let decoded_keep = decode_node_share_code(&encoded_keep.code).unwrap();
+        match &decoded_keep.nodes[0].payload.params {
+            NodeParams::Prompt { text, attachments } => {
+                assert_eq!(text, "Describe these");
+                assert_eq!(
+                    attachments,
+                    &vec![crate::data::PromptAttachment::File {
+                        path: "C:\\tmp\\ref.png".to_string()
+                    }]
+                );
+            }
+            other => panic!("expected prompt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_nodes_share_round_trip() {
+        let mut doc = Document::new();
+        let mut ids = Vec::new();
+        for (name, params) in [
+            (
+                "Txt",
+                NodeParams::Text {
+                    value: "hello".into(),
+                },
+            ),
+            (
+                "ToTxt",
+                NodeParams::ToText {
+                    data_type: crate::ToTextDataType::Number,
+                    number: 7.0,
+                    bool_val: true,
+                    vec2: [1.0, 2.0],
+                    color: [1.0, 0.5, 0.0, 1.0],
+                    decimals: 2,
+                    pad_width: 4,
+                    color_format: crate::ToTextColorFormat::HexAlpha,
+                },
+            ),
+            (
+                "ParseTxt",
+                NodeParams::ParseText {
+                    target: crate::ParseTextTarget::Color,
+                    text: "#FF8000".into(),
+                    fallback_num: 1.0,
+                    fallback_bool: false,
+                    fallback_color: [0.0, 0.0, 0.0, 1.0],
+                },
+            ),
+            (
+                "JoinTxt",
+                NodeParams::JoinText {
+                    delimiter: ",".into(),
+                    skip_empty: false,
+                },
+            ),
+            (
+                "Tpl",
+                NodeParams::TextTemplate {
+                    template: "{a}-{b}".into(),
+                    slot_count: 3,
+                    slot_defaults: vec!["x".into(), "y".into(), "z".into()],
+                },
+            ),
+            (
+                "Rep",
+                NodeParams::ReplaceText {
+                    text: "abc".into(),
+                    find: "a".into(),
+                    replace: "b".into(),
+                    use_regex: true,
+                    case_sensitive: false,
+                    replace_all: false,
+                },
+            ),
+            (
+                "Xf",
+                NodeParams::TextTransform {
+                    op: crate::TextTransformOp::WrapLines,
+                    text: "hi".into(),
+                    width: 20,
+                },
+            ),
+            (
+                "Slice",
+                NodeParams::SliceSplitText {
+                    mode: crate::SliceSplitMode::RegexExtract,
+                    text: "v1".into(),
+                    start: 1,
+                    length: 2,
+                    delimiter: ";".into(),
+                    index: 1,
+                    pattern: r"(\d+)".into(),
+                },
+            ),
+            (
+                "Info",
+                NodeParams::TextInfo {
+                    text: "a b".into(),
+                },
+            ),
+            (
+                "Match",
+                NodeParams::TextMatch {
+                    op: crate::TextMatchOp::StartsWith,
+                    text: "Duckx".into(),
+                    pattern: "Du".into(),
+                    case_sensitive: true,
+                },
+            ),
+            (
+                "TTI",
+                NodeParams::TextToImage(crate::TextToImageParams {
+                    text: "Badge".into(),
+                    font_family: "Google Sans".into(),
+                    font_size: 32.0,
+                    font_weight: 700,
+                    italic: true,
+                    align: crate::TextAlign::Justify,
+                    line_height: 1.4,
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    bg_color: [0.1, 0.2, 0.8, 1.0],
+                    width: 400,
+                    height: 120,
+                    padding: 20,
+                    corner_radius: 12,
+                }),
+            ),
+            (
+                "OCR",
+                NodeParams::ImageToText(crate::ImageToTextParams {
+                    engine: crate::OcrNodeEngine::PpOcrV6,
+                    output_mode: crate::OcrNodeOutputMode::Markdown,
+                    last_text: "Extracted".into(),
+                }),
+            ),
+        ] {
+            ids.push(
+                doc.add_node(
+                    name,
+                    NodePayload::from_params(params, false),
+                    Transform2D::IDENTITY,
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+
+        let encoded = encode_nodes_share_code(&doc, &ids, ShareEncodeOptions::default()).unwrap();
+        let decoded = decode_node_share_code(&encoded.code).unwrap();
+        assert_eq!(decoded.nodes.len(), ids.len());
+        assert!(matches!(
+            &decoded.nodes[0].payload.params,
+            NodeParams::Text { value } if value == "hello"
+        ));
+        assert!(matches!(
+            &decoded.nodes[4].payload.params,
+            NodeParams::TextTemplate { slot_count: 3, .. }
+        ));
+        assert!(matches!(
+            &decoded.nodes[6].payload.params,
+            NodeParams::TextTransform {
+                op: crate::TextTransformOp::WrapLines,
+                width: 20,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &decoded.nodes[9].payload.params,
+            NodeParams::TextMatch {
+                op: crate::TextMatchOp::StartsWith,
+                case_sensitive: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &decoded.nodes[10].payload.params,
+            NodeParams::TextToImage(p)
+                if p.text == "Badge"
+                    && p.font_weight == 700
+                    && p.align == crate::TextAlign::Justify
+                    && p.width == 400
+                    && p.height == 120
+        ));
+        assert!(matches!(
+            &decoded.nodes[11].payload.params,
+            NodeParams::ImageToText(o)
+                if o.engine == crate::OcrNodeEngine::PpOcrV6
+                    && o.output_mode == crate::OcrNodeOutputMode::Markdown
+                    && o.last_text == "Extracted"
+        ));
     }
 
 }

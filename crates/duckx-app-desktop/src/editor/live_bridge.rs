@@ -13,7 +13,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use duckx_core::live::{
@@ -31,15 +31,23 @@ use duckx_core::{
 use futures::StreamExt;
 use futures::channel::mpsc as async_mpsc;
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder,
-    SharedString, Styled, canvas, div, point, px,
+    AnyElement, AssetSource, BoxShadow, Context, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, PathBuilder, RenderImage, SharedString, Styled, Window, canvas, div, img, point,
+    px,
 };
 use gpui_duckx::{
-    Appearance, Button, Color, Density, Elevation, Frame, Icon, SurfaceKind, Text as UiText, Theme,
+    Appearance, Button, Color, Density, Elevation, FilesystemAssets, Frame, Icon, IconVariant,
+    SurfaceKind, Text as UiText, Theme,
 };
+use image::{Frame as ImageFrame, ImageBuffer, Rgba as ImgRgba};
 use serde_json::json;
+use smallvec::SmallVec;
 
 use super::Editor;
+use super::color_palette::floating_drag_shadows;
+
+const CURSOR_ICON_PX: u32 = 44;
+const CURSOR_SHADOW_CACHE_LIMIT: usize = 4;
 
 const IDLE_HIDE_AFTER: Duration = Duration::from_secs(20);
 const PULSE_DURATION: Duration = Duration::from_millis(360);
@@ -758,6 +766,241 @@ fn cursor_badge_text_color(fill: Color) -> Color {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CursorShadowKey(Vec<(u32, u32, u32, u32)>);
+
+impl CursorShadowKey {
+    fn from_shadows(shadows: &[BoxShadow]) -> Self {
+        Self(
+            shadows
+                .iter()
+                .map(|s| {
+                    (
+                        s.color.a.to_bits(),
+                        f32::from(s.offset.x).to_bits(),
+                        f32::from(s.offset.y).to_bits(),
+                        f32::from(s.blur_radius).to_bits(),
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+struct CachedCursorShadow {
+    key: CursorShadowKey,
+    pad: u32,
+    width: u32,
+    height: u32,
+    image: Arc<RenderImage>,
+}
+
+fn pointer2_filled_alpha() -> Option<&'static [f32]> {
+    static ALPHA: OnceLock<Option<Vec<f32>>> = OnceLock::new();
+    ALPHA
+        .get_or_init(|| {
+            let path = Icon::asset_path("pointer-2", IconVariant::Filled);
+            let bytes = FilesystemAssets::discover().load(&path).ok()??;
+            let tree = duckx_render::parse_svg_tree(&bytes).ok()?;
+            let (w, h, bgra) = duckx_render::rasterize_svg_bgra(
+                &tree,
+                CURSOR_ICON_PX as f32,
+                CURSOR_ICON_PX as f32,
+                0.0,
+                Some([0, 0, 0, 255]),
+                128,
+            )?;
+            if w != CURSOR_ICON_PX || h != CURSOR_ICON_PX {
+                return None;
+            }
+            Some(
+                bgra.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|px| px[3] as f32 / 255.0)
+                    .collect(),
+            )
+        })
+        .as_deref()
+}
+
+fn gaussian_kernel(sigma: f32) -> Vec<f32> {
+    let radius = (sigma * 3.0).ceil() as usize;
+    let mut weights = Vec::with_capacity(radius * 2 + 1);
+    let inv_two_sigma_sq = 1.0 / (2.0 * sigma * sigma);
+    let mut sum = 0.0f32;
+    for i in -(radius as isize)..=(radius as isize) {
+        let x = i as f32;
+        let w = (-x * x * inv_two_sigma_sq).exp();
+        weights.push(w);
+        sum += w;
+    }
+    if sum > 0.0 {
+        for w in &mut weights {
+            *w /= sum;
+        }
+    }
+    weights
+}
+
+fn blur_alpha_separable(src: &[f32], width: usize, height: usize, sigma: f32) -> Vec<f32> {
+    if sigma < 0.25 || width == 0 || height == 0 {
+        return src.to_vec();
+    }
+    let kernel = gaussian_kernel(sigma);
+    let radius = kernel.len() / 2;
+    let mut horiz = vec![0.0f32; width * height];
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let mut acc = 0.0f32;
+            for (k_idx, &weight) in kernel.iter().enumerate() {
+                let sx = x as isize + k_idx as isize - radius as isize;
+                if sx >= 0 && sx < width as isize {
+                    acc += src[row + sx as usize] * weight;
+                }
+            }
+            horiz[row + x] = acc;
+        }
+    }
+    let mut out = vec![0.0f32; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = 0.0f32;
+            for (k_idx, &weight) in kernel.iter().enumerate() {
+                let sy = y as isize + k_idx as isize - radius as isize;
+                if sy >= 0 && sy < height as isize {
+                    acc += horiz[sy as usize * width + x] * weight;
+                }
+            }
+            out[y * width + x] = acc;
+        }
+    }
+    out
+}
+
+fn compose_cursor_shadow_bgra(
+    icon_alpha: &[f32],
+    icon_size: u32,
+    shadows: &[BoxShadow],
+) -> Option<(u32, u32, u32, Vec<u8>)> {
+    if shadows.is_empty() || icon_size == 0 {
+        return None;
+    }
+    let expected_len = (icon_size as usize).checked_mul(icon_size as usize)?;
+    if icon_alpha.len() != expected_len {
+        return None;
+    }
+
+    let pad = shadows
+        .iter()
+        .map(|s| {
+            let ox = f32::from(s.offset.x).abs();
+            let oy = f32::from(s.offset.y).abs();
+            let blur = f32::from(s.blur_radius).clamp(0.0, 64.0);
+            (ox.max(oy) + (blur * 0.5 * 3.0).ceil()).ceil() as u32
+        })
+        .max()
+        .unwrap_or(0)
+        .clamp(4, 96);
+
+    let width = icon_size + 2 * pad;
+    let height = icon_size + 2 * pad;
+    let wu = width as usize;
+    let hu = height as usize;
+    let mut out_alpha = vec![0.0f32; wu * hu];
+    let mut scratch = vec![0.0f32; wu * hu];
+
+    for shadow in shadows {
+        let layer_alpha = shadow.color.a.clamp(0.0, 1.0);
+        if layer_alpha <= 0.0 {
+            continue;
+        }
+        scratch.fill(0.0);
+        let dx = pad as i32 + f32::from(shadow.offset.x).round() as i32;
+        let dy = pad as i32 + f32::from(shadow.offset.y).round() as i32;
+        for sy in 0..icon_size as i32 {
+            let ty = sy + dy;
+            if ty < 0 || ty >= height as i32 {
+                continue;
+            }
+            for sx in 0..icon_size as i32 {
+                let tx = sx + dx;
+                if tx < 0 || tx >= width as i32 {
+                    continue;
+                }
+                let src_a = icon_alpha[sy as usize * icon_size as usize + sx as usize];
+                if src_a > 0.0 {
+                    scratch[ty as usize * wu + tx as usize] = src_a;
+                }
+            }
+        }
+        let sigma = f32::from(shadow.blur_radius).clamp(0.0, 64.0) * 0.5;
+        let blurred = blur_alpha_separable(&scratch, wu, hu, sigma);
+        for (dst, &b) in out_alpha.iter_mut().zip(blurred.iter()) {
+            let src_a = (b * layer_alpha).clamp(0.0, 1.0);
+            *dst = src_a + *dst * (1.0 - src_a);
+        }
+    }
+
+    let mut bgra = vec![0u8; wu * hu * 4];
+    for (i, &a) in out_alpha.iter().enumerate() {
+        bgra[i * 4 + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    Some((pad, width, height, bgra))
+}
+
+fn cursor_shadow_cache() -> &'static Mutex<Vec<CachedCursorShadow>> {
+    static CACHE: OnceLock<Mutex<Vec<CachedCursorShadow>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn cached_cursor_shadow_image(
+    shadows: &[BoxShadow],
+    window: &mut Window,
+) -> Option<(u32, u32, u32, Arc<RenderImage>)> {
+    if shadows.is_empty() {
+        return None;
+    }
+    let key = CursorShadowKey::from_shadows(shadows);
+    {
+        let mut cache = cursor_shadow_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
+            let entry = cache.remove(pos);
+            let out = (entry.pad, entry.width, entry.height, Arc::clone(&entry.image));
+            cache.push(entry);
+            return Some(out);
+        }
+    }
+
+    let icon_alpha = pointer2_filled_alpha()?;
+    let (pad, width, height, bgra) =
+        compose_cursor_shadow_bgra(icon_alpha, CURSOR_ICON_PX, shadows)?;
+    let buffer = ImageBuffer::<ImgRgba<u8>, _>::from_raw(width, height, bgra)?;
+    let image = Arc::new(RenderImage::new(SmallVec::<[ImageFrame; 1]>::from_elem(
+        ImageFrame::new(buffer),
+        1,
+    )));
+
+    let mut cache = cursor_shadow_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= CURSOR_SHADOW_CACHE_LIMIT {
+        let oldest = cache.remove(0);
+        let _ = window.drop_image(oldest.image);
+    }
+    cache.push(CachedCursorShadow {
+        key,
+        pad,
+        width,
+        height,
+        image: Arc::clone(&image),
+    });
+    Some((pad, width, height, image))
+}
+
 fn eval_cubic_bez(p0: Vec2, c1: Vec2, c2: Vec2, p1: Vec2, t: f32) -> Vec2 {
     let inv = 1.0 - t;
     let b0 = inv * inv * inv;
@@ -1181,6 +1424,183 @@ impl Editor {
             .set_pan(next_center);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exec_live_commands(
+        &mut self,
+        commands: Vec<duckx_core::Command>,
+        atomic: bool,
+        label: Option<String>,
+        agent_name: Option<String>,
+        color: Option<String>,
+        instant: bool,
+        strict: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, (&'static str, String)> {
+        let has_plain_paste = commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                duckx_core::Command::Paste {
+                    from_path: None,
+                    bundle_base64: None,
+                    ..
+                }
+            )
+        });
+        let has_copy_or_cut = commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                duckx_core::Command::CopyByKeys { .. } | duckx_core::Command::CutByKeys { .. }
+            )
+        });
+        if has_plain_paste
+            && let crate::clipboard::ClipboardPasteAction::Bundle { bundle, .. } =
+                crate::clipboard::read_clipboard_action(cx)
+        {
+            self.session.set_clipboard(Some(bundle));
+        }
+        let policy = FsPolicy::Unrestricted;
+        let tx_label = label.clone().or_else(|| Some("AI Live".to_string()));
+        let before = duckx_core::CanvasSnapshot::capture(self.session.document());
+        let epoch_before = self.session.epoch();
+        let effective_atomic = atomic || strict;
+        let results = if effective_atomic {
+            self.session
+                .dispatch_batch_atomic_with_policy_and_aliases(
+                    commands.clone(),
+                    tx_label,
+                    &policy,
+                )
+        } else {
+            self.session
+                .dispatch_batch_with_policy_and_aliases(commands.clone(), &policy)
+        };
+        let (results, aliases) = results.map_err(|e| ("exec", e))?;
+
+        if has_copy_or_cut && let Some(bundle) = self.session.clipboard().cloned() {
+            let _ = crate::clipboard::write_objects_to_clipboard(bundle, cx);
+        }
+
+        let lint_report = lint_document(self.session.document(), &LintOptions::default());
+        let critique = lint_report.critique_text();
+        if strict && let Some(crit) = critique {
+            if self.session.epoch() != epoch_before {
+                let _ = self.session.undo();
+            }
+            cx.notify();
+            return Err(("lint", crit));
+        }
+
+        let mut created_bounds = serde_json::Map::new();
+        for res in &results {
+            match res {
+                CommandResult::ObjectCreated { key } => {
+                    if let Some(id) = self.session.document().object_by_key(key)
+                        && let Some(a) = self
+                            .session
+                            .document()
+                            .object_tight_aabb(id)
+                            .or_else(|| self.session.document().world_aabb(id))
+                    {
+                        created_bounds.insert(key.clone(), json!(aabb_array(a)));
+                    }
+                }
+                CommandResult::ObjectsCreated { keys } => {
+                    for key in keys {
+                        if let Some(id) = self.session.document().object_by_key(key)
+                            && let Some(a) = self
+                                .session
+                                .document()
+                                .object_tight_aabb(id)
+                                .or_else(|| self.session.document().world_aabb(id))
+                        {
+                            created_bounds.insert(key.clone(), json!(aabb_array(a)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let derived = extract_derived_cursor_steps(self.session.document(), &commands, &results);
+        let queued_count = derived.len();
+        let now = Instant::now();
+        let parsed_color = color.as_deref().and_then(parse_agent_color);
+        if instant {
+            let track = self.live_bridge.ensure_agent_mut(agent_name, now);
+            if let Some(c) = parsed_color {
+                track.custom_color = Some(c);
+            }
+            if let Some(last) = derived.last() {
+                track.cursor_world = Some(last.target_world);
+            }
+            track.last_activity_at = now;
+            track.dismissed = false;
+        } else if !derived.is_empty() {
+            let viewport_center = self.current_viewport_center();
+            let steps: Vec<QueuedCursorStep> = derived
+                .into_iter()
+                .map(|d: DerivedCursorStep| {
+                    let object_id = d
+                        .object_key
+                        .as_deref()
+                        .and_then(|k| self.session.document().object_by_key(k));
+                    let gesture = extract_draw_gesture(self.session.document(), object_id, &d);
+                    QueuedCursorStep {
+                        highlight_bounds: d.highlight_bounds,
+                        object_id,
+                        is_created: d.is_created,
+                        action_label: d.action_label,
+                        batch_label: label.clone(),
+                        gesture,
+                    }
+                })
+                .collect();
+            self.live_bridge.enqueue_steps(
+                agent_name,
+                parsed_color,
+                steps,
+                label,
+                viewport_center,
+                now,
+            );
+            self.ensure_live_anim_pump(cx);
+        }
+
+        let obs_opts = duckx_core::ObserveOptions {
+            viewport: Some(self.session.context().viewport().world_bounds()),
+            ..Default::default()
+        };
+        let observation = duckx_core::observe_delta_text(
+            &before,
+            self.session.document(),
+            self.session.epoch(),
+            &obs_opts,
+        );
+
+        self.sync_copy_files_after_document_mutation();
+        self.reconcile_pip_windows(cx);
+        cx.notify();
+
+        let mut payload = json!({
+            "ok": true,
+            "results": results,
+            "created_bounds": created_bounds,
+            "queued_steps": queued_count,
+            "epoch": self.session.epoch(),
+            "dirty": self.session.is_dirty(),
+            "file_path": self.doc_io.path.as_ref().map(|p| p.display().to_string()),
+            "observation": observation,
+        });
+        if !aliases.is_empty() {
+            payload["aliases"] =
+                serde_json::Value::Object(duckx_core::batch_aliases_to_json(&aliases));
+        }
+        if let Some(crit) = critique {
+            payload["critique"] = serde_json::Value::String(crit);
+        }
+        Ok(payload)
+    }
+
     fn build_live_context(&self) -> LiveContextSnapshot {
         let viewport = self.session.context().viewport();
         let screen = viewport.screen_size();
@@ -1204,6 +1624,8 @@ impl Editor {
                 })
             })
             .collect();
+        let wb = viewport.world_bounds();
+        let visible_object_count = doc.query_viewport(wb).len();
         LiveContextSnapshot {
             instance_id: self.live_bridge.instance_id.clone(),
             pid: std::process::id(),
@@ -1212,13 +1634,14 @@ impl Editor {
             epoch: self.session.epoch(),
             dirty: self.session.is_dirty(),
             object_count: doc.object_count(),
+            visible_object_count,
             tool: self.session.context().tool().as_id().to_string(),
             mode: format!("{:?}", self.session.context().mode()),
             viewport: LiveViewportSnapshot {
                 center: [center.x, center.y],
                 zoom: viewport.zoom(),
                 screen_size: [screen.x, screen.y],
-                world_bounds: aabb_array(viewport.world_bounds()),
+                world_bounds: aabb_array(wb),
             },
             selection,
             playback_pending: self.live_bridge.pending_count(),
@@ -1469,150 +1892,19 @@ impl Editor {
                 color,
                 instant,
                 strict,
-            } => {
-                let policy = FsPolicy::Unrestricted;
-                let tx_label = label.clone().or_else(|| Some("AI Live".to_string()));
-                let before = duckx_core::CanvasSnapshot::capture(self.session.document());
-                let epoch_before = self.session.epoch();
-                let effective_atomic = atomic || strict;
-                let results = if effective_atomic {
-                    self.session
-                        .dispatch_batch_atomic_with_policy_and_aliases(
-                            commands.clone(),
-                            tx_label,
-                            &policy,
-                        )
-                } else {
-                    self.session
-                        .dispatch_batch_with_policy_and_aliases(commands.clone(), &policy)
-                };
-                let (results, aliases) = match results {
-                    Ok(r) => r,
-                    Err(e) => return LiveResponse::err("exec", e),
-                };
-
-                let lint_report = lint_document(self.session.document(), &LintOptions::default());
-                let critique = lint_report.critique_text();
-                if strict && let Some(crit) = critique {
-                    if self.session.epoch() != epoch_before {
-                        let _ = self.session.undo();
-                    }
-                    cx.notify();
-                    return LiveResponse::err("lint", crit);
-                }
-
-                let mut created_bounds = serde_json::Map::new();
-                for res in &results {
-                    match res {
-                        CommandResult::ObjectCreated { key } => {
-                            if let Some(id) = self.session.document().object_by_key(key)
-                                && let Some(a) = self
-                                    .session
-                                    .document()
-                                    .object_tight_aabb(id)
-                                    .or_else(|| self.session.document().world_aabb(id))
-                            {
-                                created_bounds.insert(key.clone(), json!(aabb_array(a)));
-                            }
-                        }
-                        CommandResult::ObjectsCreated { keys } => {
-                            for key in keys {
-                                if let Some(id) = self.session.document().object_by_key(key)
-                                    && let Some(a) = self
-                                        .session
-                                        .document()
-                                        .object_tight_aabb(id)
-                                        .or_else(|| self.session.document().world_aabb(id))
-                                {
-                                    created_bounds.insert(key.clone(), json!(aabb_array(a)));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                let derived =
-                    extract_derived_cursor_steps(self.session.document(), &commands, &results);
-                let queued_count = derived.len();
-                let now = Instant::now();
-                let parsed_color = color.as_deref().and_then(parse_agent_color);
-                if instant {
-                    let track = self.live_bridge.ensure_agent_mut(agent_name, now);
-                    if let Some(c) = parsed_color {
-                        track.custom_color = Some(c);
-                    }
-                    if let Some(last) = derived.last() {
-                        track.cursor_world = Some(last.target_world);
-                    }
-                    track.last_activity_at = now;
-                    track.dismissed = false;
-                } else if !derived.is_empty() {
-                    let viewport_center = self.current_viewport_center();
-                    let steps: Vec<QueuedCursorStep> = derived
-                        .into_iter()
-                        .map(|d: DerivedCursorStep| {
-                            let object_id = d
-                                .object_key
-                                .as_deref()
-                                .and_then(|k| self.session.document().object_by_key(k));
-                            let gesture =
-                                extract_draw_gesture(self.session.document(), object_id, &d);
-                            QueuedCursorStep {
-                                highlight_bounds: d.highlight_bounds,
-                                object_id,
-                                is_created: d.is_created,
-                                action_label: d.action_label,
-                                batch_label: label.clone(),
-                                gesture,
-                            }
-                        })
-                        .collect();
-                    self.live_bridge.enqueue_steps(
-                        agent_name,
-                        parsed_color,
-                        steps,
-                        label,
-                        viewport_center,
-                        now,
-                    );
-                    self.ensure_live_anim_pump(cx);
-                }
-
-                let obs_opts = duckx_core::ObserveOptions {
-                    viewport: Some(self.session.context().viewport().world_bounds()),
-                    ..Default::default()
-                };
-                let observation = duckx_core::observe_delta_text(
-                    &before,
-                    self.session.document(),
-                    self.session.epoch(),
-                    &obs_opts,
-                );
-
-                self.sync_copy_files_after_document_mutation();
-                self.reconcile_pip_windows(cx);
-                cx.notify();
-
-                let mut payload = json!({
-                    "ok": true,
-                    "results": results,
-                    "created_bounds": created_bounds,
-                    "queued_steps": queued_count,
-                    "epoch": self.session.epoch(),
-                    "dirty": self.session.is_dirty(),
-                    "file_path": self.doc_io.path.as_ref().map(|p| p.display().to_string()),
-                    "observation": observation,
-                });
-                if !aliases.is_empty() {
-                    payload["aliases"] =
-                        serde_json::Value::Object(duckx_core::batch_aliases_to_json(&aliases));
-                }
-                if let Some(crit) = critique {
-                    payload["critique"] = serde_json::Value::String(crit);
-                }
-                LiveResponse::ok(payload)
-            }
+            } => match self.exec_live_commands(
+                commands,
+                atomic,
+                label,
+                agent_name,
+                color,
+                instant,
+                strict,
+                cx,
+            ) {
+                Ok(payload) => LiveResponse::ok(payload),
+                Err((code, msg)) => LiveResponse::err(code, msg),
+            },
             LiveRequest::Inspect {
                 mode,
                 ref_selector,
@@ -1622,6 +1914,7 @@ impl Editor {
                 name,
                 parent,
                 in_rect,
+                in_viewport,
                 full,
                 sockets,
                 text,
@@ -1636,11 +1929,13 @@ impl Editor {
                 name.as_deref(),
                 parent.as_deref(),
                 in_rect,
+                in_viewport,
                 full,
                 sockets,
                 text,
                 width,
                 height,
+                cx,
             ),
             LiveRequest::Save { path } => {
                 let target = path
@@ -2058,13 +2353,36 @@ impl Editor {
         name: Option<&str>,
         parent: Option<&str>,
         in_rect: Option<[f32; 4]>,
+        in_viewport: bool,
         full: bool,
         sockets: bool,
         text: bool,
         width: Option<usize>,
         height: Option<usize>,
+        cx: &Context<Self>,
     ) -> LiveResponse {
+        if mode == "clipboard" {
+            let bundle = match crate::clipboard::read_clipboard_action(cx) {
+                crate::clipboard::ClipboardPasteAction::Bundle { bundle, .. } => Some(bundle),
+                _ => self.session.clipboard().cloned(),
+            };
+            return LiveResponse::ok(duckx_core::inspect_clipboard_json(bundle.as_ref(), full));
+        }
         let doc = self.session.document();
+        if mode == "viewport" {
+            let vp = self.session.context().viewport();
+            return if text {
+                LiveResponse::ok(json!({ "text": duckx_core::format_viewport_text(doc, &vp) }))
+            } else {
+                LiveResponse::ok(duckx_core::inspect_viewport_json(doc, &vp, true))
+            };
+        }
+        let in_rect = in_rect.or_else(|| {
+            in_viewport.then(|| {
+                let wb = self.session.context().viewport().world_bounds();
+                [wb.min.x, wb.min.y, wb.width(), wb.height()]
+            })
+        });
         let opts = InspectOptions {
             include_data: full,
             include_sockets: sockets,
@@ -2410,6 +2728,7 @@ impl Editor {
         &self,
         theme: &Theme,
         density: Density,
+        window: &mut Window,
     ) -> Option<AnyElement> {
         let now = Instant::now();
         if !self.live_bridge.is_visible(now) {
@@ -2555,6 +2874,8 @@ impl Editor {
         }
 
         // Paint cursors on top of strokes and pulses.
+        let cursor_shadows = floating_drag_shadows(theme);
+        let cursor_shadow_tex = cached_cursor_shadow_image(&cursor_shadows, window);
         for name in &self.live_bridge.agent_order {
             let Some(track) = self.live_bridge.agents.get(name) else {
                 continue;
@@ -2569,74 +2890,65 @@ impl Editor {
             let accent = resolve_agent_color(track, theme);
             let border = cursor_border_color(theme);
             let badge_fg = cursor_badge_text_color(accent);
-            let shadow_color = match theme.appearance {
-                Appearance::Light => Color::rgb8(0, 0, 0).with_alpha(0.22),
-                Appearance::Dark => Color::rgb8(0, 0, 0).with_alpha(0.45),
-            };
             let label = track.label();
+            let mut pointer_box = div().relative().w(px(44.0)).h(px(44.0));
+            if let Some((pad, sw, sh, ref shadow_img)) = cursor_shadow_tex {
+                pointer_box = pointer_box.child(
+                    div()
+                        .absolute()
+                        .left(px(-(pad as f32)))
+                        .top(px(-(pad as f32)))
+                        .w(px(sw as f32))
+                        .h(px(sh as f32))
+                        .child(img(Arc::clone(shadow_img)).size_full()),
+                );
+            }
+            pointer_box = pointer_box
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(2.0))
+                        .top(px(2.0))
+                        .child(
+                            Icon::new("pointer-2")
+                                .filled()
+                                .size(px(40.0))
+                                .color(accent)
+                                .theme(theme.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .child(
+                            Icon::new("pointer-2")
+                                .outline()
+                                .size(px(44.0))
+                                .color(border)
+                                .theme(theme.clone()),
+                        ),
+                );
             root = root.child(
                 div()
                     .absolute()
-                    .left(px(screen.x - 6.0))
-                    .top(px(screen.y - 6.0))
+                    .left(px(screen.x - 5.0))
+                    .top(px(screen.y - 5.0))
                     .flex()
                     .flex_row()
                     .items_start()
+                    .child(pointer_box)
                     .child(
                         div()
-                            .relative()
-                            .w(px(44.0))
-                            .h(px(44.0))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(0.0))
-                                    .top(px(2.5))
-                                    .child(
-                                        Icon::new("pointer")
-                                            .filled()
-                                            .size(px(44.0))
-                                            .color(shadow_color)
-                                            .theme(theme.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(1.0))
-                                    .top(px(1.0))
-                                    .child(
-                                        Icon::new("pointer")
-                                            .filled()
-                                            .size(px(42.0))
-                                            .color(accent)
-                                            .theme(theme.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(0.0))
-                                    .top(px(0.0))
-                                    .child(
-                                        Icon::new("pointer")
-                                            .outline()
-                                            .size(px(44.0))
-                                            .color(border)
-                                            .theme(theme.clone()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .mt(px(28.0))
-                            .ml(px(-6.0))
+                            .mt(px(26.0))
+                            .ml(px(-10.0))
                             .child(
                                 Frame::small()
                                     .fill(accent)
                                     .border_color(border)
                                     .bordered(true)
-                                    .elevation(Elevation::Floating)
+                                    .shadows(cursor_shadows.clone())
                                     .theme(theme.clone())
                                     .density(density)
                                     .child(
@@ -3106,5 +3418,86 @@ mod tests {
             cursor_badge_text_color(Color::rgb8(250, 204, 21)),
             Color::rgb8(17, 24, 39)
         );
+    }
+
+    #[test]
+    fn floating_drag_shadows_match_palette_preview_contract() {
+        for theme in [Theme::duckx_light(), Theme::duckx_dark()] {
+            let shadows = floating_drag_shadows(&theme);
+            assert_eq!(shadows.len(), 2);
+            assert_eq!(shadows[1].offset, point(px(0.0), px(3.0)));
+            assert_eq!(shadows[1].blur_radius, px(8.0));
+            let expected_alpha = (theme.panel_shadow_opacity * 1.6).clamp(0.12, 0.35);
+            assert!((shadows[1].color.a - expected_alpha).abs() < 1e-5);
+        }
+
+        let mut flat_theme = Theme::duckx_light();
+        flat_theme.panel_shadow_opacity = 0.0;
+        assert!(floating_drag_shadows(&flat_theme).is_empty());
+    }
+
+    #[test]
+    fn compose_cursor_shadow_bgra_pads_offsets_and_stays_black() {
+        let size = 16u32;
+        let mut alpha = vec![0.0f32; (size * size) as usize];
+        for y in 6..10 {
+            for x in 6..10 {
+                alpha[y * size as usize + x] = 1.0;
+            }
+        }
+
+        assert!(compose_cursor_shadow_bgra(&alpha, size, &[]).is_none());
+
+        let shadows = floating_drag_shadows(&Theme::duckx_dark());
+        let (pad, w, h, bgra) =
+            compose_cursor_shadow_bgra(&alpha, size, &shadows).expect("shadow buffer");
+        assert!(pad >= 4);
+        assert_eq!(w, size + 2 * pad);
+        assert_eq!(h, size + 2 * pad);
+        assert_eq!(bgra.len(), (w * h * 4) as usize);
+
+        for px in bgra.as_chunks::<4>().0 {
+            assert_eq!(px[0], 0);
+            assert_eq!(px[1], 0);
+            assert_eq!(px[2], 0);
+        }
+
+        // Peak alpha should sit below the centered source block due to positive y offsets.
+        let mut peak_a = 0u8;
+        let mut peak_y = 0u32;
+        for y in 0..h {
+            for x in 0..w {
+                let a = bgra[((y * w + x) * 4 + 3) as usize];
+                if a > peak_a {
+                    peak_a = a;
+                    peak_y = y;
+                }
+            }
+        }
+        assert!(peak_a > 0);
+        let source_center_y = pad + 8;
+        assert!(peak_y >= source_center_y);
+
+        // Outer border pixels remain unclipped (zero or near-zero alpha).
+        for x in 0..w {
+            assert!(bgra[(x * 4 + 3) as usize] <= 1);
+            assert!(bgra[(((h - 1) * w + x) * 4 + 3) as usize] <= 1);
+        }
+        for y in 0..h {
+            assert!(bgra[(y * w * 4 + 3) as usize] <= 1);
+            assert!(bgra[((y * w + (w - 1)) * 4 + 3) as usize] <= 1);
+        }
+    }
+
+    #[test]
+    fn pointer2_filled_icon_asset_loads_and_parses() {
+        let path = Icon::asset_path("pointer-2", IconVariant::Filled);
+        let bytes = FilesystemAssets::discover()
+            .load(&path)
+            .expect("asset load ok")
+            .expect("pointer-2 filled svg present");
+        let tree = duckx_render::parse_svg_tree(&bytes).expect("valid SVG");
+        assert!(tree.size().width() > 0.0);
+        assert!(tree.size().height() > 0.0);
     }
 }

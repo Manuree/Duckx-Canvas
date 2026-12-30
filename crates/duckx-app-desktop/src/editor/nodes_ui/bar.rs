@@ -168,7 +168,6 @@ impl Editor {
             return None;
         }
         let view = cx.entity();
-        let get_socket_active = self.nodes.tool_mode == NodeToolMode::GetSocket;
         let active_place_kind = match self.nodes.tool_mode {
             NodeToolMode::Place(kind) => Some(kind),
             _ => None,
@@ -177,29 +176,7 @@ impl Editor {
         let mut bar = ObjectBar::empty()
             .id("canvas-node-tool-bar")
             .theme(theme.clone())
-            .density(density)
-            .section([ObjectBarItem::button("node-get-socket", "Pull Socket")
-                .icon("plug")
-                .selected(get_socket_active)
-                .tooltip("Pull Socket — Click a canvas object to pull an output wire")
-                .on_click({
-                    let view = view.clone();
-                    move |_, cx| {
-                        view.update(cx, |this, cx| {
-                            this.nodes.open_category = None;
-                            this.nodes.open_subcategory = None;
-                            this.nodes.addons_menu_open = false;
-                            this.nodes.tool_mode =
-                                if this.nodes.tool_mode == NodeToolMode::GetSocket {
-                                    NodeToolMode::Idle
-                                } else {
-                                    NodeToolMode::GetSocket
-                                };
-                            this.nodes.flow = NodeConnectFlow::Idle;
-                            cx.notify();
-                        });
-                    }
-                })]);
+            .density(density);
 
         let mut category_items: Vec<ObjectBarItem> = NodeCategory::ALL
             .into_iter()

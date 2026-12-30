@@ -323,6 +323,45 @@ impl Editor {
                         );
                     }
                 }
+                NodeKind::ToText => {
+                    let next_ty = match src_def.ty {
+                        SocketType::Number => Some(duckx_core::ToTextDataType::Number),
+                        SocketType::Bool => Some(duckx_core::ToTextDataType::Bool),
+                        SocketType::Vec2 => Some(duckx_core::ToTextDataType::Vec2),
+                        SocketType::Color => Some(duckx_core::ToTextDataType::Color),
+                        _ => None,
+                    };
+                    if let Some(data_type) = next_ty
+                        && let Some(Payload::Node(node)) =
+                            self.session.document().object_payload(id)
+                        && let NodeParams::ToText {
+                            number,
+                            bool_val,
+                            vec2,
+                            color,
+                            decimals,
+                            pad_width,
+                            color_format,
+                            ..
+                        } = node.params
+                    {
+                        self.set_node_params(
+                            id,
+                            NodeParams::ToText {
+                                data_type,
+                                number,
+                                bool_val,
+                                vec2,
+                                color,
+                                decimals,
+                                pad_width,
+                                color_format,
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                }
                 NodeKind::Compare => {
                     let cmp_ty = match src_def.ty {
                         SocketType::Number => Some(duckx_core::CompareDataType::Number),
@@ -604,6 +643,12 @@ fn kind_accepts(kind: NodeKind, ty: SocketType) -> bool {
         return matches!(
             ty,
             SocketType::Number | SocketType::Vec2 | SocketType::Color | SocketType::Text
+        );
+    }
+    if kind == NodeKind::ToText {
+        return matches!(
+            ty,
+            SocketType::Number | SocketType::Bool | SocketType::Vec2 | SocketType::Color
         );
     }
     let node = NodePayload::new(kind);

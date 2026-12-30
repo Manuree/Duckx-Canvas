@@ -42,6 +42,9 @@ pub struct Session {
     pub(crate) transaction: Option<ActiveTransaction>,
     pub(crate) event_recording: bool,
     pub(crate) events: Vec<SessionEvent>,
+    /// In-session portable clipboard buffer (preserved across `replace_document` so
+    /// copy-from-A -> open-B -> paste-into-B works in headless/MCP sessions).
+    pub(crate) clipboard: Option<crate::clipboard::ClipboardBundle>,
 }
 
 impl Session {
@@ -58,7 +61,18 @@ impl Session {
             transaction: None,
             event_recording: false,
             events: Vec::new(),
+            clipboard: None,
         }
+    }
+
+    /// Returns the in-session clipboard bundle, if any.
+    pub fn clipboard(&self) -> Option<&crate::clipboard::ClipboardBundle> {
+        self.clipboard.as_ref()
+    }
+
+    /// Replaces or clears the in-session clipboard bundle.
+    pub fn set_clipboard(&mut self, bundle: Option<crate::clipboard::ClipboardBundle>) {
+        self.clipboard = bundle;
     }
 
     /// Current revision epoch of the document.

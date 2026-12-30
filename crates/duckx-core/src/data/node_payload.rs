@@ -5,6 +5,7 @@
 
 use std::hash::{Hash, Hasher};
 
+use super::ascii_convert::AsciiImageOptions;
 use super::bool_nodes::{
     CompareDataType, CompareOp, CompareVecMode, DEFAULT_COMPARE_EPSILON, LogicOp,
     sanitize_compare_epsilon,
@@ -18,6 +19,11 @@ use super::photo_nodes::{
     LightParams, Lut3dParams, OffsetParams, PhotoMaskParams, PresenceParams, ScopesParams,
     SharpenParams, ToneCurveParams, VignetteParams, WhiteBalanceParams,
 };
+use super::text_nodes::{
+    DEFAULT_TEMPLATE_SLOTS, DEFAULT_TEXT_WRAP_WIDTH, ImageToTextParams, MAX_TEMPLATE_SLOTS,
+    MAX_TEXT_DECIMALS, MAX_TEXT_PAD_WIDTH, MAX_TEXT_WRAP_WIDTH, ParseTextTarget, SliceSplitMode,
+    TextMatchOp, TextToImageParams, TextTransformOp, ToTextColorFormat, ToTextDataType,
+};
 use crate::data::nodes::{SocketDef, SocketDir, SocketKey, SocketType};
 
 /// Toolbar subcategory grouping for nested flyout menus under a [`NodeCategory`].
@@ -30,6 +36,10 @@ pub enum NodeSubcategory {
     MathScalar,
     Vector,
     BooleanLogic,
+    TextInputConvert,
+    TextComposeEdit,
+    TextInspectMatch,
+    TextImageBridge,
 }
 
 impl NodeSubcategory {
@@ -42,6 +52,10 @@ impl NodeSubcategory {
             Self::MathScalar => "math_scalar",
             Self::Vector => "vector",
             Self::BooleanLogic => "boolean_logic",
+            Self::TextInputConvert => "text_input_convert",
+            Self::TextComposeEdit => "text_compose_edit",
+            Self::TextInspectMatch => "text_inspect_match",
+            Self::TextImageBridge => "text_image_bridge",
         }
     }
 
@@ -54,6 +68,10 @@ impl NodeSubcategory {
             Self::MathScalar => "Math",
             Self::Vector => "Vector",
             Self::BooleanLogic => "Boolean & Logic",
+            Self::TextInputConvert => "Input & Convert",
+            Self::TextComposeEdit => "Compose & Edit",
+            Self::TextInspectMatch => "Inspect & Match",
+            Self::TextImageBridge => "Image & Text",
         }
     }
 
@@ -66,6 +84,10 @@ impl NodeSubcategory {
             Self::MathScalar => "math-function",
             Self::Vector => "vector-triangle",
             Self::BooleanLogic => "git-branch",
+            Self::TextInputConvert => "arrows-exchange",
+            Self::TextComposeEdit => "letter-case",
+            Self::TextInspectMatch => "search",
+            Self::TextImageBridge => "photo-scan",
         }
     }
 }
@@ -78,16 +100,20 @@ pub enum NodeCategory {
     /// Vector path geometry. Path objects on the canvas stay on the Path tool;
     /// this shelf is for nodes that read or write a path socket.
     Path,
+    Text,
     Math,
+    Ai,
     Utilities,
 }
 
 impl NodeCategory {
-    pub const ALL: [NodeCategory; 5] = [
+    pub const ALL: [NodeCategory; 7] = [
         NodeCategory::InputOutput,
         NodeCategory::ImageProcessing,
         NodeCategory::Path,
+        NodeCategory::Text,
         NodeCategory::Math,
+        NodeCategory::Ai,
         NodeCategory::Utilities,
     ];
 
@@ -96,17 +122,21 @@ impl NodeCategory {
             Self::InputOutput => "input_output",
             Self::ImageProcessing => "image_processing",
             Self::Path => "path",
+            Self::Text => "text",
             Self::Math => "math",
+            Self::Ai => "ai",
             Self::Utilities => "utilities",
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::InputOutput => "Input / Output",
+            Self::InputOutput => "I/O",
             Self::ImageProcessing => "Image",
             Self::Path => "Path",
+            Self::Text => "Text",
             Self::Math => "Math & Logic",
+            Self::Ai => "AI",
             Self::Utilities => "Utilities",
         }
     }
@@ -124,6 +154,12 @@ impl NodeCategory {
                 NodeSubcategory::Vector,
                 NodeSubcategory::BooleanLogic,
             ],
+            Self::Text => &[
+                NodeSubcategory::TextInputConvert,
+                NodeSubcategory::TextComposeEdit,
+                NodeSubcategory::TextInspectMatch,
+                NodeSubcategory::TextImageBridge,
+            ],
             _ => &[],
         }
     }
@@ -133,10 +169,120 @@ impl NodeCategory {
             Self::InputOutput => "arrows-left-right",
             Self::ImageProcessing => "photo",
             Self::Path => "vector-spline",
+            Self::Text => "typography",
             Self::Math => "calculator",
+            Self::Ai => "sparkles",
             Self::Utilities => "tools",
         }
     }
+}
+
+/// Output mode for [`NodeKind::Ai`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AiOutputMode {
+    #[default]
+    Auto,
+    Text,
+    Image,
+    Svg,
+    Any,
+}
+
+impl AiOutputMode {
+    pub const ALL: [AiOutputMode; 5] = [
+        Self::Auto,
+        Self::Text,
+        Self::Image,
+        Self::Svg,
+        Self::Any,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Svg => "svg",
+            Self::Any => "any",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Text => "Text",
+            Self::Image => "Image",
+            Self::Svg => "SVG",
+            Self::Any => "Any",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "text" => Some(Self::Text),
+            "image" => Some(Self::Image),
+            "svg" => Some(Self::Svg),
+            "any" => Some(Self::Any),
+            _ => None,
+        }
+    }
+}
+
+/// A single attachment item stored on [`NodeKind::Prompt`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PromptAttachment {
+    /// Live reference to an object on canvas via its persistent [`Object::key`](crate::Object::key).
+    CanvasObject { key: String },
+    /// Local filesystem path (lazy-read only when the AI node runs).
+    File { path: String },
+}
+
+impl PromptAttachment {
+    /// Trims surrounding whitespace, returning `None` if the key/path is empty.
+    pub fn normalized(self) -> Option<Self> {
+        match self {
+            Self::CanvasObject { key } => {
+                let k = key.trim();
+                (!k.is_empty()).then(|| Self::CanvasObject { key: k.to_string() })
+            }
+            Self::File { path } => {
+                let p = path.trim();
+                (!p.is_empty()).then(|| Self::File { path: p.to_string() })
+            }
+        }
+    }
+
+    pub fn canvas_key(&self) -> Option<&str> {
+        match self {
+            Self::CanvasObject { key } => Some(key.as_str()),
+            Self::File { .. } => None,
+        }
+    }
+
+    pub fn file_path(&self) -> Option<&str> {
+        match self {
+            Self::File { path } => Some(path.as_str()),
+            Self::CanvasObject { .. } => None,
+        }
+    }
+}
+
+/// Parameters and cached outputs for [`NodeKind::Ai`].
+///
+/// Heavy image bytes are stored in `Document`'s deduplicated `AssetStore` and
+/// referenced only by `last_image_asset`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AiNodeParams {
+    pub system_prompt: String,
+    pub provider_id: String,
+    pub model: String,
+    pub output_mode: AiOutputMode,
+    pub last_text: String,
+    pub last_svg: String,
+    pub last_any: String,
+    pub last_image_asset: Option<crate::AssetId>,
 }
 
 /// Maximum number of custom channels supported on a [`NodeKind::Channels`] node.
@@ -1078,6 +1224,7 @@ pub enum NodeKind {
     DepthOfField,
     Filters,
     Noise,
+    ImageToAscii,
     // Image Processing — Geometry & Lens
     CropStraighten,
     LensCorrection,
@@ -1096,6 +1243,19 @@ pub enum NodeKind {
     // Path
     CreateOutline,
     FillStroke,
+    // Text
+    Text,
+    ToText,
+    ParseText,
+    JoinText,
+    TextTemplate,
+    ReplaceText,
+    TextTransform,
+    SliceSplitText,
+    TextInfo,
+    TextMatch,
+    TextToImage,
+    ImageToText,
     // Math & Logic
     Math,
     VectorMath,
@@ -1107,6 +1267,9 @@ pub enum NodeKind {
     Logic,
     Compare,
     IfElse,
+    // AI
+    Prompt,
+    Ai,
     // Utilities
     NodeGroup,
     /// Compact auto-typed wire hub (1 input -> N outputs).
@@ -1120,7 +1283,7 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 55] = [
+    pub const ALL: [NodeKind; 70] = [
         NodeKind::ImageOutput,
         NodeKind::Value,
         NodeKind::Output,
@@ -1151,6 +1314,7 @@ impl NodeKind {
         NodeKind::DepthOfField,
         NodeKind::Filters,
         NodeKind::Noise,
+        NodeKind::ImageToAscii,
         // Geometry & Lens
         NodeKind::CropStraighten,
         NodeKind::LensCorrection,
@@ -1169,6 +1333,19 @@ impl NodeKind {
         // Path
         NodeKind::CreateOutline,
         NodeKind::FillStroke,
+        // Text
+        NodeKind::Text,
+        NodeKind::ToText,
+        NodeKind::ParseText,
+        NodeKind::JoinText,
+        NodeKind::TextTemplate,
+        NodeKind::ReplaceText,
+        NodeKind::TextTransform,
+        NodeKind::SliceSplitText,
+        NodeKind::TextInfo,
+        NodeKind::TextMatch,
+        NodeKind::TextToImage,
+        NodeKind::ImageToText,
         // Math & Logic
         NodeKind::Math,
         NodeKind::VectorMath,
@@ -1180,6 +1357,9 @@ impl NodeKind {
         NodeKind::Logic,
         NodeKind::Compare,
         NodeKind::IfElse,
+        // AI
+        NodeKind::Prompt,
+        NodeKind::Ai,
         // Utilities
         NodeKind::NodeGroup,
         NodeKind::Reroute,
@@ -1239,6 +1419,16 @@ impl NodeKind {
             Self::Boolean | Self::Logic | Self::Compare | Self::IfElse => {
                 Some(NodeSubcategory::BooleanLogic)
             }
+            Self::Text | Self::ToText | Self::ParseText => Some(NodeSubcategory::TextInputConvert),
+            Self::JoinText
+            | Self::TextTemplate
+            | Self::ReplaceText
+            | Self::TextTransform
+            | Self::SliceSplitText => Some(NodeSubcategory::TextComposeEdit),
+            Self::TextInfo | Self::TextMatch => Some(NodeSubcategory::TextInspectMatch),
+            Self::ImageToAscii | Self::TextToImage | Self::ImageToText => {
+                Some(NodeSubcategory::TextImageBridge)
+            }
             _ => None,
         }
     }
@@ -1287,6 +1477,19 @@ impl NodeKind {
             | Self::Rasterize
             | Self::Scopes => NodeCategory::ImageProcessing,
             Self::CreateOutline | Self::FillStroke => NodeCategory::Path,
+            Self::ImageToAscii
+            | Self::Text
+            | Self::ToText
+            | Self::ParseText
+            | Self::JoinText
+            | Self::TextTemplate
+            | Self::ReplaceText
+            | Self::TextTransform
+            | Self::SliceSplitText
+            | Self::TextInfo
+            | Self::TextMatch
+            | Self::TextToImage
+            | Self::ImageToText => NodeCategory::Text,
             Self::Math
             | Self::VectorMath
             | Self::MapRange
@@ -1297,6 +1500,7 @@ impl NodeKind {
             | Self::Logic
             | Self::Compare
             | Self::IfElse => NodeCategory::Math,
+            Self::Prompt | Self::Ai => NodeCategory::Ai,
             Self::NodeGroup | Self::Reroute | Self::Custom => NodeCategory::Utilities,
             Self::GroupInput | Self::GroupOutput => NodeCategory::InputOutput,
         }
@@ -1342,6 +1546,7 @@ impl NodeKind {
             Self::Tile => "tile",
             Self::DepthOfField => "depth_of_field",
             Self::Noise => "noise",
+            Self::ImageToAscii => "image_to_ascii",
             Self::PhotoMask => "photo_mask",
             Self::Rasterize => "rasterize",
             Self::Scopes => "scopes",
@@ -1355,12 +1560,26 @@ impl NodeKind {
             Self::Logic => "logic",
             Self::Compare => "compare",
             Self::IfElse => "if_else",
+            Self::Prompt => "prompt",
+            Self::Ai => "ai",
             Self::NodeGroup => "node_group",
             Self::Reroute => "reroute",
             Self::GroupInput => "group_input",
             Self::GroupOutput => "group_output",
             Self::CreateOutline => "create_outline",
             Self::FillStroke => "fill_stroke",
+            Self::Text => "text",
+            Self::ToText => "to_text",
+            Self::ParseText => "parse_text",
+            Self::JoinText => "join_text",
+            Self::TextTemplate => "text_template",
+            Self::ReplaceText => "replace_text",
+            Self::TextTransform => "text_transform",
+            Self::SliceSplitText => "slice_split_text",
+            Self::TextInfo => "text_info",
+            Self::TextMatch => "text_match",
+            Self::TextToImage => "text_to_image",
+            Self::ImageToText => "image_to_text",
             Self::Custom => "custom",
         }
     }
@@ -1405,6 +1624,7 @@ impl NodeKind {
             "tile" => Some(Self::Tile),
             "depth_of_field" => Some(Self::DepthOfField),
             "noise" => Some(Self::Noise),
+            "image_to_ascii" | "ascii" => Some(Self::ImageToAscii),
             "photo_mask" => Some(Self::PhotoMask),
             "rasterize" => Some(Self::Rasterize),
             "scopes" | "histogram" => Some(Self::Scopes),
@@ -1418,12 +1638,28 @@ impl NodeKind {
             "logic" | "boolean_math" => Some(Self::Logic),
             "compare" => Some(Self::Compare),
             "if_else" => Some(Self::IfElse),
+            "prompt" | "ai_prompt" => Some(Self::Prompt),
+            "ai" | "llm" | "ai_agent" => Some(Self::Ai),
             "node_group" => Some(Self::NodeGroup),
             "reroute" | "junction" | "hub" => Some(Self::Reroute),
             "group_input" => Some(Self::GroupInput),
             "group_output" => Some(Self::GroupOutput),
             "create_outline" => Some(Self::CreateOutline),
             "fill_stroke" => Some(Self::FillStroke),
+            "text" | "string" | "text_input" => Some(Self::Text),
+            "to_text" | "to_string" | "format_value" => Some(Self::ToText),
+            "parse_text" | "text_to_value" | "parse_number" => Some(Self::ParseText),
+            "join_text" | "join_strings" | "concat" => Some(Self::JoinText),
+            "text_template" | "template" | "format_text" => Some(Self::TextTemplate),
+            "replace_text" | "replace" | "string_replace" => Some(Self::ReplaceText),
+            "text_transform" | "string_ops" | "case" => Some(Self::TextTransform),
+            "slice_split_text" | "slice_text" | "split_text" | "substring" => {
+                Some(Self::SliceSplitText)
+            }
+            "text_info" | "string_length" | "text_stats" => Some(Self::TextInfo),
+            "text_match" | "string_match" | "contains" | "regex_match" => Some(Self::TextMatch),
+            "text_to_image" | "render_text" | "text_image" => Some(Self::TextToImage),
+            "image_to_text" | "ocr" | "ocr_node" | "extract_text" => Some(Self::ImageToText),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -1469,6 +1705,7 @@ impl NodeKind {
             Self::Tile => "Tile",
             Self::DepthOfField => "Depth of Field",
             Self::Noise => "Noise",
+            Self::ImageToAscii => "Image to ASCII",
             Self::PhotoMask => "Photo Mask",
             Self::Rasterize => "Rasterize",
             Self::Scopes => "Scopes",
@@ -1482,12 +1719,26 @@ impl NodeKind {
             Self::Logic => "Boolean Math",
             Self::Compare => "Compare",
             Self::IfElse => "If...Else",
+            Self::Prompt => "Prompt",
+            Self::Ai => "AI",
             Self::NodeGroup => "Node Group",
             Self::Reroute => "Reroute",
             Self::GroupInput => "Group Input",
             Self::GroupOutput => "Group Output",
             Self::CreateOutline => "Create Outline",
             Self::FillStroke => "Fill & Stroke",
+            Self::Text => "Text",
+            Self::ToText => "To Text",
+            Self::ParseText => "Parse Text",
+            Self::JoinText => "Join Text",
+            Self::TextTemplate => "Template",
+            Self::ReplaceText => "Replace Text",
+            Self::TextTransform => "Text Transform",
+            Self::SliceSplitText => "Slice & Split",
+            Self::TextInfo => "Text Info",
+            Self::TextMatch => "Text Match",
+            Self::TextToImage => "Text to Image",
+            Self::ImageToText => "Image to Text (OCR)",
             Self::Custom => "Plugin Node",
         }
     }
@@ -1532,6 +1783,7 @@ impl NodeKind {
             Self::Tile => "grid-pattern",
             Self::DepthOfField => "aperture",
             Self::Noise => "grain",
+            Self::ImageToAscii => "photo-scan",
             Self::PhotoMask => "mask",
             Self::Rasterize => "photo",
             Self::Scopes => "chart-histogram",
@@ -1545,12 +1797,26 @@ impl NodeKind {
             Self::Logic => "logic-and",
             Self::Compare => "scale",
             Self::IfElse => "git-branch",
+            Self::Prompt => "prompt",
+            Self::Ai => "sparkles",
             Self::NodeGroup => "box",
             Self::Reroute => "circle-dot",
             Self::GroupInput => "login-2",
             Self::GroupOutput => "logout-2",
             Self::CreateOutline => "vector-bezier",
             Self::FillStroke => "brush",
+            Self::Text => "letter-t",
+            Self::ToText => "arrows-exchange",
+            Self::ParseText => "number-123",
+            Self::JoinText => "arrows-join-2",
+            Self::TextTemplate => "braces",
+            Self::ReplaceText => "replace",
+            Self::TextTransform => "letter-case",
+            Self::SliceSplitText => "scissors",
+            Self::TextInfo => "info-circle",
+            Self::TextMatch => "search",
+            Self::TextToImage => "text-caption",
+            Self::ImageToText => "text-recognition",
             Self::Custom => "plug",
         }
     }
@@ -1621,6 +1887,9 @@ impl NodeKind {
             Self::Noise => {
                 "Procedural noise image. Kind, fractal, and color stay on the node. Number sockets drive scale, seed, and the rest. A wired image sets the size and can warp the field."
             }
+            Self::ImageToAscii => {
+                "Converts a connected RGBA image into ASCII art and drives connected Ascii Artboard or Text objects."
+            }
             Self::PhotoMask => "Generates linear gradient, radial gradient, luminosity range, or color range grayscale masks.",
             Self::Rasterize => {
                 "Bakes one connected canvas object into an RGBA image. Scale is pixels per canvas unit, from 0.25 to 64. The long edge still stops at 4096. This does not use the context menu's automatic photo density."
@@ -1648,6 +1917,8 @@ impl NodeKind {
             Self::IfElse => {
                 "Switches between True and False branches based on Condition. Evaluates only the active branch."
             }
+            Self::Prompt => "Multimodal prompt with text and attachments (canvas objects or local files). Wire into an AI node's Prompt socket.",
+            Self::Ai => "Runs a configured AI provider manually when triggered. Wire a Prompt node into its Prompt socket (or wire Text, Image, SVG, or File inputs directly). Outputs Text, Image, Path, and Any.",
             Self::NodeGroup => {
                 "Groups inner nodes. Pin a parameter to expose an input. Publish an output for a socket that leaves the group."
             }
@@ -1662,6 +1933,18 @@ impl NodeKind {
             Self::FillStroke => {
                 "Paints fill and stroke onto a vector path and writes that path to connected path objects."
             }
+            Self::Text => "Constant text string value (single-line or multi-line).",
+            Self::ToText => "Formats a Number, Boolean, Vector, or Color into a Text string.",
+            Self::ParseText => "Parses a Text string into a Number, Boolean, or Color with a fallback and Valid flag.",
+            Self::JoinText => "Joins multiple wired Text inputs together with a delimiter.",
+            Self::TextTemplate => "Fills placeholders like {a}, {b} (or {0}, {1}) with wired values of any lightweight type.",
+            Self::ReplaceText => "Finds and replaces plain text or regular expressions ($1 captures supported).",
+            Self::TextTransform => "Transforms text case, whitespace, lines, slugify, or strips basic Markdown.",
+            Self::SliceSplitText => "Slices characters, splits and picks by index, selects a line, or extracts via regex.",
+            Self::TextInfo => "Measures character, word, and line counts plus empty status.",
+            Self::TextMatch => "Tests Contains, Starts With, Ends With, Equals, Regex Match, or Is Empty.",
+            Self::TextToImage => "Renders inline or wired text directly to an RGBA image with font, alignment, color, background, and padding.",
+            Self::ImageToText => "Extracts text from a connected image using OpenThai 2.2, PP-OCRv6, ocrs, or AI Vision when triggered.",
             Self::Custom => "Plugin-defined processing node.",
         }
     }
@@ -1683,6 +1966,17 @@ impl NodeKind {
                 | Self::Logic
                 | Self::Compare
                 | Self::IfElse
+                | Self::Text
+                | Self::ToText
+                | Self::ParseText
+                | Self::JoinText
+                | Self::TextTemplate
+                | Self::ReplaceText
+                | Self::TextTransform
+                | Self::SliceSplitText
+                | Self::TextInfo
+                | Self::TextMatch
+                | Self::Prompt
                 | Self::NodeGroup
                 | Self::Reroute
                 | Self::GroupInput
@@ -1692,7 +1986,7 @@ impl NodeKind {
 
     /// True for terminal sink nodes that trigger upstream image evaluation.
     pub const fn is_sink(self) -> bool {
-        matches!(self, Self::ImageOutput)
+        matches!(self, Self::ImageOutput | Self::ImageToAscii)
     }
 
     pub const fn default_width(self) -> f32 {
@@ -1704,7 +1998,14 @@ impl NodeKind {
             | Self::Boolean
             | Self::GroupInput
             | Self::GroupOutput => 200.0,
-            Self::MapRange | Self::Compare | Self::IfElse => 248.0,
+            Self::MapRange
+            | Self::Compare
+            | Self::IfElse
+            | Self::Text
+            | Self::TextTemplate
+            | Self::ReplaceText
+            | Self::SliceSplitText
+            | Self::TextMatch => 248.0,
             Self::ChromaKey
             | Self::VectorMath
             | Self::Light
@@ -1720,14 +2021,17 @@ impl NodeKind {
             | Self::ColorCalibration
             | Self::Offset => 260.0,
             Self::ImageOutput
+            | Self::ImageToAscii
+            | Self::TextToImage
+            | Self::ImageToText
             | Self::CropStraighten
             | Self::LensCorrection
             | Self::PhotoMask => 264.0,
-            Self::Blank | Self::BlendingEffect | Self::ToneCurve | Self::ColorMixer | Self::Scopes => 280.0,
+            Self::Blank | Self::BlendingEffect | Self::ToneCurve | Self::ColorMixer | Self::Scopes | Self::Prompt => 280.0,
             Self::ColorRamp => 288.0,
             Self::ColorGrading => 292.0,
             Self::Tile => 300.0,
-            Self::DepthOfField => 320.0,
+            Self::DepthOfField | Self::Ai => 320.0,
             _ => 240.0,
         }
     }
@@ -3173,6 +3477,7 @@ pub enum NodeParams {
         filter: FilterMode,
         radius: f32,
     },
+    ImageToAscii(AsciiImageOptions),
     ResizeImage {
         filter: ResizeFilter,
         fit: ResizeFit,
@@ -3302,6 +3607,73 @@ pub enum NodeParams {
     BlackAndWhite(BlackAndWhiteParams),
     ColorCalibration(ColorCalibrationParams),
     Scopes(ScopesParams),
+    Prompt {
+        text: String,
+        attachments: Vec<PromptAttachment>,
+    },
+    Ai(AiNodeParams),
+    Text {
+        value: String,
+    },
+    ToText {
+        data_type: ToTextDataType,
+        number: f32,
+        bool_val: bool,
+        vec2: [f32; 2],
+        color: [f32; 4],
+        decimals: i32,
+        pad_width: u8,
+        color_format: ToTextColorFormat,
+    },
+    ParseText {
+        target: ParseTextTarget,
+        text: String,
+        fallback_num: f32,
+        fallback_bool: bool,
+        fallback_color: [f32; 4],
+    },
+    JoinText {
+        delimiter: String,
+        skip_empty: bool,
+    },
+    TextTemplate {
+        template: String,
+        slot_count: usize,
+        slot_defaults: Vec<String>,
+    },
+    ReplaceText {
+        text: String,
+        find: String,
+        replace: String,
+        use_regex: bool,
+        case_sensitive: bool,
+        replace_all: bool,
+    },
+    TextTransform {
+        op: TextTransformOp,
+        text: String,
+        width: u32,
+    },
+    SliceSplitText {
+        mode: SliceSplitMode,
+        text: String,
+        start: i32,
+        length: i32,
+        delimiter: String,
+        index: i32,
+        pattern: String,
+    },
+    TextInfo {
+        text: String,
+    },
+    TextMatch {
+        op: TextMatchOp,
+        text: String,
+        pattern: String,
+        case_sensitive: bool,
+    },
+    TextToImage(TextToImageParams),
+    ImageToText(ImageToTextParams),
     Custom(CustomNodeData),
 }
 
@@ -3400,6 +3772,7 @@ impl NodeParams {
                 filter: FilterMode::GaussianBlur,
                 radius: 2.0,
             },
+            NodeKind::ImageToAscii => Self::ImageToAscii(AsciiImageOptions::default()),
             NodeKind::ResizeImage => Self::ResizeImage {
                 filter: ResizeFilter::Lanczos3,
                 fit: ResizeFit::Pixels,
@@ -3475,6 +3848,68 @@ impl NodeParams {
                 true_value: GroupPortValue::default_for(SocketType::Image),
                 false_value: GroupPortValue::default_for(SocketType::Image),
             },
+            NodeKind::Text => Self::Text {
+                value: String::new(),
+            },
+            NodeKind::ToText => Self::ToText {
+                data_type: ToTextDataType::Number,
+                number: 0.0,
+                bool_val: false,
+                vec2: [0.0, 0.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+                decimals: -1,
+                pad_width: 0,
+                color_format: ToTextColorFormat::Hex,
+            },
+            NodeKind::ParseText => Self::ParseText {
+                target: ParseTextTarget::Number,
+                text: String::new(),
+                fallback_num: 0.0,
+                fallback_bool: false,
+                fallback_color: [1.0, 1.0, 1.0, 1.0],
+            },
+            NodeKind::JoinText => Self::JoinText {
+                delimiter: " ".to_string(),
+                skip_empty: true,
+            },
+            NodeKind::TextTemplate => Self::TextTemplate {
+                template: "{a} {b}".to_string(),
+                slot_count: DEFAULT_TEMPLATE_SLOTS,
+                slot_defaults: vec![String::new(); DEFAULT_TEMPLATE_SLOTS],
+            },
+            NodeKind::ReplaceText => Self::ReplaceText {
+                text: String::new(),
+                find: String::new(),
+                replace: String::new(),
+                use_regex: false,
+                case_sensitive: true,
+                replace_all: true,
+            },
+            NodeKind::TextTransform => Self::TextTransform {
+                op: TextTransformOp::Uppercase,
+                text: String::new(),
+                width: DEFAULT_TEXT_WRAP_WIDTH,
+            },
+            NodeKind::SliceSplitText => Self::SliceSplitText {
+                mode: SliceSplitMode::Slice,
+                text: String::new(),
+                start: 0,
+                length: -1,
+                delimiter: ",".to_string(),
+                index: 0,
+                pattern: String::new(),
+            },
+            NodeKind::TextInfo => Self::TextInfo {
+                text: String::new(),
+            },
+            NodeKind::TextMatch => Self::TextMatch {
+                op: TextMatchOp::Contains,
+                text: String::new(),
+                pattern: String::new(),
+                case_sensitive: false,
+            },
+            NodeKind::TextToImage => Self::TextToImage(TextToImageParams::default()),
+            NodeKind::ImageToText => Self::ImageToText(ImageToTextParams::default()),
             NodeKind::NodeGroup => Self::NodeGroup(NodeGroupData::default()),
             NodeKind::Reroute => Self::Reroute,
             NodeKind::GroupInput => Self::GroupInput,
@@ -3516,6 +3951,11 @@ impl NodeParams {
             NodeKind::BlackAndWhite => Self::BlackAndWhite(BlackAndWhiteParams::default()),
             NodeKind::ColorCalibration => Self::ColorCalibration(ColorCalibrationParams::default()),
             NodeKind::Scopes => Self::Scopes(ScopesParams::default()),
+            NodeKind::Prompt => Self::Prompt {
+                text: String::new(),
+                attachments: Vec::new(),
+            },
+            NodeKind::Ai => Self::Ai(AiNodeParams::default()),
             NodeKind::Custom => Self::Custom(CustomNodeData::default()),
         }
     }
@@ -3575,6 +4015,7 @@ impl NodeParams {
             Self::Threshold { .. } => NodeKind::Threshold,
             Self::ChromaKey { .. } => NodeKind::ChromaKey,
             Self::Filters { .. } => NodeKind::Filters,
+            Self::ImageToAscii(_) => NodeKind::ImageToAscii,
             Self::ResizeImage { .. } => NodeKind::ResizeImage,
             Self::BlendingEffect { .. } => NodeKind::BlendingEffect,
             Self::Mix { .. } => NodeKind::Mix,
@@ -3614,6 +4055,20 @@ impl NodeParams {
             Self::BlackAndWhite(_) => NodeKind::BlackAndWhite,
             Self::ColorCalibration(_) => NodeKind::ColorCalibration,
             Self::Scopes(_) => NodeKind::Scopes,
+            Self::Prompt { .. } => NodeKind::Prompt,
+            Self::Ai(_) => NodeKind::Ai,
+            Self::Text { .. } => NodeKind::Text,
+            Self::ToText { .. } => NodeKind::ToText,
+            Self::ParseText { .. } => NodeKind::ParseText,
+            Self::JoinText { .. } => NodeKind::JoinText,
+            Self::TextTemplate { .. } => NodeKind::TextTemplate,
+            Self::ReplaceText { .. } => NodeKind::ReplaceText,
+            Self::TextTransform { .. } => NodeKind::TextTransform,
+            Self::SliceSplitText { .. } => NodeKind::SliceSplitText,
+            Self::TextInfo { .. } => NodeKind::TextInfo,
+            Self::TextMatch { .. } => NodeKind::TextMatch,
+            Self::TextToImage(_) => NodeKind::TextToImage,
+            Self::ImageToText(_) => NodeKind::ImageToText,
             Self::Custom(_) => NodeKind::Custom,
         }
     }
@@ -3801,6 +4256,22 @@ impl NodeParams {
             Self::Threshold { threshold } => {
                 *threshold = clamp_finite(*threshold, 0.0, 255.0, 128.0);
             }
+            Self::ImageToAscii(opts) => {
+                opts.width = opts.width.clamp(4, crate::data::AsciiArtboard::MAX_GRID_DIM);
+                opts.height = opts
+                    .height
+                    .map(|h| h.clamp(3, crate::data::AsciiArtboard::MAX_GRID_DIM));
+                opts.brightness = clamp_finite(opts.brightness, -1.0, 1.0, 0.0);
+                opts.contrast = clamp_finite(opts.contrast, -1.0, 1.0, 0.0);
+                opts.threshold = clamp_finite(opts.threshold, 0.0, 1.0, 0.5);
+                opts.cell_aspect = clamp_finite(
+                    opts.cell_aspect,
+                    0.2,
+                    2.0,
+                    crate::data::AsciiArtboard::DEFAULT_CELL_W
+                        / crate::data::AsciiArtboard::DEFAULT_CELL_H,
+                );
+            }
             Self::ChromaKey {
                 key_r,
                 key_g,
@@ -3942,7 +4413,19 @@ impl NodeParams {
             | Self::Sum
             | Self::Reroute
             | Self::Logic { .. }
-            | Self::CreateOutline { .. } => {}
+            | Self::CreateOutline { .. }
+            | Self::Ai(_) => {}
+            Self::Prompt { attachments, .. } => {
+                let mut deduped = Vec::with_capacity(attachments.len());
+                for item in attachments.drain(..) {
+                    if let Some(norm) = item.normalized()
+                        && !deduped.contains(&norm)
+                    {
+                        deduped.push(norm);
+                    }
+                }
+                *attachments = deduped;
+            }
             Self::NodeGroup(data) => {
                 for port in &mut data.ports {
                     let cleaned: String = port
@@ -4041,6 +4524,57 @@ impl NodeParams {
                 sanitize_group_port_value_for_type(*data_type, true_value);
                 sanitize_group_port_value_for_type(*data_type, false_value);
             }
+            Self::ToText {
+                number,
+                vec2,
+                color,
+                decimals,
+                pad_width,
+                ..
+            } => {
+                *number = if number.is_finite() { *number } else { 0.0 };
+                for v in vec2 {
+                    *v = if v.is_finite() { *v } else { 0.0 };
+                }
+                for c in color {
+                    *c = clamp_finite(*c, 0.0, 1.0, 1.0);
+                }
+                *decimals = (*decimals).clamp(-1, MAX_TEXT_DECIMALS);
+                *pad_width = (*pad_width).min(MAX_TEXT_PAD_WIDTH);
+            }
+            Self::ParseText {
+                fallback_num,
+                fallback_color,
+                ..
+            } => {
+                *fallback_num = if fallback_num.is_finite() {
+                    *fallback_num
+                } else {
+                    0.0
+                };
+                for c in fallback_color {
+                    *c = clamp_finite(*c, 0.0, 1.0, 1.0);
+                }
+            }
+            Self::TextTemplate {
+                slot_count,
+                slot_defaults,
+                ..
+            } => {
+                *slot_count = (*slot_count).clamp(1, MAX_TEMPLATE_SLOTS);
+                slot_defaults.resize(*slot_count, String::new());
+            }
+            Self::TextTransform { width, .. } => {
+                *width = (*width).clamp(1, MAX_TEXT_WRAP_WIDTH);
+            }
+            Self::Text { .. }
+            | Self::JoinText { .. }
+            | Self::ReplaceText { .. }
+            | Self::SliceSplitText { .. }
+            | Self::TextInfo { .. }
+            | Self::TextMatch { .. }
+            | Self::ImageToText(_) => {}
+            Self::TextToImage(params) => params.sanitize(),
         }
     }
 
@@ -4124,6 +4658,117 @@ impl NodeParams {
             | Self::GroupInput
             | Self::GroupOutput => {}
             Self::Boolean { value } => value.hash(state),
+            Self::Prompt { text, attachments } => {
+                text.hash(state);
+                attachments.hash(state);
+            }
+            Self::Ai(ai) => ai.hash(state),
+            Self::Text { value } => value.hash(state),
+            Self::ToText {
+                data_type,
+                number,
+                bool_val,
+                vec2,
+                color,
+                decimals,
+                pad_width,
+                color_format,
+            } => {
+                data_type.hash(state);
+                number.to_bits().hash(state);
+                bool_val.hash(state);
+                for v in vec2 {
+                    v.to_bits().hash(state);
+                }
+                for c in color {
+                    c.to_bits().hash(state);
+                }
+                decimals.hash(state);
+                pad_width.hash(state);
+                color_format.hash(state);
+            }
+            Self::ParseText {
+                target,
+                text,
+                fallback_num,
+                fallback_bool,
+                fallback_color,
+            } => {
+                target.hash(state);
+                text.hash(state);
+                fallback_num.to_bits().hash(state);
+                fallback_bool.hash(state);
+                for c in fallback_color {
+                    c.to_bits().hash(state);
+                }
+            }
+            Self::JoinText {
+                delimiter,
+                skip_empty,
+            } => {
+                delimiter.hash(state);
+                skip_empty.hash(state);
+            }
+            Self::TextTemplate {
+                template,
+                slot_count,
+                slot_defaults,
+            } => {
+                template.hash(state);
+                slot_count.hash(state);
+                slot_defaults.hash(state);
+            }
+            Self::ReplaceText {
+                text,
+                find,
+                replace,
+                use_regex,
+                case_sensitive,
+                replace_all,
+            } => {
+                text.hash(state);
+                find.hash(state);
+                replace.hash(state);
+                use_regex.hash(state);
+                case_sensitive.hash(state);
+                replace_all.hash(state);
+            }
+            Self::TextTransform { op, text, width } => {
+                op.hash(state);
+                text.hash(state);
+                width.hash(state);
+            }
+            Self::SliceSplitText {
+                mode,
+                text,
+                start,
+                length,
+                delimiter,
+                index,
+                pattern,
+            } => {
+                mode.hash(state);
+                text.hash(state);
+                start.hash(state);
+                length.hash(state);
+                delimiter.hash(state);
+                index.hash(state);
+                pattern.hash(state);
+            }
+            Self::TextInfo { text } => text.hash(state),
+            Self::TextMatch {
+                op,
+                text,
+                pattern,
+                case_sensitive,
+            } => {
+                op.hash(state);
+                text.hash(state);
+                pattern.hash(state);
+                case_sensitive.hash(state);
+            }
+            Self::TextToImage(params) => params.hash_bits(state),
+            Self::ImageToText(params) => params.hash(state),
             Self::Compare {
                 data_type,
                 op,
@@ -4233,6 +4878,19 @@ impl NodeParams {
                 lightness.to_bits().hash(state);
             }
             Self::Threshold { threshold } => threshold.to_bits().hash(state),
+            Self::ImageToAscii(opts) => {
+                opts.charset.hash(state);
+                opts.custom_chars.hash(state);
+                opts.dither.hash(state);
+                opts.width.hash(state);
+                opts.height.hash(state);
+                opts.brightness.to_bits().hash(state);
+                opts.contrast.to_bits().hash(state);
+                opts.invert.hash(state);
+                opts.threshold.to_bits().hash(state);
+                opts.cell_aspect.to_bits().hash(state);
+                opts.resize_board.hash(state);
+            }
             Self::ChromaKey {
                 key_r,
                 key_g,
@@ -4468,6 +5126,20 @@ impl NodeParams {
             } => key == "mode" || parse_custom_channel_index(key, custom_channels.len()).is_some(),
             Self::Hsl { .. } => matches!(key, "hue" | "saturation" | "lightness"),
             Self::Threshold { .. } => key == "threshold",
+            Self::ImageToAscii(_) => matches!(
+                key,
+                "charset"
+                    | "custom_chars"
+                    | "dither"
+                    | "width"
+                    | "height"
+                    | "brightness"
+                    | "contrast"
+                    | "invert"
+                    | "threshold"
+                    | "cell_aspect"
+                    | "resize_board"
+            ),
             Self::ChromaKey { .. } => matches!(
                 key,
                 "key_color"
@@ -4539,6 +5211,18 @@ impl NodeParams {
                 ),
                 _ => false,
             },
+            Self::Text { .. }
+            | Self::ToText { .. }
+            | Self::ParseText { .. }
+            | Self::JoinText { .. }
+            | Self::TextTemplate { .. }
+            | Self::ReplaceText { .. }
+            | Self::TextTransform { .. }
+            | Self::SliceSplitText { .. }
+            | Self::TextInfo { .. }
+            | Self::TextMatch { .. }
+            | Self::TextToImage(_)
+            | Self::ImageToText(_) => false,
             Self::CreateOutline { .. } => key == "split_by_color",
             Self::FillStroke { .. } => matches!(key, "fill" | "fill_on" | "stroke" | "width"),
             Self::Rasterize { .. } => key == "scale",
@@ -4626,6 +5310,11 @@ impl NodeParams {
             ),
             Self::Scopes(_) => key == "mode",
             Self::Custom(custom) => custom.param_defs.iter().any(|d| d.key == key),
+            Self::Prompt { .. } => matches!(key, "text" | "attachments"),
+            Self::Ai(_) => matches!(
+                key,
+                "system_prompt" | "provider_id" | "model" | "output_mode"
+            ),
             Self::Output
             | Self::Sum
             | Self::Reroute
@@ -4896,6 +5585,20 @@ impl NodeParams {
                     true
                 }
             }
+            (Self::ImageToAscii(a), Self::ImageToAscii(d)) => match key {
+                "charset" => a.charset == d.charset,
+                "custom_chars" => a.custom_chars == d.custom_chars,
+                "dither" => a.dither == d.dither,
+                "width" => a.width == d.width,
+                "height" => a.height == d.height,
+                "brightness" => f32_eq(a.brightness, d.brightness),
+                "contrast" => f32_eq(a.contrast, d.contrast),
+                "invert" => a.invert == d.invert,
+                "threshold" => f32_eq(a.threshold, d.threshold),
+                "cell_aspect" => f32_eq(a.cell_aspect, d.cell_aspect),
+                "resize_board" => a.resize_board == d.resize_board,
+                _ => true,
+            },
             (
                 Self::ChromaKey {
                     key_r,
@@ -5686,6 +6389,20 @@ impl NodeParams {
                     *threshold = *d_t;
                 }
             }
+            (Self::ImageToAscii(a), Self::ImageToAscii(d)) => match key {
+                "charset" => a.charset = d.charset,
+                "custom_chars" => a.custom_chars = d.custom_chars.clone(),
+                "dither" => a.dither = d.dither,
+                "width" => a.width = d.width,
+                "height" => a.height = d.height,
+                "brightness" => a.brightness = d.brightness,
+                "contrast" => a.contrast = d.contrast,
+                "invert" => a.invert = d.invert,
+                "threshold" => a.threshold = d.threshold,
+                "cell_aspect" => a.cell_aspect = d.cell_aspect,
+                "resize_board" => a.resize_board = d.resize_board,
+                _ => {}
+            },
             (
                 Self::ChromaKey {
                     key_r,
@@ -6495,6 +7212,27 @@ impl NodeParams {
                 if !is_driven(SocketKey::THRESHOLD) {
                     *threshold = *d_t;
                 }
+            }
+            (Self::ImageToAscii(a), Self::ImageToAscii(d)) => {
+                a.charset = d.charset;
+                a.custom_chars = d.custom_chars.clone();
+                a.dither = d.dither;
+                if !is_driven(SocketKey::WIDTH) {
+                    a.width = d.width;
+                }
+                a.height = d.height;
+                if !is_driven(SocketKey::BRIGHTNESS) {
+                    a.brightness = d.brightness;
+                }
+                if !is_driven(SocketKey::CONTRAST) {
+                    a.contrast = d.contrast;
+                }
+                a.invert = d.invert;
+                if !is_driven(SocketKey::THRESHOLD) {
+                    a.threshold = d.threshold;
+                }
+                a.cell_aspect = d.cell_aspect;
+                a.resize_board = d.resize_board;
             }
             (
                 Self::ChromaKey {
@@ -7320,6 +8058,14 @@ impl NodePayload {
                 _ => 212.0,
             },
             NodeKind::ImageInput | NodeKind::Filters | NodeKind::CreateOutline => 124.0,
+            NodeKind::ImageToAscii => 260.0,
+            NodeKind::Prompt => match params {
+                NodeParams::Prompt { attachments, .. } => {
+                    136.0 + if attachments.is_empty() { 0.0 } else { 28.0 }
+                }
+                _ => 136.0,
+            },
+            NodeKind::Ai => 168.0,
             NodeKind::FillStroke => 196.0,
             NodeKind::DepthOfField => match params {
                 NodeParams::DepthOfField {
@@ -7389,6 +8135,23 @@ impl NodePayload {
                 },
                 _ => 208.0,
             },
+            NodeKind::Text => 112.0,
+            NodeKind::ToText => 220.0,
+            NodeKind::ParseText => 220.0,
+            NodeKind::JoinText => 176.0,
+            NodeKind::TextTemplate => match params {
+                NodeParams::TextTemplate { slot_count, .. } => {
+                    156.0 + ((*slot_count).clamp(1, MAX_TEMPLATE_SLOTS) as f32) * 30.0
+                }
+                _ => 216.0,
+            },
+            NodeKind::ReplaceText => 260.0,
+            NodeKind::TextTransform => 188.0,
+            NodeKind::SliceSplitText => 240.0,
+            NodeKind::TextInfo => 188.0,
+            NodeKind::TextMatch => 240.0,
+            NodeKind::TextToImage => 340.0,
+            NodeKind::ImageToText => 210.0,
             NodeKind::Math | NodeKind::Clamp => 196.0,
             NodeKind::VectorMath => 220.0,
             NodeKind::MapRange => 268.0,

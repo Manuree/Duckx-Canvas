@@ -205,6 +205,7 @@ impl Editor {
             || self.custom_png.search_focus.is_focused(window)
             || self.emoji.search_focus.is_focused(window)
             || self.group_layers.rename_focus.is_focused(window)
+            || self.ai_nodes.any_prompt_input_focused(window, cx)
         {
             return false;
         }
@@ -246,6 +247,9 @@ impl Editor {
             || self.package_recovery.open
             || self.doc_io.file_op.is_some()
             || self.session.active_modal().is_some()
+            || self.ascii.image_modal.is_some()
+            || self.ascii.stamps_modal_open
+            || self.ascii.text_popover_open
             || self.place_search.is_open()
             || self
                 .copy_files

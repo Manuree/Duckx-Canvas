@@ -1,7 +1,8 @@
 //! Context-aware object toolbars for [`Editor`], built with [`ObjectBar`] and [`ObjectBarItem`].
 
 use duckx_core::{
-    ALL_BENTO_PATTERNS, ALL_COMIC_LAYOUT_PRESETS, AlignKind, AsciiArtboard, AsciiBoxStyle,
+    ALL_BENTO_PATTERNS, ALL_COMIC_LAYOUT_PRESETS, AlignKind, AsciiArtboard, AsciiBannerFont,
+    AsciiBoxStyle, AsciiExportFormat, AsciiFill, AsciiLayerKind, AsciiStroke, AsciiTextAlign,
     Bookmark, CodeBlock, ComicGrid, DistributeKind, DocumentTheme, Draw, EditorMode, Line,
     Markdown, MarkdownFormat, ObjectId, Payload, Rgba, StylePreset, StylePresetFamily, Text,
     TextAlign, ToolKind, is_clip_group, preset_swatch_look,
@@ -3556,7 +3557,7 @@ impl Editor {
                     .on_click(move |_, cx| {
                         view.update(cx, |this, cx| {
                             this.ascii.tool = tool;
-                            this.ascii.style_popover_open = false;
+                            this.ascii.close_popovers();
                             if tool != AsciiEditTool::Text {
                                 this.ascii.text_cursor = None;
                             }
@@ -3565,202 +3566,1237 @@ impl Editor {
                     })
             };
 
-            let style_open = self.ascii.style_popover_open;
-            let active_style = self.ascii.box_style;
-            let mut style_trigger = ObjectBarItem::icon_button("ascii-box-style-btn", "border-all")
-                .selected(style_open)
-                .on_click({
-                    let view = view.clone();
-                    move |_, cx| {
-                        view.update(cx, |this, cx| {
-                            this.ascii.style_popover_open = !this.ascii.style_popover_open;
-                            cx.notify();
-                        });
-                    }
-                });
-            if !style_open {
-                style_trigger =
-                    style_trigger.tooltip(format!("Box style ({})", active_style.label()));
-            }
-            let style_popover = ObjectBarItem::popover_for("ascii-box-style", style_trigger)
-                .open(style_open)
-                .placement(PopoverPlacement::BottomLeft)
-                .frame(Frame::medium().row().align_center())
-                .on_close({
-                    let view = view.clone();
-                    move |_, cx| {
-                        view.update(cx, |this, cx| {
-                            if this.ascii.style_popover_open {
-                                this.ascii.style_popover_open = false;
+            let transform_open = self.ascii.transform_popover_open;
+            let mut transform_trigger =
+                ObjectBarItem::icon_button("ascii-transform-btn", "dots")
+                    .selected(transform_open)
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                let next = !this.ascii.transform_popover_open;
+                                this.ascii.close_popovers();
+                                this.ascii.transform_popover_open = next;
                                 cx.notify();
-                            }
-                        });
-                    }
-                })
-                .content({
-                    let view = view.clone();
-                    move |theme, density| {
-                        let mut row = Frame::small()
-                            .transparent()
-                            .row()
-                            .align_center()
-                            .theme(theme.clone())
-                            .density(density);
-                        for style in AsciiBoxStyle::ALL {
-                            let selected = style == active_style;
-                            let btn = Button::new(format!("{} {}", style.preview(), style.label()))
-                                .id(SharedString::from(format!(
-                                    "ascii-box-style-{}",
-                                    style.as_str()
-                                )))
-                                .small()
-                                .ghost()
-                                .selected(selected)
-                                .tooltip(style.label())
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.ascii.box_style = style;
-                                            this.ascii.style_popover_open = false;
-                                            cx.notify();
-                                        });
-                                    }
-                                })
+                            });
+                        }
+                    });
+            if !transform_open {
+                transform_trigger = transform_trigger.tooltip("Transform & Clear");
+            }
+            let transform_popover =
+                ObjectBarItem::popover_for("ascii-transform", transform_trigger)
+                    .open(transform_open)
+                    .placement(PopoverPlacement::BottomRight)
+                    .frame(Frame::medium())
+                    .on_close({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                if this.ascii.transform_popover_open {
+                                    this.ascii.transform_popover_open = false;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .content({
+                        let view = view.clone();
+                        move |theme, density| {
+                            let mut col = Frame::small()
+                                .transparent()
                                 .theme(theme.clone())
                                 .density(density);
-                            row = row.child(div().font_family(MONO_FONT_FAMILY).child(btn));
+                            let action = |id: &'static str,
+                                          icon: &'static str,
+                                          label: &'static str,
+                                          f: fn(&mut Editor, &mut Context<Editor>)| {
+                                let view = view.clone();
+                                Button::new(label)
+                                    .id(id)
+                                    .icon(icon)
+                                    .small()
+                                    .ghost()
+                                    .on_click(move |_, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.ascii.transform_popover_open = false;
+                                            f(this, cx);
+                                        });
+                                    })
+                                    .theme(theme.clone())
+                                    .density(density)
+                            };
+                            col = col
+                                .child(action(
+                                    "ascii-flip-h",
+                                    "flip-horizontal",
+                                    "Flip Horizontal",
+                                    |this, cx| this.flip_active_ascii(true, cx),
+                                ))
+                                .child(action(
+                                    "ascii-flip-v",
+                                    "flip-vertical",
+                                    "Flip Vertical",
+                                    |this, cx| this.flip_active_ascii(false, cx),
+                                ))
+                                .child(action(
+                                    "ascii-trim",
+                                    "crop",
+                                    "Trim Margins",
+                                    Editor::trim_active_ascii,
+                                ))
+                                .child(action(
+                                    "ascii-clear-all",
+                                    "trash",
+                                    "Clear Artboard",
+                                    Editor::clear_active_ascii,
+                                ));
+                            col.into_any_element()
                         }
-                        row.into_any_element()
-                    }
-                });
+                    });
 
-            return ObjectBar::empty()
+            let mut bar = ObjectBar::empty()
                 .id("canvas-ascii-edit-bar")
-                .section([
-                    tool_btn(
+                .section_with(|g| {
+                    g.item(tool_btn(
                         "ascii-tool-select",
                         "pointer",
-                        "Select / Move region",
+                        "Select / Move / Resize (V)",
                         AsciiEditTool::Select,
-                    ),
-                    tool_btn("ascii-tool-pen", "pencil", "Pen", AsciiEditTool::Pen),
-                    tool_btn(
-                        "ascii-tool-eraser",
-                        "eraser",
-                        "Eraser",
-                        AsciiEditTool::Eraser,
-                    ),
-                    tool_btn(
-                        "ascii-tool-eyedropper",
-                        "color-picker",
-                        "Eyedropper",
-                        AsciiEditTool::Eyedropper,
-                    ),
-                    tool_btn("ascii-tool-line", "minus", "Box line", AsciiEditTool::Line),
-                    tool_btn(
+                    ))
+                    .item(tool_btn(
                         "ascii-tool-rect",
                         "rectangle",
-                        "Box rectangle",
+                        "Rectangle (R)",
                         AsciiEditTool::Rect,
-                    ),
-                    tool_btn(
-                        "ascii-tool-fill-rect",
-                        "square",
-                        "Filled box",
-                        AsciiEditTool::FillRect,
-                    ),
-                    tool_btn(
-                        "ascii-tool-bucket",
-                        "paint",
-                        "Flood fill",
-                        AsciiEditTool::Bucket,
-                    ),
-                    tool_btn(
+                    ))
+                    .item(tool_btn(
+                        "ascii-tool-ellipse",
+                        "circle",
+                        "Ellipse (O)",
+                        AsciiEditTool::Ellipse,
+                    ))
+                    .item(tool_btn(
+                        "ascii-tool-diamond",
+                        "diamond",
+                        "Diamond (D)",
+                        AsciiEditTool::Diamond,
+                    ))
+                    .item(tool_btn(
+                        "ascii-tool-line",
+                        "minus",
+                        "Line (L)",
+                        AsciiEditTool::Line,
+                    ))
+                    .item(tool_btn(
+                        "ascii-tool-arrow",
+                        "arrow-elbow-right",
+                        "Arrow (A)",
+                        AsciiEditTool::Arrow,
+                    ))
+                    .item(tool_btn(
                         "ascii-tool-text",
                         "letter-t",
-                        "Type characters",
+                        "Text (T)",
                         AsciiEditTool::Text,
-                    ),
-                    tool_btn(
+                    ))
+                    .item(tool_btn(
                         "ascii-tool-table",
                         "table",
-                        "Stamp table",
+                        "Table",
                         AsciiEditTool::Table,
-                    ),
-                    tool_btn(
-                        "ascii-tool-tree",
-                        "list-tree",
-                        "Stamp tree",
-                        AsciiEditTool::Tree,
-                    ),
-                    tool_btn(
-                        "ascii-tool-pan",
-                        "hand-move",
-                        "Pan canvas",
-                        AsciiEditTool::Pan,
-                    ),
-                ])
+                    ))
+                })
                 .section_with(|g| {
-                    g.item(style_popover)
-                        .item(
-                            ObjectBarItem::button(
-                                "ascii-char-picker-btn",
-                                ascii.primary_char.to_string(),
-                            )
-                            .icon("keyboard")
-                            .selected(self.ascii.char_picker_open)
-                            .tooltip(format!("Character Picker ('{}')", ascii.primary_char))
+                    g.item(
+                        ObjectBarItem::icon_button("ascii-stamps-btn", "components")
+                            .selected(self.ascii.stamps_modal_open)
+                            .tooltip("UI Stamps & BIG Banner")
                             .on_click({
                                 let view = view.clone();
                                 move |_, cx| {
                                     view.update(cx, |this, cx| {
-                                        this.ascii.char_picker_open = !this.ascii.char_picker_open;
-                                        this.ascii.style_popover_open = false;
+                                        let next = !this.ascii.stamps_modal_open;
+                                        this.ascii.close_popovers();
+                                        this.ascii.stamps_modal_open = next;
                                         cx.notify();
                                     });
                                 }
                             }),
+                    )
+                    .item(
+                        ObjectBarItem::icon_button("ascii-import-image", "photo-spark")
+                            .selected(self.ascii.image_modal.is_some())
+                            .tooltip("Image to ASCII")
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        if let Some(id) = this.active_ascii_id() {
+                                            this.open_ascii_image_modal_for_board(id, cx);
+                                        }
+                                    });
+                                }
+                            }),
+                    )
+                    .item(
+                        ObjectBarItem::icon_button("ascii-layers-btn", "stack-2")
+                            .selected(self.ascii.layers_modal_open)
+                            .tooltip("ASCII Layers")
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.ascii.layers_modal_open =
+                                            !this.ascii.layers_modal_open;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    .item(
+                        ObjectBarItem::icon_button("ascii-grid-toggle", "grid-3x3")
+                            .selected(ascii.show_grid)
+                            .tooltip("Toggle cell grid")
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.edit_selected_ascii(
+                                            false,
+                                            cx,
+                                            AsciiArtboard::toggle_grid,
+                                        );
+                                    });
+                                }
+                            }),
+                    )
+                    .item(transform_popover)
+                })
+                .theme(theme.clone())
+                .density(density);
+
+            if let Some((_, lids)) = self.active_selected_ascii_layer_ids()
+                && let Some(first_layer) = lids.last().and_then(|&lid| ascii.layer(lid)).cloned()
+            {
+                let is_multi = lids.len() > 1;
+                let all_rects = lids.iter().all(|&lid| {
+                    matches!(
+                        ascii.layer(lid).map(|l| &l.kind),
+                        Some(AsciiLayerKind::Rect { .. })
+                    )
+                });
+                let all_fillable = lids.iter().all(|&lid| {
+                    matches!(
+                        ascii.layer(lid).map(|l| &l.kind),
+                        Some(
+                            AsciiLayerKind::Rect { .. }
+                                | AsciiLayerKind::Ellipse { .. }
+                                | AsciiLayerKind::Diamond { .. }
+                                | AsciiLayerKind::Table { .. }
+                                | AsciiLayerKind::Stamp { .. }
                         )
-                        .item(
-                            ObjectBarItem::icon_button("ascii-grid-toggle", "grid-3x3")
-                                .selected(ascii.show_grid)
-                                .tooltip("Toggle cell grid")
-                                .on_click({
+                    )
+                });
+                let layer = first_layer;
+                let make_fill_popover = |cur_fill: AsciiFill| {
+                    let fill_open = self.ascii.fill_popover_open;
+                    let fill_mode = self.ascii.fill_picker_mode;
+                    let fill_stop = self.ascii.fill_gradient_stop;
+                    let last_solid = self.ascii.last_solid_fill.clone();
+                    let last_gradient = self.ascii.last_gradient_fill.clone();
+                    let icon = match &cur_fill {
+                        AsciiFill::None => "droplet-off",
+                        AsciiFill::Gradient { .. } => "droplet-half-2",
+                        _ => "droplet",
+                    };
+                    let cur_is_grad = cur_fill.is_gradient();
+                    let mut trigger = ObjectBarItem::icon_button("ascii-layer-fill-btn", icon)
+                        .selected(fill_open)
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    let next = !this.ascii.fill_popover_open;
+                                    this.ascii.close_popovers();
+                                    this.ascii.fill_popover_open = next;
+                                    if next {
+                                        this.ascii.fill_picker_mode = if cur_is_grad {
+                                            crate::editor::AsciiFillPickerMode::Gradient
+                                        } else {
+                                            crate::editor::AsciiFillPickerMode::Solid
+                                        };
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    if !fill_open {
+                        trigger = trigger.tooltip(format!("Fill ({})", cur_fill.preview()));
+                    }
+                    ObjectBarItem::popover_for("ascii-layer-fill", trigger)
+                        .open(fill_open)
+                        .placement(PopoverPlacement::BottomLeft)
+                        .frame(Frame::medium())
+                        .on_close({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    if this.ascii.fill_popover_open {
+                                        this.ascii.fill_popover_open = false;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .content({
+                            let view = view.clone();
+                            let cur_fill = cur_fill.clone();
+                            move |theme, density| {
+                                crate::editor::build_ascii_fill_picker_content(
+                                    view.clone(),
+                                    cur_fill.clone(),
+                                    fill_mode,
+                                    fill_stop,
+                                    last_solid.clone(),
+                                    last_gradient.clone(),
+                                    theme,
+                                    density,
+                                )
+                            }
+                        })
+                };
+
+                let make_full_stroke_popover = |cur_stroke: AsciiStroke| {
+                    let stroke_open = self.ascii.stroke_popover_open;
+                    let mut trigger =
+                        ObjectBarItem::icon_button("ascii-layer-stroke-btn", "border-style")
+                            .selected(stroke_open)
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        let next = !this.ascii.stroke_popover_open;
+                                        this.ascii.close_popovers();
+                                        this.ascii.stroke_popover_open = next;
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                    if !stroke_open {
+                        trigger = trigger.tooltip(format!("Stroke ({})", cur_stroke.preview()));
+                    }
+                    ObjectBarItem::popover_for("ascii-layer-stroke", trigger)
+                        .open(stroke_open)
+                        .placement(PopoverPlacement::BottomLeft)
+                        .frame(Frame::medium())
+                        .on_close({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    if this.ascii.stroke_popover_open {
+                                        this.ascii.stroke_popover_open = false;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .content({
+                            let view = view.clone();
+                            move |theme, density| {
+                                let mut col = Frame::small()
+                                    .transparent()
+                                    .theme(theme.clone())
+                                    .density(density);
+                                col = col.child(
+                                    Button::new("∅ None")
+                                        .id("ascii-stroke-none")
+                                        .small()
+                                        .ghost()
+                                        .selected(cur_stroke == AsciiStroke::None)
+                                        .on_click({
+                                            let view = view.clone();
+                                            move |_, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.ascii.stroke_popover_open = false;
+                                                    this.edit_selected_ascii_layer(
+                                                        false,
+                                                        cx,
+                                                        |l| match &mut l.kind {
+                                                            AsciiLayerKind::Rect {
+                                                                stroke, ..
+                                                            }
+                                                            | AsciiLayerKind::Line {
+                                                                stroke, ..
+                                                            } => {
+                                                                *stroke = AsciiStroke::None;
+                                                            }
+                                                            _ => {}
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .theme(theme.clone())
+                                        .density(density),
+                                );
+                                for style in AsciiBoxStyle::ALL {
+                                    let target = AsciiStroke::Box { style };
+                                    col = col.child(
+                                        div().font_family(MONO_FONT_FAMILY).child(
+                                            Button::new(format!(
+                                                "{} {}",
+                                                style.preview(),
+                                                style.label()
+                                            ))
+                                            .id(SharedString::from(format!(
+                                                "ascii-stroke-box-{}",
+                                                style.as_str()
+                                            )))
+                                            .small()
+                                            .ghost()
+                                            .selected(cur_stroke == target)
+                                            .on_click({
+                                                let view = view.clone();
+                                                move |_, cx| {
+                                                    view.update(cx, |this, cx| {
+                                                        this.ascii.stroke_popover_open = false;
+                                                        this.edit_selected_ascii_layer(
+                                                            false,
+                                                            cx,
+                                                            |l| match &mut l.kind {
+                                                                AsciiLayerKind::Rect {
+                                                                    stroke,
+                                                                    ..
+                                                                }
+                                                                | AsciiLayerKind::Line {
+                                                                    stroke,
+                                                                    ..
+                                                                } => {
+                                                                    *stroke = target;
+                                                                }
+                                                                _ => {}
+                                                            },
+                                                        );
+                                                    });
+                                                }
+                                            })
+                                            .theme(theme.clone())
+                                            .density(density),
+                                        ),
+                                    );
+                                }
+                                let mut chars_row = div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(theme.frame.gap(FrameTier::Small)));
+                                for (idx, ch) in ['#', '*', '=', '+', '@', '·', '█']
+                                    .into_iter()
+                                    .enumerate()
+                                {
+                                    let target = AsciiStroke::Char { ch };
+                                    chars_row = chars_row.child(
+                                        div().font_family(MONO_FONT_FAMILY).child(
+                                            Button::new(ch.to_string())
+                                                .id(SharedString::from(format!(
+                                                    "ascii-stroke-ch-{idx}"
+                                                )))
+                                                .small()
+                                                .ghost()
+                                                .selected(cur_stroke == target)
+                                                .on_click({
+                                                    let view = view.clone();
+                                                    move |_, cx| {
+                                                        view.update(cx, |this, cx| {
+                                                            this.ascii.stroke_popover_open = false;
+                                                            this.edit_selected_ascii_layer(
+                                                                false,
+                                                                cx,
+                                                                |l| match &mut l.kind {
+                                                                    AsciiLayerKind::Rect {
+                                                                        stroke,
+                                                                        ..
+                                                                    }
+                                                                    | AsciiLayerKind::Line {
+                                                                        stroke,
+                                                                        ..
+                                                                    } => {
+                                                                        *stroke = target;
+                                                                    }
+                                                                    _ => {}
+                                                                },
+                                                            );
+                                                        });
+                                                    }
+                                                })
+                                                .theme(theme.clone())
+                                                .density(density),
+                                        ),
+                                    );
+                                }
+                                col.child(chars_row).into_any_element()
+                            }
+                        })
+                };
+
+                let make_char_stroke_popover = |cur_char: Option<char>| {
+                    let stroke_open = self.ascii.stroke_popover_open;
+                    let tip = cur_char
+                        .map(|c| format!("Outline ({c})"))
+                        .unwrap_or_else(|| "Outline (None)".to_string());
+                    let mut trigger =
+                        ObjectBarItem::icon_button("ascii-layer-cstroke-btn", "border-style")
+                            .selected(stroke_open)
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        let next = !this.ascii.stroke_popover_open;
+                                        this.ascii.close_popovers();
+                                        this.ascii.stroke_popover_open = next;
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                    if !stroke_open {
+                        trigger = trigger.tooltip(tip);
+                    }
+                    ObjectBarItem::popover_for("ascii-layer-cstroke", trigger)
+                        .open(stroke_open)
+                        .placement(PopoverPlacement::BottomLeft)
+                        .frame(Frame::medium())
+                        .on_close({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    if this.ascii.stroke_popover_open {
+                                        this.ascii.stroke_popover_open = false;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .content({
+                            let view = view.clone();
+                            move |theme, density| {
+                                let mut col = Frame::small()
+                                    .transparent()
+                                    .theme(theme.clone())
+                                    .density(density);
+                                col = col.child(
+                                    Button::new("∅ None")
+                                        .id("ascii-cstroke-none")
+                                        .small()
+                                        .ghost()
+                                        .selected(cur_char.is_none())
+                                        .on_click({
+                                            let view = view.clone();
+                                            move |_, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.ascii.stroke_popover_open = false;
+                                                    this.edit_selected_ascii_layer(
+                                                        false,
+                                                        cx,
+                                                        |l| match &mut l.kind {
+                                                            AsciiLayerKind::Ellipse {
+                                                                stroke,
+                                                                ..
+                                                            }
+                                                            | AsciiLayerKind::Diamond {
+                                                                stroke,
+                                                                ..
+                                                            } => {
+                                                                *stroke = None;
+                                                            }
+                                                            _ => {}
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .theme(theme.clone())
+                                        .density(density),
+                                );
+                                let mut row = div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(theme.frame.gap(FrameTier::Small)));
+                                for (idx, ch) in ['o', '●', '○', '#', '*', '+', '@', '·', '█']
+                                    .into_iter()
+                                    .enumerate()
+                                {
+                                    row = row.child(
+                                        div().font_family(MONO_FONT_FAMILY).child(
+                                            Button::new(ch.to_string())
+                                                .id(SharedString::from(format!(
+                                                    "ascii-cstroke-ch-{idx}"
+                                                )))
+                                                .small()
+                                                .ghost()
+                                                .selected(cur_char == Some(ch))
+                                                .on_click({
+                                                    let view = view.clone();
+                                                    move |_, cx| {
+                                                        view.update(cx, |this, cx| {
+                                                            this.ascii.stroke_popover_open = false;
+                                                            this.edit_selected_ascii_layer(
+                                                                false,
+                                                                cx,
+                                                                |l| match &mut l.kind {
+                                                                    AsciiLayerKind::Ellipse {
+                                                                        stroke,
+                                                                        ..
+                                                                    }
+                                                                    | AsciiLayerKind::Diamond {
+                                                                        stroke,
+                                                                        ..
+                                                                    } => {
+                                                                        *stroke = Some(ch);
+                                                                    }
+                                                                    _ => {}
+                                                                },
+                                                            );
+                                                        });
+                                                    }
+                                                })
+                                                .theme(theme.clone())
+                                                .density(density),
+                                        ),
+                                    );
+                                }
+                                col.child(row).into_any_element()
+                            }
+                        })
+                };
+
+                let make_box_style_popover = |cur_style: AsciiBoxStyle| {
+                    let stroke_open = self.ascii.stroke_popover_open;
+                    let mut trigger =
+                        ObjectBarItem::icon_button("ascii-layer-bstyle-btn", "border-all")
+                            .selected(stroke_open)
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        let next = !this.ascii.stroke_popover_open;
+                                        this.ascii.close_popovers();
+                                        this.ascii.stroke_popover_open = next;
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                    if !stroke_open {
+                        trigger =
+                            trigger.tooltip(format!("Box style ({})", cur_style.label()));
+                    }
+                    ObjectBarItem::popover_for("ascii-layer-bstyle", trigger)
+                        .open(stroke_open)
+                        .placement(PopoverPlacement::BottomLeft)
+                        .frame(Frame::medium())
+                        .on_close({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    if this.ascii.stroke_popover_open {
+                                        this.ascii.stroke_popover_open = false;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .content({
+                            let view = view.clone();
+                            move |theme, density| {
+                                let mut col = Frame::small()
+                                    .transparent()
+                                    .theme(theme.clone())
+                                    .density(density);
+                                for style in AsciiBoxStyle::ALL {
+                                    col = col.child(
+                                        div().font_family(MONO_FONT_FAMILY).child(
+                                            Button::new(format!(
+                                                "{} {}",
+                                                style.preview(),
+                                                style.label()
+                                            ))
+                                            .id(SharedString::from(format!(
+                                                "ascii-bstyle-{}",
+                                                style.as_str()
+                                            )))
+                                            .small()
+                                            .ghost()
+                                            .selected(cur_style == style)
+                                            .on_click({
+                                                let view = view.clone();
+                                                move |_, cx| {
+                                                    view.update(cx, |this, cx| {
+                                                        this.ascii.stroke_popover_open = false;
+                                                        this.edit_selected_ascii_layer(
+                                                            false,
+                                                            cx,
+                                                            |l| match &mut l.kind {
+                                                                AsciiLayerKind::Table {
+                                                                    style: st,
+                                                                    ..
+                                                                }
+                                                                | AsciiLayerKind::Stamp {
+                                                                    style: st,
+                                                                    ..
+                                                                } => {
+                                                                    *st = style;
+                                                                }
+                                                                _ => {}
+                                                            },
+                                                        );
+                                                    });
+                                                }
+                                            })
+                                            .theme(theme.clone())
+                                            .density(density),
+                                        ),
+                                    );
+                                }
+                                col.into_any_element()
+                            }
+                        })
+                };
+
+                bar = bar.section_with(|mut g| {
+                    if is_multi && !all_rects {
+                        if all_fillable {
+                            let cur_fill = match &layer.kind {
+                                AsciiLayerKind::Rect { fill, .. }
+                                | AsciiLayerKind::Ellipse { fill, .. }
+                                | AsciiLayerKind::Diamond { fill, .. }
+                                | AsciiLayerKind::Table { fill, .. }
+                                | AsciiLayerKind::Stamp { fill, .. } => fill.clone(),
+                                _ => AsciiFill::None,
+                            };
+                            g = g.item(make_fill_popover(cur_fill));
+                        }
+                    } else {
+                        match &layer.kind {
+                            AsciiLayerKind::Rect {
+                            fill,
+                            stroke,
+                            border_radius,
+                            shadow,
+                            merge_junctions,
+                            ..
+                        } => {
+                            let rounded_on = *border_radius > 0
+                                || matches!(
+                                    stroke,
+                                    AsciiStroke::Box {
+                                        style: AsciiBoxStyle::Rounded
+                                    }
+                                );
+                            g = g
+                                .item(make_fill_popover(fill.clone()))
+                                .item(make_full_stroke_popover(*stroke))
+                                .item(
+                                    ObjectBarItem::icon_button(
+                                        "ascii-layer-radius",
+                                        "border-radius",
+                                    )
+                                    .selected(rounded_on)
+                                    .tooltip("Rounded corners")
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.edit_selected_ascii_layer(false, cx, |l| {
+                                                    if let AsciiLayerKind::Rect {
+                                                        border_radius,
+                                                        stroke,
+                                                        ..
+                                                    } = &mut l.kind
+                                                    {
+                                                        let is_rounded = *border_radius > 0
+                                                            || matches!(
+                                                                stroke,
+                                                                AsciiStroke::Box {
+                                                                    style: AsciiBoxStyle::Rounded
+                                                                }
+                                                            );
+                                                        if is_rounded {
+                                                            *border_radius = 0;
+                                                            if matches!(
+                                                                stroke,
+                                                                AsciiStroke::Box {
+                                                                    style: AsciiBoxStyle::Rounded
+                                                                }
+                                                            ) {
+                                                                *stroke = AsciiStroke::Box {
+                                                                    style: AsciiBoxStyle::Light,
+                                                                };
+                                                            }
+                                                        } else {
+                                                            *border_radius = 1;
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    }),
+                                )
+                                .item(
+                                    ObjectBarItem::icon_button("ascii-layer-shadow", "shadow")
+                                        .selected(*shadow)
+                                        .tooltip("Drop shadow")
+                                        .on_click({
+                                            let view = view.clone();
+                                            move |_, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.edit_selected_ascii_layer(
+                                                        false,
+                                                        cx,
+                                                        |l| {
+                                                            if let AsciiLayerKind::Rect {
+                                                                shadow,
+                                                                ..
+                                                            } = &mut l.kind
+                                                            {
+                                                                *shadow = !*shadow;
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                        }),
+                                )
+                                .item(
+                                    ObjectBarItem::icon_button(
+                                        "ascii-layer-merge",
+                                        "layers-intersect",
+                                    )
+                                    .selected(*merge_junctions)
+                                    .tooltip("Merge box junctions")
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.edit_selected_ascii_layer(false, cx, |l| {
+                                                    if let AsciiLayerKind::Rect {
+                                                        merge_junctions,
+                                                        ..
+                                                    } = &mut l.kind
+                                                    {
+                                                        *merge_junctions = !*merge_junctions;
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    }),
+                                );
+                        }
+                        AsciiLayerKind::Ellipse { fill, stroke, .. }
+                        | AsciiLayerKind::Diamond { fill, stroke, .. } => {
+                            g = g
+                                .item(make_fill_popover(fill.clone()))
+                                .item(make_char_stroke_popover(*stroke));
+                        }
+                        AsciiLayerKind::Line {
+                            stroke,
+                            elbow,
+                            arrow_start,
+                            arrow_end,
+                            ..
+                        } => {
+                            g = g
+                                .item(make_full_stroke_popover(*stroke))
+                                .item(
+                                    ObjectBarItem::icon_button(
+                                        "ascii-line-elbow",
+                                        "arrow-elbow-right",
+                                    )
+                                    .selected(*elbow)
+                                    .tooltip("Toggle 90° elbow")
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.edit_selected_ascii_layer(false, cx, |l| {
+                                                    if let AsciiLayerKind::Line { elbow, .. } =
+                                                        &mut l.kind
+                                                    {
+                                                        *elbow = !*elbow;
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    }),
+                                )
+                                .item(
+                                    ObjectBarItem::icon_button(
+                                        "ascii-line-arrow-start",
+                                        "arrow-left",
+                                    )
+                                    .selected(*arrow_start)
+                                    .tooltip("Toggle start arrowhead")
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.edit_selected_ascii_layer(false, cx, |l| {
+                                                    if let AsciiLayerKind::Line {
+                                                        arrow_start, ..
+                                                    } = &mut l.kind
+                                                    {
+                                                        *arrow_start = !*arrow_start;
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    }),
+                                )
+                                .item(
+                                    ObjectBarItem::icon_button(
+                                        "ascii-line-arrow-end",
+                                        "arrow-right",
+                                    )
+                                    .selected(*arrow_end)
+                                    .tooltip("Toggle end arrowhead")
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.edit_selected_ascii_layer(false, cx, |l| {
+                                                    if let AsciiLayerKind::Line {
+                                                        arrow_end, ..
+                                                    } = &mut l.kind
+                                                    {
+                                                        *arrow_end = !*arrow_end;
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    }),
+                                );
+                        }
+                        AsciiLayerKind::Text {
+                            text,
+                            align,
+                            banner_font,
+                            ..
+                        } => {
+                            let text_open = self.ascii.text_popover_open;
+                            let cur_text = text.clone();
+                            let cur_align = *align;
+                            let cur_font = *banner_font;
+                            let trigger =
+                                ObjectBarItem::icon_button("ascii-layer-text-btn", "letter-t")
+                                    .selected(text_open)
+                                    .tooltip("Edit text & banner font")
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, cx| {
+                                            view.update(cx, |this, cx| {
+                                                let next = !this.ascii.text_popover_open;
+                                                this.ascii.close_popovers();
+                                                this.ascii.text_popover_open = next;
+                                                cx.notify();
+                                            });
+                                        }
+                                    });
+                            let pop = ObjectBarItem::popover_for("ascii-layer-text", trigger)
+                                .open(text_open)
+                                .placement(PopoverPlacement::BottomLeft)
+                                .frame(Frame::medium())
+                                .on_close({
                                     let view = view.clone();
                                     move |_, cx| {
                                         view.update(cx, |this, cx| {
-                                            this.edit_selected_ascii(
-                                                false,
-                                                cx,
-                                                AsciiArtboard::toggle_grid,
-                                            );
+                                            if this.ascii.text_popover_open {
+                                                this.ascii.text_popover_open = false;
+                                                cx.notify();
+                                            }
                                         });
                                     }
-                                }),
-                        )
-                        .item(
-                            ObjectBarItem::icon_button("ascii-clear-all", "trash")
-                                .tooltip("Clear artboard")
-                                .on_click({
+                                })
+                                .content({
                                     let view = view.clone();
-                                    move |_, cx| {
-                                        view.update(cx, |this, cx| this.clear_active_ascii(cx));
+                                    move |theme, density| {
+                                        let mut align_row = Frame::small()
+                                            .transparent()
+                                            .row()
+                                            .align_center()
+                                            .theme(theme.clone())
+                                            .density(density);
+                                        for a in AsciiTextAlign::ALL {
+                                            align_row = align_row.child(
+                                                Button::new(a.label())
+                                                    .id(SharedString::from(format!(
+                                                        "ascii-txt-align-{}",
+                                                        a.label()
+                                                    )))
+                                                    .small()
+                                                    .ghost()
+                                                    .selected(cur_align == a)
+                                                    .on_click({
+                                                        let view = view.clone();
+                                                        move |_, cx| {
+                                                            view.update(cx, |this, cx| {
+                                                                this.edit_selected_ascii_layer(
+                                                                    false,
+                                                                    cx,
+                                                                    |l| {
+                                                                        if let AsciiLayerKind::Text {
+                                                                            align,
+                                                                            ..
+                                                                        } = &mut l.kind
+                                                                        {
+                                                                            *align = a;
+                                                                        }
+                                                                    },
+                                                                );
+                                                            });
+                                                        }
+                                                    })
+                                                    .theme(theme.clone())
+                                                    .density(density),
+                                            );
+                                        }
+
+                                        let mut font_row = Frame::small()
+                                            .transparent()
+                                            .row()
+                                            .align_center()
+                                            .theme(theme.clone())
+                                            .density(density);
+                                        font_row = font_row.child(
+                                            Button::new("Plain")
+                                                .id("ascii-txt-font-plain")
+                                                .small()
+                                                .ghost()
+                                                .selected(cur_font.is_none())
+                                                .on_click({
+                                                    let view = view.clone();
+                                                    move |_, cx| {
+                                                        view.update(cx, |this, cx| {
+                                                            this.edit_selected_ascii_layer(
+                                                                false,
+                                                                cx,
+                                                                |l| {
+                                                                    if let AsciiLayerKind::Text {
+                                                                        banner_font,
+                                                                        ..
+                                                                    } = &mut l.kind
+                                                                    {
+                                                                        *banner_font = None;
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                    }
+                                                })
+                                                .theme(theme.clone())
+                                                .density(density),
+                                        );
+                                        for f in AsciiBannerFont::ALL {
+                                            font_row = font_row.child(
+                                                Button::new(f.label())
+                                                    .id(SharedString::from(format!(
+                                                        "ascii-txt-font-{}",
+                                                        f.as_str()
+                                                    )))
+                                                    .small()
+                                                    .ghost()
+                                                    .selected(cur_font == Some(f))
+                                                    .on_click({
+                                                        let view = view.clone();
+                                                        move |_, cx| {
+                                                            view.update(cx, |this, cx| {
+                                                                this.edit_selected_ascii_layer(
+                                                                    false,
+                                                                    cx,
+                                                                    |l| {
+                                                                        if let AsciiLayerKind::Text {
+                                                                            banner_font,
+                                                                            ..
+                                                                        } = &mut l.kind
+                                                                        {
+                                                                            *banner_font = Some(f);
+                                                                        }
+                                                                    },
+                                                                );
+                                                            });
+                                                        }
+                                                    })
+                                                    .theme(theme.clone())
+                                                    .density(density),
+                                            );
+                                        }
+
+                                        Column::new()
+                                            .fill()
+                                            .gap_small()
+                                            .theme(theme.clone())
+                                            .density(density)
+                                            .child(
+                                                TextInput::new(
+                                                    "ascii-layer-text-input",
+                                                    cur_text.clone(),
+                                                )
+                                                .compact()
+                                                .on_change({
+                                                    let view = view.clone();
+                                                    move |val, _, cx| {
+                                                        view.update(cx, |this, cx| {
+                                                            this.edit_selected_ascii_layer(
+                                                                true,
+                                                                cx,
+                                                                |l| {
+                                                                    if let AsciiLayerKind::Text {
+                                                                        text,
+                                                                        ..
+                                                                    } = &mut l.kind
+                                                                    {
+                                                                        *text = val.clone();
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                    }
+                                                })
+                                                .theme(theme.clone())
+                                                .density(density),
+                                            )
+                                            .child(align_row)
+                                            .child(font_row)
+                                            .into_any_element()
                                     }
-                                }),
-                        )
-                })
-                .section([ObjectBarItem::icon_button("ascii-exit-edit", "x")
-                    .tooltip("Exit Edit Mode (Esc)")
-                    .on_click(move |_, cx| {
-                        view.update(cx, |this, cx| {
-                            this.exit_ascii_edit_mode();
-                            cx.notify();
-                        });
-                    })])
-                .theme(theme.clone())
-                .density(density);
+                                });
+                            g = g.item(pop);
+                        }
+                        AsciiLayerKind::Table { style, fill, .. }
+                        | AsciiLayerKind::Stamp { style, fill, .. } => {
+                            g = g
+                                .item(make_fill_popover(fill.clone()))
+                                .item(make_box_style_popover(*style));
+                        }
+                        AsciiLayerKind::Image {
+                            transparent_spaces, ..
+                        } => {
+                            g = g.item(
+                                ObjectBarItem::icon_button("ascii-img-transparent", "droplet-off")
+                                    .selected(*transparent_spaces)
+                                    .tooltip("Transparent spaces")
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.edit_selected_ascii_layer(false, cx, |l| {
+                                                    if let AsciiLayerKind::Image {
+                                                        transparent_spaces,
+                                                        ..
+                                                    } = &mut l.kind
+                                                    {
+                                                        *transparent_spaces = !*transparent_spaces;
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    }),
+                            );
+                        }
+                        AsciiLayerKind::Paint { .. } => {}
+                        }
+                    }
+                    g.item(
+                        ObjectBarItem::icon_button("ascii-bar-layer-dup", "copy-plus")
+                            .tooltip("Duplicate Layer (Ctrl+D)")
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.duplicate_selected_ascii_layer(cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .item(
+                        ObjectBarItem::icon_button("ascii-bar-layer-del", "trash")
+                            .tooltip("Delete Layer (Del)")
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.delete_selected_ascii_layer(cx);
+                                    });
+                                }
+                            }),
+                    )
+                });
+            }
+
+            return bar;
         }
+
+        let export_open = self.ascii.export_popover_open;
+        let mut export_trigger = ObjectBarItem::icon_button("ascii-export-btn", "copy")
+            .selected(export_open)
+            .on_click({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        let next = !this.ascii.export_popover_open;
+                        this.ascii.close_popovers();
+                        this.ascii.export_popover_open = next;
+                        cx.notify();
+                    });
+                }
+            });
+        if !export_open {
+            export_trigger = export_trigger.tooltip("Copy / Export ASCII…");
+        }
+        let export_popover = ObjectBarItem::popover_for("ascii-export", export_trigger)
+            .open(export_open)
+            .placement(PopoverPlacement::BottomRight)
+            .frame(Frame::medium())
+            .on_close({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.ascii.export_popover_open {
+                            this.ascii.export_popover_open = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .content({
+                let view = view.clone();
+                move |theme, density| {
+                    let mut col = Frame::small()
+                        .transparent()
+                        .theme(theme.clone())
+                        .density(density);
+                    for format in AsciiExportFormat::ALL {
+                        let btn = Button::new(format.label())
+                            .id(SharedString::from(format!(
+                                "ascii-export-{}",
+                                format.as_str()
+                            )))
+                            .icon(format.icon())
+                            .small()
+                            .ghost()
+                            .on_click({
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.ascii.export_popover_open = false;
+                                        this.copy_active_ascii_as(format, cx);
+                                    });
+                                }
+                            })
+                            .theme(theme.clone())
+                            .density(density);
+                        col = col.child(btn);
+                    }
+                    col.into_any_element()
+                }
+            });
 
         ObjectBar::empty()
             .id("canvas-ascii-bar")
@@ -3775,6 +4811,31 @@ impl Editor {
                                     this.enter_ascii_edit_mode(id);
                                     cx.notify();
                                 }
+                            });
+                        }
+                    }),
+                ObjectBarItem::icon_button("ascii-img-convert", "photo-spark")
+                    .selected(self.ascii.image_modal.is_some())
+                    .tooltip("Image to ASCII")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                if let Some(id) = this.active_ascii_id() {
+                                    this.open_ascii_image_modal_for_board(id, cx);
+                                }
+                            });
+                        }
+                    }),
+                ObjectBarItem::icon_button("ascii-layers-obj", "stack-2")
+                    .selected(self.ascii.layers_modal_open)
+                    .tooltip("ASCII Layers")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.ascii.layers_modal_open = !this.ascii.layers_modal_open;
+                                cx.notify();
                             });
                         }
                     }),
@@ -3804,37 +4865,79 @@ impl Editor {
                         }
                     }),
             ])
-            .section([ObjectBarItem::number(
-                "ascii-font-size",
-                ascii.font_size,
-                AsciiArtboard::MIN_FONT_SIZE..=AsciiArtboard::MAX_FONT_SIZE,
-            )
-            .integer()
-            .icon("text-size")
-            .tooltip("Font size")
-            .on_change({
-                let view = view.clone();
-                move |value, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.edit_selected_ascii(true, cx, |board| board.set_font_size(value));
-                    });
-                }
-            })])
             .section([
-                ObjectBarItem::icon_button("ascii-copy-raw", "copy")
-                    .tooltip("Copy ASCII text")
-                    .on_click({
-                        let view = view.clone();
-                        move |_, cx| {
-                            view.update(cx, |this, cx| this.copy_active_ascii(false, cx));
-                        }
-                    }),
-                ObjectBarItem::icon_button("ascii-copy-terminal", "terminal")
-                    .tooltip("Copy for PowerShell / Terminal")
-                    .on_click(move |_, cx| {
-                        view.update(cx, |this, cx| this.copy_active_ascii(true, cx));
-                    }),
+                ObjectBarItem::number(
+                    "ascii-font-size",
+                    ascii.font_size,
+                    AsciiArtboard::MIN_FONT_SIZE..=AsciiArtboard::MAX_FONT_SIZE,
+                )
+                .integer()
+                .icon("text-size")
+                .tooltip("Font size")
+                .on_change({
+                    let view = view.clone();
+                    move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.edit_selected_ascii(true, cx, |board| board.set_font_size(value));
+                        });
+                    }
+                }),
+                ObjectBarItem::number(
+                    "ascii-grid-cols",
+                    ascii.grid_width as f32,
+                    4.0..=AsciiArtboard::MAX_GRID_DIM as f32,
+                )
+                .integer()
+                .icon("arrows-horizontal")
+                .tooltip("Grid columns")
+                .on_change({
+                    let view = view.clone();
+                    move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            let cols = value.round().clamp(4.0, AsciiArtboard::MAX_GRID_DIM as f32)
+                                as usize;
+                            this.edit_selected_ascii(true, cx, |board| {
+                                board.resize_grid(cols, board.grid_height);
+                            });
+                        });
+                    }
+                }),
+                ObjectBarItem::number(
+                    "ascii-grid-rows",
+                    ascii.grid_height as f32,
+                    3.0..=AsciiArtboard::MAX_GRID_DIM as f32,
+                )
+                .integer()
+                .icon("arrows-vertical")
+                .tooltip("Grid rows")
+                .on_change({
+                    let view = view.clone();
+                    move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            let rows = value.round().clamp(3.0, AsciiArtboard::MAX_GRID_DIM as f32)
+                                as usize;
+                            this.edit_selected_ascii(true, cx, |board| {
+                                board.resize_grid(board.grid_width, rows);
+                            });
+                        });
+                    }
+                }),
             ])
+            .section_with(|g| {
+                g.item(
+                    ObjectBarItem::icon_button("ascii-trim-obj", "crop")
+                        .tooltip("Trim empty margins")
+                        .on_click({
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.trim_active_ascii(cx);
+                                });
+                            }
+                        }),
+                )
+                .item(export_popover)
+            })
             .theme(theme.clone())
             .density(density)
     }
@@ -4461,6 +5564,21 @@ impl Editor {
                         move |_, cx| {
                             view.update(cx, |this, cx| {
                                 this.open_text_extract_modal(id, cx);
+                            });
+                        }
+                    })
+                    .into(),
+            );
+            actions.push(
+                ObjectBarItem::icon_button("image-to-ascii", "photo-spark")
+                    .selected(self.ascii.image_modal.is_some())
+                    .tooltip("Convert to ASCII")
+                    .tooltip_description("Convert this image into an Ascii Artboard")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.open_ascii_image_modal_for_image(id, cx);
                             });
                         }
                     })

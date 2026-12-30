@@ -845,6 +845,10 @@ pub(crate) enum FilePayload {
         corner_radius: f32,
         theme: DocumentTheme,
         show_grid: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        layers: Vec<crate::AsciiLayer>,
+        #[serde(default = "default_ascii_next_layer_id")]
+        next_layer_id: u32,
     },
     ComicGrid {
         width: f32,
@@ -1257,6 +1261,10 @@ fn default_copy_files_label_font_size() -> f32 {
 
 fn default_copy_files_section_font_size() -> f32 {
     CopyFiles::DEFAULT_SECTION_FONT_SIZE
+}
+
+fn default_ascii_next_layer_id() -> u32 {
+    1
 }
 
 fn default_copy_files_icon_size() -> f32 {
@@ -2096,11 +2104,15 @@ where
             corner_radius,
             theme,
             show_grid,
+            layers,
+            next_layer_id,
         } => {
             let w = grid_width.clamp(1, AsciiArtboard::MAX_GRID_DIM);
             let h = grid_height.clamp(1, AsciiArtboard::MAX_GRID_DIM);
             let cells = std::sync::Arc::new(AsciiArtboard::from_content(w, h, &content));
-            let board = AsciiArtboard {
+            let max_id = layers.iter().map(|l| l.id).max().unwrap_or(0);
+            let next_id = next_layer_id.max(max_id.saturating_add(1)).max(1);
+            let mut board = AsciiArtboard {
                 title: std::sync::Arc::from(title),
                 grid_width: w,
                 grid_height: h,
@@ -2116,7 +2128,10 @@ where
                 corner_radius: corner_radius.max(0.0),
                 theme,
                 show_grid,
+                layers,
+                next_layer_id: next_id,
             };
+            board.recompute_cells();
             Payload::AsciiArtboard(board)
         }
         FilePayload::ComicGrid {
@@ -2634,6 +2649,8 @@ impl From<Payload> for FilePayload {
                 corner_radius: ascii.corner_radius,
                 theme: ascii.theme,
                 show_grid: ascii.show_grid,
+                layers: ascii.layers.clone(),
+                next_layer_id: ascii.next_layer_id,
             },
             Payload::ComicGrid(grid) => FilePayload::ComicGrid {
                 width: grid.width,

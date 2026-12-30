@@ -83,7 +83,7 @@ pub use gpui_duckx_primitives::{
 #[cfg(feature = "desktop")]
 pub use gpui_duckx_desktop::{
     AiKeyStatus, AiProtocolOption, AiProviderOption, AiProvidersEvent, AiProvidersEventCallback,
-    AiProvidersPanel, AiProvidersProps, AiStatusTone, AddonsPanel, AddonsSection, AsciiArtboardLayout, AsciiHitZone,
+    AiProvidersPanel, AiProvidersProps, AiStatusTone, AddonsPanel, AddonsSection, AsciiArtboardLayout, AsciiHitZone, AsciiLayerHandle,
     AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab, BookmarkEntry,
     COPY_FILES_COLLAPSED_ZOOM_THRESHOLD, COPY_FILES_OPEN_MODAL_ICON,
     COPY_FILES_WIDGET_LIST_OVERSCAN, CanvasAsciiArtboard, CanvasComicGrid, CanvasComicPanel,
@@ -199,7 +199,7 @@ pub mod prelude {
     pub use crate::{
         AiKeyStatus, AiProtocolOption, AiProviderOption, AiProvidersEvent,
         AiProvidersEventCallback, AiProvidersPanel, AiProvidersProps, AiStatusTone, AddonsPanel,
-        AddonsSection, AsciiArtboardLayout, AsciiHitZone, AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab,
+        AddonsSection, AsciiArtboardLayout, AsciiHitZone, AsciiLayerHandle, AssetEntry, AssetsPanel, AssetsReopenButton, AssetsTab,
         BookmarkEntry, COPY_FILES_COLLAPSED_ZOOM_THRESHOLD, COPY_FILES_OPEN_MODAL_ICON,
         COPY_FILES_WIDGET_LIST_OVERSCAN, CanvasAsciiArtboard, CanvasComicGrid, CanvasComicPanel,
         CanvasComicPanelImage, CanvasColorPalette, CanvasCopyFiles, CanvasCopyFilesPreviewEntry, CanvasCopyFilesStatus,

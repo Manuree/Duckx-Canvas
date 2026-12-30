@@ -1466,6 +1466,7 @@ dependencies = [
  "image",
  "indexmap",
  "postcard",
+ "regex",
  "rstar",
  "serde",
  "serde_json",

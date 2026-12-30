@@ -523,6 +523,277 @@ impl Editor {
                             }),
                     );
             }
+            NodeParams::ImageToAscii(opts) => {
+                use duckx_core::{AsciiCharsetKind, AsciiDither};
+                let base = opts.clone();
+                let eff_w = effective_scalar_input(doc, obj_id, SocketKey::WIDTH, opts.width as f32)
+                    .round()
+                    .clamp(4.0, 200.0);
+                let eff_b =
+                    effective_scalar_input(doc, obj_id, SocketKey::BRIGHTNESS, opts.brightness)
+                        .clamp(-1.0, 1.0);
+                let eff_c =
+                    effective_scalar_input(doc, obj_id, SocketKey::CONTRAST, opts.contrast)
+                        .clamp(-1.0, 1.0);
+                let eff_t =
+                    effective_scalar_input(doc, obj_id, SocketKey::THRESHOLD, opts.threshold)
+                        .clamp(0.0, 1.0);
+
+                let vc = view.clone();
+                let b_cs = base.clone();
+                card = card.child(
+                    NodeField::dropdown_options(
+                        "charset",
+                        enum_dropdown_options(
+                            &AsciiCharsetKind::ALL,
+                            |k| k.as_str(),
+                            |k| k.label(),
+                        ),
+                        Some(SharedString::from(opts.charset.as_str())),
+                    )
+                    .label("Charset")
+                    .on_select(move |val, _, cx| {
+                        let mut next = b_cs.clone();
+                        next.charset = AsciiCharsetKind::parse(val.as_ref());
+                        vc.update(cx, |this, cx| {
+                            this.set_node_params(obj_id, NodeParams::ImageToAscii(next), false, cx);
+                        });
+                    }),
+                );
+
+                if opts.charset == AsciiCharsetKind::Custom {
+                    let vch = view.clone();
+                    let b_ch = base.clone();
+                    card = card.child(
+                        NodeField::string("custom_chars", opts.custom_chars.clone())
+                            .label("Ramp")
+                            .placeholder(" .:-=+*#%@")
+                            .on_change(move |val, _, cx| {
+                                let mut next = b_ch.clone();
+                                next.custom_chars = val;
+                                vch.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        NodeParams::ImageToAscii(next),
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    );
+                }
+
+                let dither_idx = AsciiDither::ALL
+                    .iter()
+                    .position(|d| *d == opts.dither)
+                    .unwrap_or(0);
+                let vd = view.clone();
+                let b_d = base.clone();
+                card = card.child(
+                    NodeField::segmented(
+                        "dither",
+                        vec![
+                            SegmentedOption::new("None"),
+                            SegmentedOption::new("Bayer"),
+                            SegmentedOption::new("Floyd"),
+                        ],
+                        dither_idx,
+                    )
+                    .label("Dither")
+                    .on_select(move |idx, _, cx| {
+                        if let Some(&next_d) = AsciiDither::ALL.get(idx) {
+                            let mut next = b_d.clone();
+                            next.dither = next_d;
+                            vd.update(cx, |this, cx| {
+                                this.set_node_params(
+                                    obj_id,
+                                    NodeParams::ImageToAscii(next),
+                                    false,
+                                    cx,
+                                );
+                            });
+                        }
+                    }),
+                );
+
+                let vw = view.clone();
+                let b_w = base.clone();
+                card = card.child(
+                    NodeField::float(SocketKey::WIDTH.as_str(), eff_w, 4.0..=200.0)
+                        .label("Cols")
+                        .step(1.0)
+                        .precision(0)
+                        .slider(true)
+                        .on_change(move |next_w, _, cx| {
+                            let mut next = b_w.clone();
+                            next.width = next_w.round().clamp(4.0, 200.0) as usize;
+                            vw.update(cx, |this, cx| {
+                                this.set_node_params(
+                                    obj_id,
+                                    NodeParams::ImageToAscii(next),
+                                    true,
+                                    cx,
+                                );
+                            });
+                        }),
+                );
+
+                let vb = view.clone();
+                let b_b = base.clone();
+                card = card.child(
+                    NodeField::float(SocketKey::BRIGHTNESS.as_str(), eff_b, -1.0..=1.0)
+                        .label("Bright")
+                        .step(0.02)
+                        .precision(2)
+                        .slider(true)
+                        .signed(true)
+                        .on_change(move |val, _, cx| {
+                            let mut next = b_b.clone();
+                            next.brightness = val;
+                            vb.update(cx, |this, cx| {
+                                this.set_node_params(
+                                    obj_id,
+                                    NodeParams::ImageToAscii(next),
+                                    true,
+                                    cx,
+                                );
+                            });
+                        }),
+                );
+
+                let vct = view.clone();
+                let b_ct = base.clone();
+                card = card.child(
+                    NodeField::float(SocketKey::CONTRAST.as_str(), eff_c, -1.0..=1.0)
+                        .label("Contrast")
+                        .step(0.02)
+                        .precision(2)
+                        .slider(true)
+                        .signed(true)
+                        .on_change(move |val, _, cx| {
+                            let mut next = b_ct.clone();
+                            next.contrast = val;
+                            vct.update(cx, |this, cx| {
+                                this.set_node_params(
+                                    obj_id,
+                                    NodeParams::ImageToAscii(next),
+                                    true,
+                                    cx,
+                                );
+                            });
+                        }),
+                );
+
+                if matches!(
+                    opts.charset,
+                    AsciiCharsetKind::Braille | AsciiCharsetKind::Edge
+                ) || doc.is_driven(obj_id, SocketKey::THRESHOLD)
+                {
+                    let vt = view.clone();
+                    let b_t = base.clone();
+                    card = card.child(
+                        NodeField::float(SocketKey::THRESHOLD.as_str(), eff_t, 0.0..=1.0)
+                            .label("Threshold")
+                            .step(0.02)
+                            .precision(2)
+                            .slider(true)
+                            .on_change(move |val, _, cx| {
+                                let mut next = b_t.clone();
+                                next.threshold = val;
+                                vt.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        NodeParams::ImageToAscii(next),
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    );
+                }
+
+                let vi = view.clone();
+                let b_i = base.clone();
+                let vr = view.clone();
+                let b_r = base.clone();
+                card = card
+                    .child(
+                        NodeField::bool("invert", opts.invert)
+                            .label("Invert")
+                            .on_change(move |val, _, cx| {
+                                let mut next = b_i.clone();
+                                next.invert = val;
+                                vi.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        NodeParams::ImageToAscii(next),
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .child(
+                        NodeField::bool("resize_board", opts.resize_board)
+                            .label("Resize Board")
+                            .on_change(move |val, _, cx| {
+                                let mut next = b_r.clone();
+                                next.resize_board = val;
+                                vr.update(cx, |this, cx| {
+                                    this.set_node_params(
+                                        obj_id,
+                                        NodeParams::ImageToAscii(next),
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    );
+
+                let has_image = doc.effective_input(obj_id, SocketKey::IMAGE).is_some();
+                let target_count = doc.connected_ascii_targets(obj_id).len()
+                    + doc.connected_text_targets(obj_id).len();
+                let sink = self.nodes.sinks.get(&obj_id);
+                let status = if !has_image {
+                    "Connect RGBA input".to_string()
+                } else if let Some(SinkEvalUiState::Error(msg)) = sink.map(|s| &s.eval_state) {
+                    msg.clone()
+                } else if let Some(out) = sink.and_then(|s| s.ascii_output.as_ref()) {
+                    if target_count > 0 {
+                        format!("{} × {} → {} target(s)", out.width, out.height, target_count)
+                    } else {
+                        format!("{} × {}", out.width, out.height)
+                    }
+                } else {
+                    "Waiting…".to_string()
+                };
+                card = card.child(NodeField::display("status", status));
+
+                if target_count == 0
+                    && let Some(lines) = sink.and_then(|s| s.ascii_preview_lines.as_ref())
+                    && !lines.is_empty()
+                {
+                    let ui_scale = (ctx.zoom * node.content_scale).max(0.05);
+                    let scaled = ctx.theme.scaled(ui_scale);
+                    let preview_text: String = lines.iter().take(12).cloned().collect::<Vec<_>>().join("\n");
+                    let preview_el = div()
+                        .w_full()
+                        .overflow_hidden()
+                        .rounded(px(scaled.frame.radius_min.max(2.0)))
+                        .bg(gpui_duckx::to_hsla(scaled.field.bg))
+                        .border_1()
+                        .border_color(gpui_duckx::to_hsla(scaled.border))
+                        .px(px(6.0 * ui_scale))
+                        .py(px(4.0 * ui_scale))
+                        .font_family(gpui_duckx::MONO_FONT_FAMILY)
+                        .text_size(px((7.5 * ui_scale).max(1.0)))
+                        .line_height(px((9.0 * ui_scale).max(1.0)))
+                        .text_color(gpui_duckx::to_hsla(scaled.text.primary))
+                        .whitespace_nowrap()
+                        .child(preview_text);
+                    card = card.child(NodeField::custom("ascii_preview", preview_el));
+                }
+            }
             NodeParams::ResizeImage {
                 filter,
                 fit,
@@ -1232,6 +1503,42 @@ impl Editor {
             }
             NodeParams::IfElse { .. } => {
                 card = self.populate_if_else_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::Text { .. } => {
+                card = self.populate_text_node_card(card, obj_id, &node.params, view);
+            }
+            NodeParams::ToText { .. } => {
+                card = self.populate_to_text_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::ParseText { .. } => {
+                card = self.populate_parse_text_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::JoinText { .. } => {
+                card = self.populate_join_text_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::TextTemplate { .. } => {
+                card = self.populate_text_template_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::ReplaceText { .. } => {
+                card = self.populate_replace_text_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::TextTransform { .. } => {
+                card = self.populate_text_transform_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::SliceSplitText { .. } => {
+                card = self.populate_slice_split_text_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::TextInfo { .. } => {
+                card = self.populate_text_info_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::TextMatch { .. } => {
+                card = self.populate_text_match_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::TextToImage(_) => {
+                card = self.populate_text_to_image_card(card, obj_id, &node.params, doc, view);
+            }
+            NodeParams::ImageToText(_) => {
+                card = self.populate_image_to_text_card(card, obj_id, &node.params, doc, view);
             }
             NodeParams::GroupInput | NodeParams::GroupOutput => {
                 let ports = nearest_node_group_parent(doc, obj_id)
@@ -2139,6 +2446,12 @@ impl Editor {
                             });
                         }),
                 );
+            }
+            NodeParams::Prompt { text, attachments } => {
+                card = self.populate_prompt_card(card, ctx, text, attachments);
+            }
+            NodeParams::Ai(ai) => {
+                card = self.populate_ai_card(card, obj_id, ai, doc, view);
             }
             NodeParams::Custom(custom) => {
                 card = populate_custom_node_params(card, obj_id, custom, view, self);

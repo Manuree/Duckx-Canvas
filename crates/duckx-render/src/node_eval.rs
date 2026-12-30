@@ -89,6 +89,13 @@ pub struct RasterBake {
     pub source_stamp: u64,
 }
 
+/// Metadata for a [`NodeKind::TextToImage`] node wired directly from a [`NodeKind::ImageToAscii`] node.
+#[derive(Clone, Debug)]
+pub struct TtiAsciiWireSpec {
+    pub fonts: Vec<RasterTextFont>,
+    pub target_width: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct EvalNodeSpec {
     pub id: ObjectId,
@@ -100,8 +107,10 @@ pub struct EvalNodeSpec {
     pub custom_inputs: HashMap<SocketKey, CustomSocketValue>,
     pub scalar_inputs: HashMap<SocketKey, f32>,
     pub vec2_inputs: HashMap<SocketKey, (f32, f32)>,
-    /// Set only for [`NodeKind::Rasterize`].
+    /// Set only for [`NodeKind::Rasterize`] and static [`NodeKind::TextToImage`].
     pub raster: Option<RasterBake>,
+    /// Set when [`NodeKind::TextToImage`] is driven live from an upstream [`NodeKind::ImageToAscii`] node.
+    pub tti_ascii_spec: Option<TtiAsciiWireSpec>,
 }
 
 /// Immutable, `Send`-safe snapshot of one sink's upstream subgraph.
@@ -133,7 +142,7 @@ impl NodeEvalSnapshot {
         Self::capture_with_fonts(doc, sink_id, resolution, save_path, decoded_lookup, &[])
     }
 
-    /// Like [`Self::capture`], plus bundled font bytes for Rasterize text.
+    /// Like [`Self::capture`], plus bundled font bytes for Rasterize / TextToImage text.
     pub fn capture_with_fonts(
         doc: &Document,
         sink_id: ObjectId,
@@ -142,10 +151,51 @@ impl NodeEvalSnapshot {
         decoded_lookup: impl Fn(AssetId) -> Option<DecodedImage>,
         extra_fonts: &[RasterTextFont],
     ) -> Option<Self> {
+        Self::capture_inner(
+            doc,
+            sink_id,
+            resolution,
+            save_path,
+            decoded_lookup,
+            extra_fonts,
+            false,
+        )
+    }
+
+    /// Captures a full-resolution upstream subgraph rooted at a [`NodeKind::ImageToText`] node
+    /// so OCR can run on any wired image or filter graph.
+    pub fn capture_for_ocr_with_fonts(
+        doc: &Document,
+        node_id: ObjectId,
+        decoded_lookup: impl Fn(AssetId) -> Option<DecodedImage>,
+        extra_fonts: &[RasterTextFont],
+    ) -> Option<Self> {
+        Self::capture_inner(
+            doc,
+            node_id,
+            EvalResolution::Full,
+            None,
+            decoded_lookup,
+            extra_fonts,
+            true,
+        )
+    }
+
+    fn capture_inner(
+        doc: &Document,
+        sink_id: ObjectId,
+        resolution: EvalResolution,
+        save_path: Option<PathBuf>,
+        decoded_lookup: impl Fn(AssetId) -> Option<DecodedImage>,
+        extra_fonts: &[RasterTextFont],
+        allow_ocr_root: bool,
+    ) -> Option<Self> {
         let Some(Payload::Node(sink_node)) = doc.object_payload(sink_id) else {
             return None;
         };
-        if !sink_node.kind().is_sink() {
+        let is_valid_root = sink_node.kind().is_sink()
+            || (allow_ocr_root && sink_node.kind() == NodeKind::ImageToText);
+        if !is_valid_root {
             return None;
         }
         let sink_format = match &sink_node.params {
@@ -188,15 +238,127 @@ impl NodeEvalSnapshot {
                         }
                         continue;
                     }
+                    if let NodeParams::Ai(ai) = &node.params {
+                        if let Some(asset_id) = ai.last_image_asset {
+                            if let Some(decoded) = decoded_lookup(asset_id) {
+                                source_images.insert(
+                                    obj_id,
+                                    (asset_id, SourceImageInput::Decoded(Arc::new(decoded))),
+                                );
+                            } else if let Some(bytes) = doc.asset_bytes(asset_id) {
+                                source_images
+                                    .insert(obj_id, (asset_id, SourceImageInput::Encoded(bytes)));
+                            } else {
+                                load_errors.insert(
+                                    obj_id,
+                                    "AI node image asset is missing".to_string(),
+                                );
+                            }
+                        } else if !ai.last_svg.trim().is_empty() {
+                            let svg_bytes = ai.last_svg.as_bytes();
+                            match crate::svg::parse_svg_tree(svg_bytes) {
+                                Ok(tree) => {
+                                    let size = tree.size();
+                                    let (w, h) = (size.width().max(1.0), size.height().max(1.0));
+                                    let max_edge = match resolution {
+                                        EvalResolution::Preview(PreviewResolution::LongEdge(px)) => {
+                                            px.clamp(16, 4096)
+                                        }
+                                        EvalResolution::Preview(PreviewResolution::Percent(_)) => {
+                                            1024
+                                        }
+                                        EvalResolution::Full => 2048,
+                                    };
+                                    if let Some((rw, rh, mut bgra)) =
+                                        crate::svg::rasterize_svg_bgra(
+                                            &tree, w, h, 0.0, None, max_edge,
+                                        )
+                                    {
+                                        // BGRA -> RGBA in place for DecodedImage.
+                                        for px in bgra.chunks_exact_mut(4) {
+                                            px.swap(0, 2);
+                                        }
+                                        let decoded =
+                                            DecodedImage::new_rgba(rw, rh, Arc::from(bgra));
+                                        let digest = duckx_core::content_digest(svg_bytes);
+                                        source_images.insert(
+                                            obj_id,
+                                            (digest, SourceImageInput::Decoded(Arc::new(decoded))),
+                                        );
+                                    } else {
+                                        load_errors.insert(
+                                            obj_id,
+                                            "AI node SVG could not be rasterized".to_string(),
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    load_errors
+                                        .insert(obj_id, format!("AI node SVG is invalid: {err}"));
+                                }
+                            }
+                        } else {
+                            load_errors.insert(
+                                obj_id,
+                                "AI node has no image output yet — run the AI node first"
+                                    .to_string(),
+                            );
+                        }
+                        continue;
+                    }
                     if node.kind().is_lightweight() {
                         continue;
                     }
                     let mut raster = None;
+                    let mut resolved_tti: Option<duckx_core::TextToImageParams> = None;
+                    let mut tti_ascii_spec: Option<TtiAsciiWireSpec> = None;
                     if let NodeParams::Rasterize { scale } = &node.params {
                         match capture_rasterize(doc, obj_id, *scale, &decoded_lookup, extra_fonts) {
                             Ok(bake) => raster = Some(bake),
                             Err(err) => {
                                 load_errors.insert(obj_id, err);
+                            }
+                        }
+                    } else if let NodeParams::TextToImage(stored) = &node.params {
+                        let resolved = doc.resolve_text_to_image(obj_id, stored);
+                        let target_w = (resolved.width >= duckx_core::MIN_TEXT_IMAGE_DIM)
+                            .then_some(resolved.width);
+                        if let Some((art_id, ascii)) =
+                            doc.connected_ascii_artboard_for_text_to_image(obj_id)
+                        {
+                            match build_ascii_artboard_bake(
+                                art_id,
+                                &ascii,
+                                &resolved,
+                                target_w,
+                                extra_fonts,
+                            ) {
+                                Ok(bake) => {
+                                    raster = Some(bake);
+                                    resolved_tti = Some(resolved);
+                                }
+                                Err(err) => {
+                                    load_errors.insert(obj_id, err);
+                                }
+                            }
+                        } else if doc
+                            .connected_image_to_ascii_for_text_to_image(obj_id)
+                            .is_some()
+                        {
+                            tti_ascii_spec = Some(TtiAsciiWireSpec {
+                                fonts: extra_fonts.to_vec(),
+                                target_width: target_w,
+                            });
+                            resolved_tti = Some(resolved);
+                        } else {
+                            match build_text_to_image_bake(obj_id, &resolved, extra_fonts) {
+                                Ok(bake) => {
+                                    raster = Some(bake);
+                                    resolved_tti = Some(resolved);
+                                }
+                                Err(err) => {
+                                    load_errors.insert(obj_id, err);
+                                }
                             }
                         }
                     }
@@ -324,6 +486,20 @@ impl NodeEvalSnapshot {
                                         .insert(to_socket, CustomSocketValue::Json(val));
                                 }
                             }
+                            SocketType::Text
+                                if tti_ascii_spec.is_some()
+                                    && to_socket == SocketKey::TEXT
+                                    && matches!(
+                                        doc.object_payload(from_object),
+                                        Some(Payload::Node(n)) if n.kind() == NodeKind::ImageToAscii
+                                    ) =>
+                            {
+                                value_wires.push(ImageWire {
+                                    to_socket,
+                                    from_object,
+                                    from_socket,
+                                });
+                            }
                             SocketType::Text if is_custom => {
                                 if from_is_custom {
                                     value_wires.push(ImageWire {
@@ -351,7 +527,9 @@ impl NodeEvalSnapshot {
                     // Blank text wires (unit, background) are not scalar numbers.
                     // Bake the resolved page so the worker fills the wired size.
                     let mut params = node.params.clone();
-                    if params.kind() == NodeKind::Blank
+                    if let Some(tti) = resolved_tti {
+                        params = NodeParams::TextToImage(tti);
+                    } else if params.kind() == NodeKind::Blank
                         && let Some(resolved) = doc.resolved_blank_params(obj_id)
                     {
                         params = resolved;
@@ -365,6 +543,7 @@ impl NodeEvalSnapshot {
                         scalar_inputs,
                         vec2_inputs,
                         raster,
+                        tti_ascii_spec,
                     });
                 }
                 _ => {}
@@ -403,6 +582,210 @@ impl NodeEvalSnapshot {
     }
 }
 
+fn build_ascii_artboard_bake(
+    source_id: ObjectId,
+    ascii: &duckx_core::AsciiArtboard,
+    params: &duckx_core::TextToImageParams,
+    target_width: Option<u32>,
+    extra_fonts: &[RasterTextFont],
+) -> Result<RasterBake, String> {
+    let gw = ascii.grid_width.max(1);
+    let gh = ascii.grid_height.max(1);
+    let cw = ascii.cell_width.max(1.0);
+    let ch = ascii.cell_height.max(1.0);
+    let pad = params.padding as f32;
+    let lw = gw as f32 * cw + pad * 2.0;
+    let lh = gh as f32 * ch + pad * 2.0;
+    let (full_width, full_height) =
+        duckx_core::ascii_artboard_image_dims(ascii, params.padding, target_width);
+
+    let color = Rgba::new(
+        params.color[0],
+        params.color[1],
+        params.color[2],
+        params.color[3],
+    );
+    let bg_color = Rgba::new(
+        params.bg_color[0],
+        params.bg_color[1],
+        params.bg_color[2],
+        params.bg_color[3],
+    );
+
+    let mut stamp_hasher = std::collections::hash_map::DefaultHasher::new();
+    gw.hash(&mut stamp_hasher);
+    gh.hash(&mut stamp_hasher);
+    cw.to_bits().hash(&mut stamp_hasher);
+    ch.to_bits().hash(&mut stamp_hasher);
+    ascii.font_size.to_bits().hash(&mut stamp_hasher);
+    ascii.cells.as_ref().hash(&mut stamp_hasher);
+    params.hash_bits(&mut stamp_hasher);
+    full_width.hash(&mut stamp_hasher);
+    full_height.hash(&mut stamp_hasher);
+    let source_stamp = stamp_hasher.finish();
+
+    let item = RasterItem {
+        transform: Transform2D::IDENTITY,
+        kind: crate::rasterize::RasterItemKind::AsciiGrid {
+            cells: Arc::clone(&ascii.cells),
+            grid_width: gw,
+            grid_height: gh,
+            cell_width: cw,
+            cell_height: ch,
+            font_size: ascii.font_size.max(1.0),
+            color,
+            bg_color,
+            padding: pad,
+            corner_radius: params.corner_radius as f32,
+        },
+    };
+    let world_bounds = Aabb {
+        min: duckx_core::Vec2::new(0.0, 0.0),
+        max: duckx_core::Vec2::new(lw, lh),
+    };
+    Ok(RasterBake {
+        items: vec![item],
+        fonts: extra_fonts.to_vec(),
+        world_bounds,
+        full_width,
+        full_height,
+        source_id,
+        source_stamp,
+    })
+}
+
+fn build_text_to_image_bake(
+    source_id: ObjectId,
+    params: &duckx_core::TextToImageParams,
+    extra_fonts: &[RasterTextFont],
+) -> Result<RasterBake, String> {
+    let params = params.sanitized();
+    let default_font = "Google Sans".to_string();
+    let opt_family = (!params.font_family.trim().is_empty()).then(|| params.font_family.trim());
+    let w = if params.width > 0 {
+        params.width
+    } else if params.text.is_empty() {
+        (params.padding * 2 + 16).clamp(
+            duckx_core::MIN_TEXT_IMAGE_DIM,
+            duckx_core::MAX_TEXT_IMAGE_DIM,
+        )
+    } else {
+        let max_line = crate::text_engine::measure_text_max_line_width(
+            &params.text,
+            opt_family,
+            params.font_size,
+            params.font_weight as f32,
+            params.italic,
+            0.0,
+            true,
+            &default_font,
+            extra_fonts,
+        );
+        (max_line + params.padding as f32 * 2.0 + 4.0)
+            .ceil()
+            .clamp(
+                duckx_core::MIN_TEXT_IMAGE_DIM as f32,
+                duckx_core::MAX_TEXT_IMAGE_DIM as f32,
+            ) as u32
+    };
+    let mut text = duckx_core::Text {
+        content: Arc::from(params.text.as_str()),
+        width: w as f32,
+        height: if params.height > 0 {
+            params.height as f32
+        } else {
+            params.font_size * params.line_height + params.padding as f32 * 2.0
+        },
+        font_family: opt_family.map(Arc::from),
+        font_size: params.font_size,
+        line_height: (params.font_size * params.line_height).max(1.0),
+        letter_spacing: 0.0,
+        kerning: true,
+        color: Rgba::new(
+            params.color[0],
+            params.color[1],
+            params.color[2],
+            params.color[3],
+        ),
+        fill: Rgba::new(
+            params.bg_color[0],
+            params.bg_color[1],
+            params.bg_color[2],
+            params.bg_color[3],
+        ),
+        stroke: Rgba::TRANSPARENT,
+        stroke_width: 0.0,
+        border_dashed: false,
+        border_dash_length: 0.0,
+        border_dash_gap: 0.0,
+        corner_radius: params.corner_radius as f32,
+        padding: params.padding as f32,
+        weight: params.font_weight as f32,
+        italic: params.italic,
+        strikethrough: false,
+        align: params.align,
+        spans: Vec::new(),
+        url: None,
+    };
+
+    let h = if params.height > 0 {
+        params.height.clamp(
+            duckx_core::MIN_TEXT_IMAGE_DIM,
+            duckx_core::MAX_TEXT_IMAGE_DIM,
+        )
+    } else if params.text.is_empty() {
+        (text.line_height + text.padding * 2.0).ceil().clamp(
+            duckx_core::MIN_TEXT_IMAGE_DIM as f32,
+            duckx_core::MAX_TEXT_IMAGE_DIM as f32,
+        ) as u32
+    } else {
+        let measured_h = crate::text_engine::with_text_engine(extra_fonts, |fs, _| {
+            let buf = crate::text_engine::build_text_buffer(fs, &text, &default_font);
+            let mut max_y = 0.0f32;
+            for run in buf.layout_runs() {
+                max_y = max_y.max(run.line_top + run.line_height);
+            }
+            if max_y <= 0.0 {
+                text.line_height
+            } else {
+                max_y
+            }
+        })
+        .unwrap_or(text.line_height);
+        (measured_h + text.padding * 2.0).ceil().clamp(
+            duckx_core::MIN_TEXT_IMAGE_DIM as f32,
+            duckx_core::MAX_TEXT_IMAGE_DIM as f32,
+        ) as u32
+    };
+    text.height = h as f32;
+
+    let mut stamp_hasher = std::collections::hash_map::DefaultHasher::new();
+    params.hash_bits(&mut stamp_hasher);
+    let source_stamp = stamp_hasher.finish();
+
+    let item = RasterItem {
+        transform: Transform2D::IDENTITY,
+        kind: crate::rasterize::RasterItemKind::Text {
+            text,
+            default_font_family: default_font,
+        },
+    };
+    let world_bounds = Aabb {
+        min: duckx_core::Vec2::new(0.0, 0.0),
+        max: duckx_core::Vec2::new(w as f32, h as f32),
+    };
+
+    Ok(RasterBake {
+        items: vec![item],
+        fonts: extra_fonts.to_vec(),
+        world_bounds,
+        full_width: w,
+        full_height: h,
+        source_id,
+        source_stamp,
+    })
+}
+
 fn capture_rasterize(
     doc: &Document,
     node_id: ObjectId,
@@ -438,6 +821,47 @@ fn capture_rasterize_path(
         && matches!(node.params, NodeParams::FillStroke { .. })
     {
         return capture_fill_stroke_path(doc, source_id, scale, extra_fonts);
+    }
+    if let Payload::Node(node) = &payload
+        && let NodeParams::Ai(ai) = &node.params
+    {
+        if ai.last_svg.trim().is_empty() {
+            return Err("Run AI node (SVG output) first".to_string());
+        }
+        let svg_bytes = ai.last_svg.as_bytes();
+        let (w, h) = crate::svg::svg_intrinsic_size(svg_bytes).unwrap_or((240.0, 240.0));
+        let imported = crate::svg::svg_to_vector(svg_bytes, w, h, None)?;
+        let fallback_fill = Rgba::new(0.25, 0.26, 0.30, 1.0);
+        let items: Vec<RasterItem> = imported
+            .items
+            .into_iter()
+            .map(|(_, path, transform)| RasterItem {
+                transform,
+                kind: crate::rasterize::RasterItemKind::Path {
+                    path,
+                    fallback_fill,
+                },
+            })
+            .collect();
+        if items.is_empty() {
+            return Err("Path cannot be rasterized".to_string());
+        }
+        let world_bounds = duckx_core::Aabb {
+            min: duckx_core::Vec2::new(0.0, 0.0),
+            max: duckx_core::Vec2::new(w, h),
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        source_id.hash(&mut hasher);
+        ai.last_svg.hash(&mut hasher);
+        return finish_raster_bake(
+            source_id,
+            hasher.finish(),
+            world_bounds,
+            scale,
+            items,
+            false,
+            extra_fonts,
+        );
     }
     if !is_rasterizable(&payload) {
         return Err("Path cannot be rasterized".to_string());
@@ -624,6 +1048,8 @@ fn collect_image_upstream(doc: &Document, sink_id: ObjectId) -> Vec<ObjectId> {
         };
         let is_image_leaf = id != sink_id && matches!(payload, Payload::Image(_));
         let is_custom = matches!(&payload, Payload::Node(n) if n.kind() == NodeKind::Custom);
+        let is_text_to_image = matches!(&payload, Payload::Node(n) if n.kind() == NodeKind::TextToImage)
+            && doc.connected_ascii_artboard_for_text_to_image(id).is_none();
         if !is_image_leaf {
             let sockets = doc.object_sockets(id);
             // `input_feeds` jumps a node-group port to the member that produces it.
@@ -641,6 +1067,12 @@ fn collect_image_upstream(doc: &Document, sink_id: ObjectId) -> Vec<ObjectId> {
                 };
                 let carries_eval = match def.ty {
                     SocketType::Image | SocketType::Handle => true,
+                    SocketType::Text if is_text_to_image && to_socket == SocketKey::TEXT => {
+                        matches!(
+                            doc.object_payload(from_object),
+                            Some(Payload::Node(n)) if n.kind() == NodeKind::ImageToAscii
+                        )
+                    }
                     SocketType::Number | SocketType::Vec2 if def.mask => doc
                         .get_socket(from_object, from_socket, SocketDir::Out)
                         .is_some_and(|src| src.ty == SocketType::Image),
@@ -724,6 +1156,36 @@ fn hash_32(bytes: &[u8]) -> AssetId {
     AssetId::from_digest(out)
 }
 
+/// Output grid produced when evaluating a [`NodeKind::ImageToAscii`] sink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsciiEvalOutput {
+    pub width: usize,
+    pub height: usize,
+    pub cells: Vec<char>,
+    pub resize_board: bool,
+}
+
+impl AsciiEvalOutput {
+    /// Joins rows with trailing spaces trimmed and trailing blank rows dropped,
+    /// matching `AsciiArtboard::copy_text_raw()`.
+    pub fn to_plain_text(&self) -> String {
+        let mut rows = Vec::with_capacity(self.height);
+        for y in 0..self.height {
+            let start = y * self.width;
+            let end = (start + self.width).min(self.cells.len());
+            if start >= self.cells.len() {
+                break;
+            }
+            let row: String = self.cells[start..end].iter().collect();
+            rows.push(row.trim_end().to_string());
+        }
+        while rows.last().is_some_and(String::is_empty) {
+            rows.pop();
+        }
+        rows.join("\n")
+    }
+}
+
 #[derive(Debug)]
 pub enum NodeEvalEvent {
     Progress {
@@ -756,6 +1218,7 @@ pub enum NodeEvalEvent {
         encoded_asset: Option<Vec<u8>>,
         preview_cache: Option<Vec<u8>>,
         saved_path: Option<PathBuf>,
+        ascii_output: Option<AsciiEvalOutput>,
         node_telemetry: HashMap<ObjectId, Arc<NodeScopeTelemetry>>,
         elapsed_ms: u64,
     },
@@ -1646,7 +2109,7 @@ fn worker_loop(
         // this worker is already on an error path (`No image connected`, and similar).
         let cancel = job.cancel.load(Ordering::Relaxed);
         match classify_terminal(cancel, eval_result) {
-            Ok(Some((image, full_dims, bgra, encoded_asset, preview_cache, saved_path, node_telemetry))) => {
+            Ok(Some((image, full_dims, bgra, encoded_asset, preview_cache, saved_path, ascii_output, node_telemetry))) => {
                 let _ = tx.send(NodeEvalEvent::Finished {
                     sink_id: job.snapshot.sink_id,
                     job_id: job.job_id,
@@ -1657,6 +2120,7 @@ fn worker_loop(
                     encoded_asset,
                     preview_cache,
                     saved_path,
+                    ascii_output,
                     node_telemetry,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                 });
@@ -1689,7 +2153,7 @@ pub fn eval_snapshot_blocking_with_cache(
     custom_executor: Option<&dyn CustomNodeExecutor>,
 ) -> Result<DecodedImage, String> {
     let cancel = AtomicBool::new(false);
-    let Some((image, _, _, _, _, _, _)) = execute_snapshot_with_epoch_retry(
+    let Some((image, _, _, _, _, _, _, _)) = execute_snapshot_with_epoch_retry(
         snapshot,
         NodeJobLane::FullSave,
         &cancel,
@@ -1702,6 +2166,28 @@ pub fn eval_snapshot_blocking_with_cache(
         return Err("Evaluation was cancelled".to_string());
     };
     Ok(image)
+}
+
+/// Evaluates an [`NodeKind::ImageToAscii`] snapshot synchronously for CLI / MCP / batch tools.
+pub fn eval_ascii_snapshot_blocking(
+    snapshot: &NodeEvalSnapshot,
+    custom_executor: Option<&dyn CustomNodeExecutor>,
+) -> Result<AsciiEvalOutput, String> {
+    let cache = SharedNodeCache(Arc::new(Mutex::new(NodeImageCache::default())));
+    let cancel = AtomicBool::new(false);
+    let Some((_, _, _, _, _, _, ascii_output, _)) = execute_snapshot_with_epoch_retry(
+        snapshot,
+        NodeJobLane::FullSave,
+        &cancel,
+        &cache.0,
+        custom_executor,
+        None,
+    )
+    .map_err(|e| e.message)?
+    else {
+        return Err("Evaluation was cancelled".to_string());
+    };
+    ascii_output.ok_or_else(|| "Selected node is not an ImageToAscii sink".to_string())
 }
 
 /// Evaluates `snapshot` synchronously on the current thread for CLI / Python / batch tools.
@@ -1745,6 +2231,7 @@ type JobOutput = (
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<PathBuf>,
+    Option<AsciiEvalOutput>,
     HashMap<ObjectId, Arc<NodeScopeTelemetry>>,
 );
 
@@ -1879,6 +2366,8 @@ fn execute_snapshot_inner(
     // Resolved non-image (and mirrored image) typed outputs for hybrid Custom/Python subgraphs.
     let mut resolved_values: HashMap<(ObjectId, SocketKey), (CustomSocketValue, u64)> =
         HashMap::new();
+    // Intermediate ASCII grids produced by ImageToAscii nodes feeding TextToImage.
+    let mut resolved_ascii: HashMap<ObjectId, (Arc<AsciiEvalOutput>, u64)> = HashMap::new();
     // Full pixel size of every resolved image. Preview buffers are smaller.
     let mut full_sizes: HashMap<(ObjectId, SocketKey), (u32, u32)> =
         HashMap::with_capacity(snap.source_images.len() + snap.nodes_topo.len());
@@ -1937,6 +2426,28 @@ fn execute_snapshot_inner(
                 if let Some(bake) = &node.raster {
                     est_full.insert(node.id, (bake.full_width, bake.full_height));
                     max_native_edge = max_native_edge.max(bake.full_width.max(bake.full_height));
+                } else if let (NodeParams::TextToImage(params), Some(spec)) =
+                    (&node.params, &node.tti_ascii_spec)
+                    && let Some(wire) = node
+                        .value_wires
+                        .iter()
+                        .find(|w| w.to_socket == SocketKey::TEXT)
+                    && let Some(&(iw, ih)) = est_full.get(&wire.from_object)
+                    && let Some(i2a_spec) =
+                        snap.nodes_topo.iter().find(|n| n.id == wire.from_object)
+                    && let NodeParams::ImageToAscii(opts) = resolve_node_params(i2a_spec)
+                {
+                    let (gw, gh) = duckx_core::compute_ascii_image_dims(iw, ih, &opts);
+                    let (tw, th) = duckx_core::ascii_grid_image_dims(
+                        gw,
+                        gh,
+                        duckx_core::AsciiArtboard::DEFAULT_CELL_W,
+                        duckx_core::AsciiArtboard::DEFAULT_CELL_H,
+                        params.padding,
+                        spec.target_width,
+                    );
+                    est_full.insert(node.id, (tw, th));
+                    max_native_edge = max_native_edge.max(tw.max(th));
                 }
                 match &node.params {
                     NodeParams::ResizeImage { width, height, .. } => {
@@ -2037,6 +2548,7 @@ fn execute_snapshot_inner(
     }
 
     let mut sink_image: Option<Arc<DecodedImage>> = None;
+    let mut sink_ascii_opts: Option<duckx_core::AsciiImageOptions> = None;
 
     for node in &snap.nodes_topo {
         if cancel.load(Ordering::Relaxed) {
@@ -2068,6 +2580,21 @@ fn execute_snapshot_inner(
                 linear_images.insert(wire.to_socket, Arc::clone(lin));
             }
         }
+        if let Some(spec) = &node.tti_ascii_spec
+            && let Some(wire) = node
+                .value_wires
+                .iter()
+                .find(|w| w.to_socket == SocketKey::TEXT)
+        {
+            if let Some(err) = snap.load_errors.get(&wire.from_object) {
+                return Err(EvalFailure::at(node.id, err.clone()));
+            }
+            if let Some((_, ascii_fp)) = resolved_ascii.get(&wire.from_object) {
+                SocketKey::TEXT.hash(&mut input_fp_hasher);
+                ascii_fp.hash(&mut input_fp_hasher);
+                spec.target_width.hash(&mut input_fp_hasher);
+            }
+        }
         let input_fp = input_fp_hasher.finish();
         let effective_params = resolve_node_params(node);
         let params_fp = hash_params_for_node(&effective_params, node);
@@ -2093,6 +2620,31 @@ fn execute_snapshot_inner(
             .or_else(|| blank_native.map(|native| dims_ratio(blank_size, native)))
             .or_else(|| fill_native.map(|native| dims_ratio(color_size, native)))
             .unwrap_or(pixel_scale);
+        let effective_raster_full = node
+            .raster
+            .as_ref()
+            .map(|bake| (bake.full_width, bake.full_height))
+            .or_else(|| {
+                if let (NodeParams::TextToImage(params), Some(spec)) =
+                    (&effective_params, node.tti_ascii_spec.as_ref())
+                    && let Some(wire) = node
+                        .value_wires
+                        .iter()
+                        .find(|w| w.to_socket == SocketKey::TEXT)
+                    && let Some((ascii_out, _)) = resolved_ascii.get(&wire.from_object)
+                {
+                    Some(duckx_core::ascii_grid_image_dims(
+                        ascii_out.width.max(1),
+                        ascii_out.height.max(1),
+                        duckx_core::AsciiArtboard::DEFAULT_CELL_W,
+                        duckx_core::AsciiArtboard::DEFAULT_CELL_H,
+                        params.padding,
+                        spec.target_width,
+                    ))
+                } else {
+                    None
+                }
+            });
         let native = native_output_size(
             node,
             &effective_params,
@@ -2101,9 +2653,7 @@ fn execute_snapshot_inner(
             &full_sizes,
             blank_native,
             fill_native,
-            node.raster
-                .as_ref()
-                .map(|bake| (bake.full_width, bake.full_height)),
+            effective_raster_full,
         );
         let resize_to = matches!(effective_params, NodeParams::ResizeImage { .. })
             .then(|| scale_dims_uniform(native.0, native.1, graph_pixel_scale));
@@ -2146,6 +2696,57 @@ fn execute_snapshot_inner(
                 if let Some(lin) = linear_images.get(&SocketKey::IMAGE) {
                     resolved_linear.insert((node.id, SocketKey::IMAGE), Arc::clone(lin));
                 }
+                vec![(SocketKey::IMAGE, Arc::clone(img))]
+            }
+            NodeParams::ImageToAscii(opts) => {
+                let Some(img) = images.get(&SocketKey::IMAGE) else {
+                    return Err(EvalFailure::at(node.id, "No image connected"));
+                };
+                if node.id == snap.sink_id {
+                    sink_ascii_opts = Some(opts.clone());
+                } else {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    let expected = (img.width as usize)
+                        .checked_mul(img.height as usize)
+                        .and_then(|px| px.checked_mul(4))
+                        .ok_or_else(|| EvalFailure::at(node.id, "Image dimensions overflow"))?;
+                    if img.rgba.len() != expected {
+                        return Err(EvalFailure::at(node.id, "Invalid RGBA image buffer"));
+                    }
+                    let rgba_img =
+                        image::RgbaImage::from_raw(img.width, img.height, img.rgba.to_vec())
+                            .ok_or_else(|| {
+                                EvalFailure::at(node.id, "Failed to build RGBA image buffer")
+                            })?;
+                    let (w, h, cells) = duckx_core::rgba_image_to_ascii_grid(&rgba_img, opts);
+                    let mut ah = std::collections::hash_map::DefaultHasher::new();
+                    node.id.hash(&mut ah);
+                    input_fp.hash(&mut ah);
+                    params_fp.hash(&mut ah);
+                    w.hash(&mut ah);
+                    h.hash(&mut ah);
+                    let ascii_fp = ah.finish();
+                    resolved_ascii.insert(
+                        node.id,
+                        (
+                            Arc::new(AsciiEvalOutput {
+                                width: w,
+                                height: h,
+                                cells,
+                                resize_board: opts.resize_board,
+                            }),
+                            ascii_fp,
+                        ),
+                    );
+                }
+                vec![(SocketKey::IMAGE, Arc::clone(img))]
+            }
+            NodeParams::ImageToText(_) => {
+                let Some(img) = images.get(&SocketKey::IMAGE) else {
+                    return Err(EvalFailure::at(node.id, "No image connected"));
+                };
                 vec![(SocketKey::IMAGE, Arc::clone(img))]
             }
             p if photo_ops::is_photo_node(p) => {
@@ -2227,35 +2828,141 @@ fn execute_snapshot_inner(
                     vec![(SocketKey::IMAGE, arc)]
                 }
             }
-            NodeParams::Rasterize { .. } => {
+            NodeParams::Rasterize { .. } | NodeParams::TextToImage(_) => {
                 if let Some(err) = snap.load_errors.get(&node.id) {
                     return Err(EvalFailure::at(node.id, err.clone()));
                 }
-                let Some(bake) = node.raster.as_ref() else {
-                    return Err(EvalFailure::at(node.id, "No object connected"));
-                };
-                let (tw, th) =
-                    scale_dims_uniform(bake.full_width, bake.full_height, graph_pixel_scale);
-                let key = CacheKey::Node {
-                    node_id: node.id,
-                    input_fp,
-                    params_fp,
-                    socket: SocketKey::IMAGE,
-                    width: tw,
-                    height: th,
-                };
-                let cached = cache.lock().ok().and_then(|mut c| c.get(&key));
-                if let Some((hit, _)) = cached {
-                    vec![(SocketKey::IMAGE, hit)]
-                } else {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Ok(None);
+                if let Some(bake) = node.raster.as_ref() {
+                    let (tw, th) =
+                        scale_dims_uniform(bake.full_width, bake.full_height, graph_pixel_scale);
+                    let key = CacheKey::Node {
+                        node_id: node.id,
+                        input_fp,
+                        params_fp,
+                        socket: SocketKey::IMAGE,
+                        width: tw,
+                        height: th,
+                    };
+                    let cached = cache.lock().ok().and_then(|mut c| c.get(&key));
+                    if let Some((hit, _)) = cached {
+                        vec![(SocketKey::IMAGE, hit)]
+                    } else {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Ok(None);
+                        }
+                        let image = rasterize_items_exact(
+                            &bake.items,
+                            bake.world_bounds,
+                            tw,
+                            th,
+                            &bake.fonts,
+                        )?;
+                        let arc = Arc::new(image);
+                        remember(cache, key, &arc, input_fp, params_fp);
+                        vec![(SocketKey::IMAGE, arc)]
                     }
-                    let image =
-                        rasterize_items_exact(&bake.items, bake.world_bounds, tw, th, &bake.fonts)?;
-                    let arc = Arc::new(image);
-                    remember(cache, key, &arc, input_fp, params_fp);
-                    vec![(SocketKey::IMAGE, arc)]
+                } else if let (NodeParams::TextToImage(params), Some(spec)) =
+                    (&effective_params, node.tti_ascii_spec.as_ref())
+                {
+                    let Some(wire) = node
+                        .value_wires
+                        .iter()
+                        .find(|w| w.to_socket == SocketKey::TEXT)
+                    else {
+                        return Err(EvalFailure::at(
+                            node.id,
+                            "Connect an image to Image to ASCII",
+                        ));
+                    };
+                    let Some((ascii_out, _)) = resolved_ascii.get(&wire.from_object) else {
+                        return Err(EvalFailure::at(
+                            node.id,
+                            "Connect an image to Image to ASCII",
+                        ));
+                    };
+                    let gw = ascii_out.width.max(1);
+                    let gh = ascii_out.height.max(1);
+                    let cw = duckx_core::AsciiArtboard::DEFAULT_CELL_W;
+                    let ch = duckx_core::AsciiArtboard::DEFAULT_CELL_H;
+                    let font_size = duckx_core::AsciiArtboard::DEFAULT_FONT_SIZE;
+                    let pad = params.padding as f32;
+                    let lw = gw as f32 * cw + pad * 2.0;
+                    let lh = gh as f32 * ch + pad * 2.0;
+                    let (full_w, full_h) = duckx_core::ascii_grid_image_dims(
+                        gw,
+                        gh,
+                        cw,
+                        ch,
+                        params.padding,
+                        spec.target_width,
+                    );
+                    let (tw, th) = scale_dims_uniform(full_w, full_h, graph_pixel_scale);
+                    let key = CacheKey::Node {
+                        node_id: node.id,
+                        input_fp,
+                        params_fp,
+                        socket: SocketKey::IMAGE,
+                        width: tw,
+                        height: th,
+                    };
+                    let cached = cache.lock().ok().and_then(|mut c| c.get(&key));
+                    if let Some((hit, _)) = cached {
+                        vec![(SocketKey::IMAGE, hit)]
+                    } else {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Ok(None);
+                        }
+                        let color = Rgba::new(
+                            params.color[0],
+                            params.color[1],
+                            params.color[2],
+                            params.color[3],
+                        );
+                        let bg_color = Rgba::new(
+                            params.bg_color[0],
+                            params.bg_color[1],
+                            params.bg_color[2],
+                            params.bg_color[3],
+                        );
+                        let item = RasterItem {
+                            transform: Transform2D::IDENTITY,
+                            kind: crate::rasterize::RasterItemKind::AsciiGrid {
+                                cells: Arc::new(ascii_out.cells.clone()),
+                                grid_width: gw,
+                                grid_height: gh,
+                                cell_width: cw,
+                                cell_height: ch,
+                                font_size,
+                                color,
+                                bg_color,
+                                padding: pad,
+                                corner_radius: params.corner_radius as f32,
+                            },
+                        };
+                        let world_bounds = Aabb {
+                            min: duckx_core::Vec2::new(0.0, 0.0),
+                            max: duckx_core::Vec2::new(lw, lh),
+                        };
+                        let image = rasterize_items_exact(
+                            &[item],
+                            world_bounds,
+                            tw,
+                            th,
+                            &spec.fonts,
+                        )?;
+                        let arc = Arc::new(image);
+                        remember(cache, key, &arc, input_fp, params_fp);
+                        vec![(SocketKey::IMAGE, arc)]
+                    }
+                } else {
+                    return Err(EvalFailure::at(
+                        node.id,
+                        if matches!(effective_params, NodeParams::TextToImage(_)) {
+                            "Text render bake unavailable"
+                        } else {
+                            "No object connected"
+                        },
+                    ));
                 }
             }
             NodeParams::Custom(custom) => {
@@ -2554,68 +3261,103 @@ fn execute_snapshot_inner(
         .copied()
         .unwrap_or((final_image.width, final_image.height));
 
-    let bgra = if lane == NodeJobLane::Preview {
-        let Some(swizzled) = crate::alpha::rgba_to_gpu_bgra_cancellable(
-            final_image.width,
-            final_image.height,
-            &final_image.rgba,
-            cancel,
-        ) else {
-            return Ok(None);
+    let (bgra, encoded_asset, preview_cache, saved_path, ascii_output) =
+        if let Some(ascii_opts) = sink_ascii_opts {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let expected = (final_image.width as usize)
+                .checked_mul(final_image.height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| EvalFailure::at(snap.sink_id, "Image dimensions overflow"))?;
+            if final_image.rgba.len() != expected {
+                return Err(EvalFailure::at(snap.sink_id, "Invalid RGBA image buffer"));
+            }
+            let rgba_img = image::RgbaImage::from_raw(
+                final_image.width,
+                final_image.height,
+                final_image.rgba.to_vec(),
+            )
+            .ok_or_else(|| EvalFailure::at(snap.sink_id, "Failed to build RGBA image buffer"))?;
+            let (w, h, cells) = duckx_core::rgba_image_to_ascii_grid(&rgba_img, &ascii_opts);
+            (
+                None,
+                None,
+                None,
+                None,
+                Some(AsciiEvalOutput {
+                    width: w,
+                    height: h,
+                    cells,
+                    resize_board: ascii_opts.resize_board,
+                }),
+            )
+        } else {
+            let bgra = if lane == NodeJobLane::Preview {
+                let Some(swizzled) = crate::alpha::rgba_to_gpu_bgra_cancellable(
+                    final_image.width,
+                    final_image.height,
+                    &final_image.rgba,
+                    cancel,
+                ) else {
+                    return Ok(None);
+                };
+                Some(swizzled)
+            } else {
+                None
+            };
+
+            let encoded_asset = if lane == NodeJobLane::Preview && snap.encode_asset {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let encoded = encode_decoded_asset(&final_image)?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                Some(encoded)
+            } else {
+                None
+            };
+
+            let preview_cache = if lane == NodeJobLane::Preview && snap.encode_preview_cache {
+                let Some(encoded) = encode_preview_cache_cancellable(&final_image, cancel)? else {
+                    return Ok(None);
+                };
+                Some(encoded)
+            } else {
+                None
+            };
+
+            let saved_path = if let Some(path) = &snap.save_path {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                if let Some((tx, job_id)) = progress {
+                    let _ = tx.send(NodeEvalEvent::Progress {
+                        sink_id: snap.sink_id,
+                        job_id,
+                        lane,
+                        progress: 0.95,
+                        stage: "Saving file".to_string(),
+                    });
+                }
+                if !save_image_atomic_no_mkdir(
+                    &final_image,
+                    path,
+                    snap.save_format,
+                    &ImageEncodeOptions::default(),
+                    cancel,
+                )? {
+                    return Ok(None);
+                }
+                Some(path.clone())
+            } else {
+                None
+            };
+
+            (bgra, encoded_asset, preview_cache, saved_path, None)
         };
-        Some(swizzled)
-    } else {
-        None
-    };
-
-    let encoded_asset = if lane == NodeJobLane::Preview && snap.encode_asset {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        let encoded = encode_decoded_asset(&final_image)?;
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        Some(encoded)
-    } else {
-        None
-    };
-
-    let preview_cache = if lane == NodeJobLane::Preview && snap.encode_preview_cache {
-        let Some(encoded) = encode_preview_cache_cancellable(&final_image, cancel)? else {
-            return Ok(None);
-        };
-        Some(encoded)
-    } else {
-        None
-    };
-
-    let saved_path = if let Some(path) = &snap.save_path {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        if let Some((tx, job_id)) = progress {
-            let _ = tx.send(NodeEvalEvent::Progress {
-                sink_id: snap.sink_id,
-                job_id,
-                lane,
-                progress: 0.95,
-                stage: "Saving file".to_string(),
-            });
-        }
-        if !save_image_atomic_no_mkdir(
-            &final_image,
-            path,
-            snap.save_format,
-            &ImageEncodeOptions::default(),
-            cancel,
-        )? {
-            return Ok(None);
-        }
-        Some(path.clone())
-    } else {
-        None
-    };
 
     Ok(Some((
         final_image,
@@ -2624,6 +3366,7 @@ fn execute_snapshot_inner(
         encoded_asset,
         preview_cache,
         saved_path,
+        ascii_output,
         node_telemetry,
     )))
 }
@@ -2706,6 +3449,23 @@ fn resolve_node_params(node: &EvalNodeSpec) -> NodeParams {
             take(lightness, SocketKey::LIGHTNESS);
         }
         NodeParams::Threshold { threshold } => take(threshold, SocketKey::THRESHOLD),
+        NodeParams::ImageToAscii(opts) => {
+            if let Some(&v) = node.scalar_inputs.get(&SocketKey::WIDTH) {
+                opts.width = v
+                    .round()
+                    .clamp(4.0, duckx_core::AsciiArtboard::MAX_GRID_DIM as f32)
+                    as usize;
+            }
+            if let Some(&v) = node.scalar_inputs.get(&SocketKey::BRIGHTNESS) {
+                opts.brightness = v.clamp(-1.0, 1.0);
+            }
+            if let Some(&v) = node.scalar_inputs.get(&SocketKey::CONTRAST) {
+                opts.contrast = v.clamp(-1.0, 1.0);
+            }
+            if let Some(&v) = node.scalar_inputs.get(&SocketKey::THRESHOLD) {
+                opts.threshold = v.clamp(0.0, 1.0);
+            }
+        }
         NodeParams::ChromaKey {
             similarity,
             smoothness,
@@ -2939,10 +3699,36 @@ fn static_node_native_size(
             .find(|w| w.to_socket == SocketKey::IMAGE)
             .and_then(|w| static_node_native_size(w.from_object, snap, full_sizes, visited))
             .or(Some((noise.width, noise.height))),
-        NodeParams::Rasterize { .. } => spec
+        NodeParams::Rasterize { .. } | NodeParams::TextToImage(_) => spec
             .raster
             .as_ref()
-            .map(|b| (b.full_width, b.full_height)),
+            .map(|b| (b.full_width, b.full_height))
+            .or_else(|| {
+                if let (NodeParams::TextToImage(params), Some(tti_spec)) =
+                    (&spec.params, spec.tti_ascii_spec.as_ref())
+                    && let Some(wire) = spec
+                        .value_wires
+                        .iter()
+                        .find(|w| w.to_socket == SocketKey::TEXT)
+                    && let Some((iw, ih)) =
+                        static_node_native_size(wire.from_object, snap, full_sizes, visited)
+                    && let Some(i2a_spec) =
+                        snap.nodes_topo.iter().find(|n| n.id == wire.from_object)
+                    && let NodeParams::ImageToAscii(opts) = resolve_node_params(i2a_spec)
+                {
+                    let (gw, gh) = duckx_core::compute_ascii_image_dims(iw, ih, &opts);
+                    Some(duckx_core::ascii_grid_image_dims(
+                        gw,
+                        gh,
+                        duckx_core::AsciiArtboard::DEFAULT_CELL_W,
+                        duckx_core::AsciiArtboard::DEFAULT_CELL_H,
+                        params.padding,
+                        tti_spec.target_width,
+                    ))
+                } else {
+                    None
+                }
+            }),
         NodeParams::BlendingEffect { .. } | NodeParams::Mix { .. } => spec
             .image_wires
             .iter()
@@ -3040,7 +3826,9 @@ fn native_output_size(
             .or(fill_native)
             .unwrap_or((COLOR_DEFAULT_SIZE, COLOR_DEFAULT_SIZE)),
         NodeParams::Blank { .. } => blank_native.unwrap_or((1, 1)),
-        NodeParams::Rasterize { .. } => raster_full.unwrap_or((1, 1)),
+        NodeParams::Rasterize { .. } | NodeParams::TextToImage(_) => {
+            raster_full.unwrap_or((1, 1))
+        }
         NodeParams::ResizeImage { .. } => {
             resize_full_target(node, wires, images, full_sizes, params).unwrap_or((1, 1))
         }
@@ -3222,7 +4010,10 @@ fn decode_encoded(bytes: &[u8], cancel: &AtomicBool) -> Result<Option<Arc<Decode
 fn hash_params_for_node(params: &NodeParams, node: &EvalNodeSpec) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     params.eval_hash(&mut h);
-    if let NodeParams::Rasterize { .. } = params {
+    if matches!(
+        params,
+        NodeParams::Rasterize { .. } | NodeParams::TextToImage(_)
+    ) {
         if let Some(bake) = &node.raster {
             bake.source_id.hash(&mut h);
             bake.source_stamp.hash(&mut h);
@@ -6648,5 +7439,447 @@ mod tests {
             });
         assert_eq!(text, Some("path=true,obj=true,num=7"));
         assert_eq!(num, Some(14.0));
+    }
+
+    #[test]
+    fn eval_ascii_snapshot_blocking_converts_color_and_wired_width() {
+        let mut doc = Document::new();
+        let color = doc
+            .add_node(
+                "Black",
+                NodePayload::from_params(
+                    NodeParams::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                        is_gradient: false,
+                        gradient: Default::default(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let width_val = doc
+            .add_node(
+                "Cols",
+                NodePayload::from_params(NodeParams::Value { value: 12.0 }, false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let ascii_node = doc
+            .add_node(
+                "ToAscii",
+                NodePayload::new(NodeKind::ImageToAscii),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc.connect(color, SocketKey::IMAGE, ascii_node, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(width_val, SocketKey::VALUE, ascii_node, SocketKey::WIDTH)
+            .unwrap();
+
+        let snap = NodeEvalSnapshot::capture(
+            &doc,
+            ascii_node,
+            EvalResolution::Full,
+            None,
+            |_| None,
+        )
+        .expect("capture ascii sink");
+        let out = eval_ascii_snapshot_blocking(&snap, None).expect("eval ascii");
+        assert_eq!(out.width, 12);
+        assert!(out.height >= 3);
+        let text = out.to_plain_text();
+        assert!(!text.is_empty());
+        assert!(text.chars().any(|c| c == '@'));
+    }
+
+    #[test]
+    fn text_to_image_and_ocr_snapshot_pull_upstream_graph() {
+        use duckx_core::{NodePayload, TextToImageParams};
+
+        let mut doc = Document::new();
+        let src_text = doc
+            .add_node(
+                "Src",
+                NodePayload::from_params(
+                    NodeParams::Text {
+                        value: "DUCKX".to_string(),
+                    },
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let tti = doc
+            .add_node(
+                "TTI",
+                NodePayload::from_params(
+                    NodeParams::TextToImage(TextToImageParams {
+                        text: String::new(),
+                        width: 240,
+                        height: 0,
+                        font_size: 36.0,
+                        bg_color: [1.0, 1.0, 1.0, 1.0],
+                        color: [0.0, 0.0, 0.0, 1.0],
+                        padding: 12,
+                        ..Default::default()
+                    }),
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let ocr = doc
+            .add_node(
+                "OCR",
+                NodePayload::new(NodeKind::ImageToText),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+
+        doc.connect(src_text, SocketKey::TEXT, tti, SocketKey::TEXT)
+            .unwrap();
+        doc.connect(tti, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(tti, SocketKey::IMAGE, ocr, SocketKey::IMAGE)
+            .unwrap();
+
+        let snap = NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None)
+            .expect("capture text_to_image sink");
+        let rendered = eval_snapshot_blocking(&snap, None).expect("eval text_to_image");
+        assert_eq!(rendered.width, 240);
+        assert!(rendered.height >= 36);
+        assert!(rendered.rgba.chunks_exact(4).any(|px| px[3] > 0 && px[0] < 128));
+
+        let ocr_snap = NodeEvalSnapshot::capture_for_ocr_with_fonts(&doc, ocr, |_| None, &[])
+            .expect("capture ocr snapshot");
+        let ocr_img = eval_snapshot_blocking(&ocr_snap, None).expect("eval ocr snapshot");
+        assert_eq!((ocr_img.width, ocr_img.height), (rendered.width, rendered.height));
+    }
+
+    #[test]
+    fn text_to_image_ascii_artboard_renders_exact_aspect_via_artboard_or_text_wire() {
+        use duckx_core::{AsciiArtboard, NodePayload, TextToImageParams};
+
+        let mut board = AsciiArtboard::new();
+        board.resize_grid(60, 20);
+        for y in 0..20 {
+            for x in 0..60 {
+                let ch = if (x + y) % 2 == 0 { '#' } else { '.' };
+                Arc::make_mut(&mut board.cells)[y * 60 + x] = ch;
+            }
+        }
+
+        for wire_socket in [SocketKey::ARTBOARD, SocketKey::TEXT] {
+            let mut doc = Document::new();
+            let art_id = doc
+                .add_ascii_artboard("Art", board.clone(), Transform2D::IDENTITY, None)
+                .unwrap();
+            let tti = doc
+                .add_node(
+                    "TTI",
+                    NodePayload::from_params(
+                        NodeParams::TextToImage(TextToImageParams {
+                            width: 512,
+                            font_size: 48.0,
+                            bg_color: [1.0, 1.0, 1.0, 1.0],
+                            color: [0.0, 0.0, 0.0, 1.0],
+                            padding: 8,
+                            ..Default::default()
+                        }),
+                        false,
+                    ),
+                    Transform2D::IDENTITY,
+                    None,
+                )
+                .unwrap();
+            let out = doc
+                .add_node(
+                    "Out",
+                    NodePayload::new(NodeKind::ImageOutput),
+                    Transform2D::IDENTITY,
+                    None,
+                )
+                .unwrap();
+
+            let from_sock = if wire_socket == SocketKey::ARTBOARD {
+                SocketKey::OBJECT
+            } else {
+                SocketKey::TEXT
+            };
+            doc.connect(art_id, from_sock, tti, wire_socket).unwrap();
+            doc.connect(tti, SocketKey::IMAGE, out, SocketKey::IMAGE)
+                .unwrap();
+
+            let snap = NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None)
+                .expect("capture ascii artboard -> text_to_image");
+            let img = eval_snapshot_blocking(&snap, None).expect("eval ascii artboard image");
+            assert!(
+                img.width > img.height,
+                "expected landscape artboard aspect, got {}x{}",
+                img.width,
+                img.height
+            );
+            assert!(img.rgba.chunks_exact(4).any(|px| px[3] > 0 && px[0] < 128));
+        }
+    }
+
+    #[test]
+    fn text_to_image_direct_from_image_to_ascii_renders_ascii_pixels() {
+        use duckx_core::{AsciiArtboard, AsciiImageOptions, NodePayload, TextToImageParams};
+
+        let (src_w, src_h) = (64u32, 96u32);
+        let mut rgba = vec![255u8; (src_w * src_h * 4) as usize];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                if ((x / 8) + (y / 8)) % 2 == 0 {
+                    let i = ((y * src_w + x) * 4) as usize;
+                    rgba[i] = 16;
+                    rgba[i + 1] = 16;
+                    rgba[i + 2] = 16;
+                    rgba[i + 3] = 255;
+                }
+            }
+        }
+        let img = RgbaImage::from_raw(src_w, src_h, rgba).unwrap();
+        let mut png_bytes = Vec::new();
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+
+        let mut doc = Document::new();
+        let src = doc
+            .add_image(
+                "pattern.png",
+                src_w as f32,
+                src_h as f32,
+                &png_bytes,
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let opts = AsciiImageOptions {
+            width: 24,
+            ..Default::default()
+        };
+        let i2a = doc
+            .add_node(
+                "Image to ASCII",
+                NodePayload::from_params(NodeParams::ImageToAscii(opts.clone()), false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let tti_params = TextToImageParams {
+            width: 0,
+            font_size: 48.0,
+            bg_color: [1.0, 1.0, 1.0, 1.0],
+            color: [0.0, 0.0, 0.0, 1.0],
+            padding: 8,
+            ..Default::default()
+        };
+        let tti = doc
+            .add_node(
+                "TTI",
+                NodePayload::from_params(NodeParams::TextToImage(tti_params.clone()), false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out = doc
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+
+        doc.connect(src, SocketKey::IMAGE, i2a, SocketKey::IMAGE)
+            .unwrap();
+        doc.connect(i2a, SocketKey::TEXT, tti, SocketKey::TEXT)
+            .unwrap();
+        doc.connect(tti, SocketKey::IMAGE, out, SocketKey::IMAGE)
+            .unwrap();
+
+        let (gw, gh) = duckx_core::compute_ascii_image_dims(src_w, src_h, &opts);
+        let expected_dims = duckx_core::ascii_grid_image_dims(
+            gw,
+            gh,
+            AsciiArtboard::DEFAULT_CELL_W,
+            AsciiArtboard::DEFAULT_CELL_H,
+            tti_params.padding,
+            None,
+        );
+
+        let snap_full =
+            NodeEvalSnapshot::capture(&doc, out, EvalResolution::Full, None, |_| None)
+                .expect("capture full snapshot");
+        let full_img = eval_snapshot_blocking(&snap_full, None).expect("eval full snapshot");
+        assert_eq!((full_img.width, full_img.height), expected_dims);
+        assert_ne!((full_img.width, full_img.height), (512, 92));
+        assert!(full_img.rgba.chunks_exact(4).any(|px| px[3] > 0 && px[0] < 128));
+
+        let snap_preview = NodeEvalSnapshot::capture(
+            &doc,
+            out,
+            EvalResolution::Preview(PreviewResolution::LongEdge(512)),
+            None,
+            |_| None,
+        )
+        .expect("capture preview snapshot");
+        let preview_img =
+            eval_snapshot_blocking(&snap_preview, None).expect("eval preview snapshot");
+        assert!(preview_img.width <= 512 && preview_img.height <= 512);
+        assert!(preview_img
+            .rgba
+            .chunks_exact(4)
+            .any(|px| px[3] > 0 && px[0] < 128));
+
+        // Verify cache invalidation when ImageToAscii parameters change.
+        let cache = Arc::new(Mutex::new(NodeImageCache::default()));
+        let cancel = AtomicBool::new(false);
+        let first =
+            execute_snapshot_inner(&snap_full, NodeJobLane::Preview, &cancel, &cache, None, None)
+                .unwrap()
+                .unwrap();
+        let inverted_opts = AsciiImageOptions {
+            invert: true,
+            ..opts.clone()
+        };
+        let mut doc_inv = Document::new();
+        let src_inv = doc_inv
+            .add_image(
+                "pattern.png",
+                src_w as f32,
+                src_h as f32,
+                &png_bytes,
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let i2a_inv = doc_inv
+            .add_node(
+                "Image to ASCII",
+                NodePayload::from_params(NodeParams::ImageToAscii(inverted_opts), false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let tti_inv = doc_inv
+            .add_node(
+                "TTI",
+                NodePayload::from_params(NodeParams::TextToImage(tti_params), false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out_inv = doc_inv
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc_inv
+            .connect(src_inv, SocketKey::IMAGE, i2a_inv, SocketKey::IMAGE)
+            .unwrap();
+        doc_inv
+            .connect(i2a_inv, SocketKey::TEXT, tti_inv, SocketKey::TEXT)
+            .unwrap();
+        doc_inv
+            .connect(tti_inv, SocketKey::IMAGE, out_inv, SocketKey::IMAGE)
+            .unwrap();
+        let snap_inv =
+            NodeEvalSnapshot::capture(&doc_inv, out_inv, EvalResolution::Full, None, |_| None)
+                .expect("capture inverted snapshot");
+        let second =
+            execute_snapshot_inner(&snap_inv, NodeJobLane::Preview, &cancel, &cache, None, None)
+                .unwrap()
+                .unwrap();
+        assert_ne!(
+            first.0.rgba.as_ref(),
+            second.0.rgba.as_ref(),
+            "inverting ImageToAscii should invalidate TextToImage cache"
+        );
+
+        // Verify explicit Width (e.g. 2048 px) renders crisp high-res output even with small Cols.
+        let mut doc_hi = Document::new();
+        let src_hi = doc_hi
+            .add_image(
+                "pattern.png",
+                src_w as f32,
+                src_h as f32,
+                &png_bytes,
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let i2a_hi = doc_hi
+            .add_node(
+                "Image to ASCII",
+                NodePayload::from_params(NodeParams::ImageToAscii(opts), false),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let tti_hi = doc_hi
+            .add_node(
+                "TTI",
+                NodePayload::from_params(
+                    NodeParams::TextToImage(TextToImageParams {
+                        width: 2048,
+                        bg_color: [1.0, 1.0, 1.0, 1.0],
+                        color: [0.0, 0.0, 0.0, 1.0],
+                        padding: 8,
+                        ..Default::default()
+                    }),
+                    false,
+                ),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        let out_hi = doc_hi
+            .add_node(
+                "Out",
+                NodePayload::new(NodeKind::ImageOutput),
+                Transform2D::IDENTITY,
+                None,
+            )
+            .unwrap();
+        doc_hi
+            .connect(src_hi, SocketKey::IMAGE, i2a_hi, SocketKey::IMAGE)
+            .unwrap();
+        doc_hi
+            .connect(i2a_hi, SocketKey::TEXT, tti_hi, SocketKey::TEXT)
+            .unwrap();
+        doc_hi
+            .connect(tti_hi, SocketKey::IMAGE, out_hi, SocketKey::IMAGE)
+            .unwrap();
+        let snap_hi =
+            NodeEvalSnapshot::capture(&doc_hi, out_hi, EvalResolution::Full, None, |_| None)
+                .expect("capture high-res snapshot");
+        let hi_img = eval_snapshot_blocking(&snap_hi, None).expect("eval high-res snapshot");
+        assert_eq!(hi_img.width, 2048);
+        assert!(hi_img.rgba.chunks_exact(4).any(|px| px[3] > 0 && px[0] < 128));
     }
 }

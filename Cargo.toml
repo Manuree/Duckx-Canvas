@@ -45,6 +45,7 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
+regex = "1"
 bs58 = "0.5"
 crc32fast = "1"
 lyon_tessellation = "1"

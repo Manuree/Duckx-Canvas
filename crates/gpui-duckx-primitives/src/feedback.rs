@@ -410,6 +410,19 @@ impl RenderOnce for Snackbar {
     }
 }
 
+/// Visible `(left, width)` fractions of the sliding indeterminate bar for `phase` (`0.0..1.0`).
+///
+/// The bar is geometrically intersected with the track instead of relying on
+/// `overflow_hidden`, because GPUI content masks are rectangular and would drop the
+/// track's corner radius where the bar is cut off.
+fn indeterminate_segment(phase: f32) -> (f32, f32) {
+    const BAR: f32 = 0.35;
+    let left = -BAR + phase * (1.0 + BAR);
+    let start = left.max(0.0);
+    let end = (left + BAR).min(1.0);
+    (start, (end - start).max(0.0))
+}
+
 /// Progress bar using `frame.radius_min` (`2px`, DESIGN.md §3.3).
 #[derive(IntoElement)]
 pub struct ProgressBar {
@@ -579,19 +592,20 @@ impl RenderOnce for ProgressBar {
                 .h(px(sizes.slider_rail))
                 .rounded(radius)
                 .bg(to_hsla(theme.scrollbar.track))
-                .overflow_hidden()
                 .child(
                     div()
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .w(gpui::relative(0.35))
                         .rounded(radius)
                         .bg(to_hsla(fill_color))
                         .with_animation(
                             anim_id,
                             synced_loop_animation(Duration::from_millis(1400)),
-                            |el, phase| el.left(gpui::relative(-0.35 + phase * 1.35)),
+                            |el, phase| {
+                                let (start, len) = indeterminate_segment(phase);
+                                el.left(gpui::relative(start)).w(gpui::relative(len))
+                            },
                         ),
                 )
         } else if let Some(phase) = self.indeterminate_phase {
@@ -606,17 +620,17 @@ impl RenderOnce for ProgressBar {
                 .h(px(sizes.slider_rail))
                 .rounded(radius)
                 .bg(to_hsla(theme.scrollbar.track))
-                .overflow_hidden()
-                .child(
+                .child({
+                    let (start, len) = indeterminate_segment(phase);
                     div()
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .left(gpui::relative(-0.35 + phase * 1.35))
-                        .w(gpui::relative(0.35))
+                        .left(gpui::relative(start))
+                        .w(gpui::relative(len))
                         .rounded(radius)
-                        .bg(to_hsla(fill_color)),
-                )
+                        .bg(to_hsla(fill_color))
+                })
         } else if let Some(id) = self.id {
             let fill_id: SharedString = format!("{id}-fill").into();
             div()

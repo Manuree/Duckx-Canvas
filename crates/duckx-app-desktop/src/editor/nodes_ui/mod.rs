@@ -52,6 +52,7 @@ use crate::project::object_key;
 
 mod bar;
 mod card;
+mod card_ai;
 mod card_bool;
 mod card_color_ramp;
 mod card_math;
@@ -61,6 +62,7 @@ mod card_photo_color;
 mod card_photo_effects;
 mod card_photo_tone;
 mod card_reroute;
+mod card_text;
 mod model_info;
 mod card_tile;
 mod pin;
@@ -79,6 +81,8 @@ pub(super) struct NodeCardParamCtx<'a> {
     pub card_width: f32,
     /// Preview height for a pinned image card. `None` on canvas cards.
     pub pin_preview: Option<f32>,
+    pub prompt_focused: bool,
+    pub prompt_focus_handle: Option<gpui::FocusHandle>,
     pub theme: &'a Theme,
     pub density: Density,
 }

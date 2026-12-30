@@ -45,7 +45,9 @@ pub use canvas::{
     CanvasPointer, CanvasShape, CanvasStage, CanvasStroke, CanvasStrokeAlign, CanvasStrokeCap,
     CanvasStrokeJoin, CanvasTextAlign, CanvasTextSpan, PointerButton, hit_test_shapes,
 };
-pub use canvas_ascii::{AsciiArtboardLayout, AsciiHitZone, CanvasAsciiArtboard};
+pub use canvas_ascii::{
+    AsciiArtboardLayout, AsciiHitZone, AsciiLayerHandle, CanvasAsciiArtboard,
+};
 pub use canvas_comic::{CanvasComicGrid, CanvasComicPanel, CanvasComicPanelImage};
 pub use canvas_copy_files::{
     COPY_FILES_COLLAPSED_ZOOM_THRESHOLD, COPY_FILES_OPEN_MODAL_ICON,

@@ -53,14 +53,24 @@ fn effective_text_input(
     socket: SocketKey,
     fallback: &str,
 ) -> String {
+    let flatten = |s: &str| {
+        let flat = s.replace("\r\n", " ↵ ").replace(['\n', '\r'], " ↵ ");
+        if flat.chars().count() > 120 {
+            let mut out: String = flat.chars().take(120).collect();
+            out.push('…');
+            out
+        } else {
+            flat
+        }
+    };
     if let Some((from_object, from_socket)) = doc.effective_input(obj_id, socket) {
         if let Some(Payload::Text(text)) = doc.object_payload(from_object)
             && from_socket == SocketKey::TEXT
         {
-            return text.content.to_string();
+            return flatten(text.content.as_ref());
         }
         if let Some(val) = doc.eval_lightweight_output(from_object, from_socket) {
-            return val.format_compact();
+            return flatten(&val.format_compact());
         }
     }
     fallback.to_string()

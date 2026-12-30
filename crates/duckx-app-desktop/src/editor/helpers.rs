@@ -438,7 +438,6 @@ pub(super) fn has_pending_gesture(
                 | Some(Drag::ScheduledScrollbar(_))
                 | Some(Drag::CopyFilesScroll(_))
                 | Some(Drag::AsciiEdit(_))
-                | Some(Drag::AsciiPan { .. })
                 | Some(Drag::ComicKnife(_))
                 | Some(Drag::ComicSeam(_))
                 | Some(Drag::ComicContent(_))
@@ -473,7 +472,6 @@ pub(super) fn cancel_pending_draft(
             | Some(Drag::ScheduledScrollbar(_))
             | Some(Drag::CopyFilesScroll(_))
             | Some(Drag::AsciiEdit(_))
-            | Some(Drag::AsciiPan { .. })
             | Some(Drag::ComicKnife(_))
             | Some(Drag::WireSocket(_))
     ) {

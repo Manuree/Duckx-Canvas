@@ -1,9 +1,12 @@
 //! Desktop editor view. It owns a [`Session`] and renders only [`CanvasWorkspace`].
 
+mod ai_nodes;
 mod ai_providers;
 mod align;
 mod animated_image;
 mod ascii;
+mod ascii_modals;
+pub(crate) use ascii_modals::build_ascii_fill_picker_content;
 mod bento_clipboard;
 mod camera_motion;
 mod crop;
@@ -33,6 +36,7 @@ mod models_plugins;
 mod node_group_ui;
 mod nodes;
 mod nodes_ui;
+mod ocr_nodes;
 mod runtime_setup;
 mod nudge;
 mod output_place;
@@ -42,6 +46,8 @@ mod path_transform;
 mod package_recovery;
 mod pip;
 mod place_search;
+mod prompt_palette;
+mod prompt_palette_files;
 mod plugin_hooks;
 mod plugin_io;
 mod plugin_objects;
@@ -75,8 +81,10 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 use duckx_core::{
-    ALL_TIME_GRANULARITIES, Aabb, AddObject, AddObjectsBatch, ApplyPayloads, ApplyTransforms,
-    AsciiArtboard, AsciiBoxStyle, AssetId, BentoItem, BentoPattern, BlankBackground, Bookmark,
+    ALL_ASCII_UI_STAMPS, ALL_TIME_GRANULARITIES, Aabb, AddObject, AddObjectsBatch, ApplyPayloads,
+    ApplyTransforms, AsciiArtboard, AsciiBannerFont, AsciiBoxStyle, AsciiCharsetKind, AsciiDither,
+    AsciiExportFormat, AsciiFill, AsciiImageOptions, AsciiLayer, AsciiLayerKind, AsciiStroke,
+    AsciiTextAlign, AssetId, BentoItem, BentoPattern, BlankBackground, Bookmark,
     Cardinal, CodeBlock, ColorPalette, ComicGrid, CommittedEdit, CopyFiles, CopyFilesNodeStatus,
     DeleteObjectIds, DeleteObjects, Draw, DrawStroke, DuplicateNodesWithWires, DuplicateObjects,
     EditorMode, FLOW_HIT_TOLERANCE, Frame as CanvasFrame, GroupNodes, GroupObjects, HandleKeys,
@@ -92,14 +100,14 @@ use duckx_core::{
     UngroupObjects, Vec2, VectorPath, apply_preset_to_payload, apply_style_from_payload,
     bento_transform_for_box, capture_preset_from_payload, clip_mask_id,
     compute_bento_layout_with, copy_style_from,
-    default_code_filename, default_markdown_filename, draw_filled_rect,
+    apply_ascii_grid_to_board, default_code_filename, default_markdown_filename,
     draw_ink::{
         INK_DECIMATE_MIN_DIST_CANVAS, dist_sq_segment_point, finalize_ink_stroke, point_dist_sq,
     },
-    draw_line_styled, draw_rect, draw_table_template, draw_tree_template, erase, erase_stroke,
-    expand_frame_members, flood_fill, frames_fully_containing, is_clip_group, is_group,
-    is_node_group, objects_sharing_style, pen_stamp, pen_stroke, pick, primary_style_fill,
-    resolve_in_scope, snap_to_nearest_boundary, style_signature,
+    expand_frame_members, find_ascii_ui_stamp, frames_fully_containing, is_clip_group, is_group,
+    is_node_group, objects_sharing_style, primary_style_fill, render_ascii_banner,
+    resolve_in_scope, snap_to_nearest_boundary, stamp_ascii_ui,
+    style_signature,
 };
 use gpui::{
     AnyElement, AppContext, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
@@ -108,7 +116,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, canvas, deferred, div, point, px, size,
 };
 use gpui_duckx::{
-    ActiveColorDrop, AsciiHitZone, AssetsPanel, AssetsTab, BookmarkEntry, Button, CanvasGesture,
+    ActiveColorDrop, AsciiHitZone, AsciiLayerHandle, AssetsPanel, AssetsTab, BookmarkEntry, Button, CanvasGesture,
     CanvasHandle,
     CanvasLabel, CanvasLine, CanvasLineEndpoint, CanvasOutline, CanvasPointer, CanvasShape,
     CanvasStroke, CanvasTextAlign, CanvasWorkspace, Color, ColorPicker, ContextMenu,
@@ -208,10 +216,6 @@ pub(crate) enum Drag {
     CopyFilesScroll(CopyFilesScrollDrag),
     /// Active tool drag inside an Ascii Artboard in [`EditorMode::EditAscii`].
     AsciiEdit(AsciiEditDrag),
-    /// Viewport pan while using [`AsciiEditTool::Pan`] inside [`EditorMode::EditAscii`].
-    AsciiPan {
-        last_screen: Vec2,
-    },
     /// Dragging a knife cut across a Comic Grid panel.
     ComicKnife(ComicKnifeDrag),
     /// Dragging a Comic Grid seam body or endpoint.
@@ -231,50 +235,38 @@ pub(crate) enum Drag {
 /// Interactive tool active inside [`EditorMode::EditAscii`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum AsciiEditTool {
-    Select,
     #[default]
-    Pen,
-    Eraser,
-    Eyedropper,
-    Line,
+    Select,
     Rect,
-    FillRect,
-    Bucket,
+    Ellipse,
+    Diamond,
+    Line,
+    Arrow,
     Text,
     Table,
-    Tree,
-    Pan,
 }
 
 enum AsciiEditDragKind {
-    Pen {
-        last_cell: (usize, usize),
-    },
-    Eraser {
-        last_cell: (usize, usize),
-    },
-    Line {
+    CreateLayer {
+        template: AsciiLayer,
+        tool: AsciiEditTool,
         start: (usize, usize),
+        dragged: bool,
     },
-    Rect {
-        start: (usize, usize),
+    MoveLayers {
+        layer_ids: Vec<u32>,
+        start_cell: (usize, usize),
     },
-    FillRect {
-        start: (usize, usize),
+    MarqueeSelect {
+        start_cell: (usize, usize),
+        current_cell: (usize, usize),
+        extend: bool,
+        previous: Vec<u32>,
     },
-    Table {
-        start: (usize, usize),
-    },
-    Tree {
-        start: (usize, usize),
-    },
-    Marquee {
-        start: (usize, usize),
-    },
-    MoveSelection {
-        src_min: (usize, usize),
-        src_max: (usize, usize),
-        grab_offset: (isize, isize),
+    ResizeLayer {
+        layer_id: u32,
+        handle: AsciiLayerHandle,
+        orig_bounds: (i32, i32, usize, usize),
     },
 }
 
@@ -1151,54 +1143,213 @@ impl ScheduledUiState {
     }
 }
 
+/// Active tab in the floating ASCII Stamps & Banner modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AsciiStampsTab {
+    #[default]
+    Stamps,
+    Banner,
+}
+
+/// Target of the Image-to-ASCII Converter modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AsciiImageTarget {
+    ExistingBoard(ObjectId),
+    NewFromImageObject(ObjectId),
+}
+
+/// Cached state for the Image-to-ASCII Converter modal.
+pub(crate) struct AsciiImageModalState {
+    pub(crate) target: AsciiImageTarget,
+    pub(crate) source_label: String,
+    pub(crate) decoded: Option<std::sync::Arc<image::RgbaImage>>,
+    pub(crate) resized_cache: Option<(u32, u32, image::RgbaImage)>,
+    pub(crate) options: AsciiImageOptions,
+    pub(crate) preview_grid: Option<(usize, usize, std::sync::Arc<Vec<char>>)>,
+    pub(crate) error: Option<String>,
+    pub(crate) geometry: Option<ModalGeometry>,
+    pub(crate) preview_scroll: ScrollHandle,
+    pub(crate) controls_scroll: ScrollHandle,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AsciiFillPickerMode {
+    #[default]
+    Solid,
+    Gradient,
+}
+
 pub(crate) struct AsciiEditState {
     /// Active drawing tool in [`EditorMode::EditAscii`].
     pub(crate) tool: AsciiEditTool,
-    /// Active box-drawing style in [`EditorMode::EditAscii`].
+    /// Active box-drawing style for newly created shapes/stamps.
     pub(crate) box_style: AsciiBoxStyle,
-    /// Whether the Ascii box-style flyout popover is open in the ObjectBar.
-    pub(crate) style_popover_open: bool,
+    /// Whether the Ascii transform flyout popover is open in the ObjectBar.
+    pub(crate) transform_popover_open: bool,
+    /// Whether the Ascii export/copy flyout popover is open in the ObjectBar.
+    pub(crate) export_popover_open: bool,
+    /// Whether the selected-layer Fill popover is open in the ObjectBar.
+    pub(crate) fill_popover_open: bool,
+    /// Active tab (`Solid` vs `Gradient`) inside the ASCII Fill picker popover.
+    pub(crate) fill_picker_mode: AsciiFillPickerMode,
+    /// Selected stop index inside the Gradient tab of the ASCII Fill picker.
+    pub(crate) fill_gradient_stop: usize,
+    /// Last non-gradient fill applied from the Solid tab (restored when toggling back from Gradient).
+    pub(crate) last_solid_fill: AsciiFill,
+    /// Last gradient fill applied from the Gradient tab (restored when toggling from Solid).
+    pub(crate) last_gradient_fill: AsciiFill,
+    /// Whether the selected-layer Stroke popover is open in the ObjectBar.
+    pub(crate) stroke_popover_open: bool,
+    /// Whether the selected-layer Text/Banner popover is open in the ObjectBar.
+    pub(crate) text_popover_open: bool,
+    /// Currently selected scene layers `(object_id, layer_ids)` inside EditAscii.
+    pub(crate) selected_layers: Option<(ObjectId, Vec<u32>)>,
+    /// Whether the floating ASCII Layers modal is open.
+    pub(crate) layers_modal_open: bool,
+    /// Floating geometry remembered for the ASCII Layers modal.
+    pub(crate) layers_modal_geometry: Option<ModalGeometry>,
+    /// Scroll handle for the ASCII Layers modal list.
+    pub(crate) layers_modal_scroll: ScrollHandle,
     /// Hovered cell `(object, (col, row))` while inside [`EditorMode::EditAscii`].
     hover_cell: Option<(ObjectId, (usize, usize))>,
     /// Cell-grid marquee/clipboard selection `(object, min, max)`.
     pub(crate) selection: Option<crate::project::AsciiCellSelection>,
     /// Text-entry cursor `(object, col, row, anchor_col)` in [`AsciiEditTool::Text`].
     pub(crate) text_cursor: Option<(ObjectId, usize, usize, usize)>,
-    /// Whether the floating Ascii Character Picker modal is open.
-    pub(crate) char_picker_open: bool,
-    /// Floating geometry remembered for the Character Picker modal.
-    char_picker_geometry: Option<ModalGeometry>,
-    /// Scroll handle for the Character Picker body.
-    char_picker_scroll: ScrollHandle,
+    /// Whether the floating ASCII Stamps & Banner modal is open.
+    pub(crate) stamps_modal_open: bool,
+    /// Active tab in the Stamps & Banner modal.
+    pub(crate) stamps_modal_tab: AsciiStampsTab,
+    /// Floating geometry remembered for the Stamps & Banner modal.
+    pub(crate) stamps_modal_geometry: Option<ModalGeometry>,
+    /// Scroll handle for the Stamps & Banner body.
+    pub(crate) stamps_modal_scroll: ScrollHandle,
+    /// Current draft text for the BIG Banner generator.
+    pub(crate) banner_text: String,
+    /// Selected font for the BIG Banner generator.
+    pub(crate) banner_font: AsciiBannerFont,
+    /// Active Image-to-ASCII Converter modal state, when open.
+    pub(crate) image_modal: Option<AsciiImageModalState>,
 }
 
 impl AsciiEditState {
     fn new() -> Self {
         Self {
-            tool: AsciiEditTool::Pen,
+            tool: AsciiEditTool::Select,
             box_style: AsciiBoxStyle::Light,
-            style_popover_open: false,
+            transform_popover_open: false,
+            export_popover_open: false,
+            fill_popover_open: false,
+            fill_picker_mode: AsciiFillPickerMode::Solid,
+            fill_gradient_stop: 0,
+            last_solid_fill: AsciiFill::Char { ch: '░' },
+            last_gradient_fill: AsciiFill::default_gradient(),
+            stroke_popover_open: false,
+            text_popover_open: false,
+            selected_layers: None,
+            layers_modal_open: false,
+            layers_modal_geometry: None,
+            layers_modal_scroll: ScrollHandle::new(),
             hover_cell: None,
             selection: None,
             text_cursor: None,
-            char_picker_open: false,
-            char_picker_geometry: None,
-            char_picker_scroll: ScrollHandle::new(),
+            stamps_modal_open: false,
+            stamps_modal_tab: AsciiStampsTab::Stamps,
+            stamps_modal_geometry: None,
+            stamps_modal_scroll: ScrollHandle::new(),
+            banner_text: "DUCKX".to_string(),
+            banner_font: AsciiBannerFont::Block,
+            image_modal: None,
         }
     }
 
-    fn close_popovers(&mut self) {
-        self.style_popover_open = false;
-        self.char_picker_open = false;
+    pub(crate) fn close_popovers(&mut self) {
+        self.transform_popover_open = false;
+        self.export_popover_open = false;
+        self.fill_popover_open = false;
+        self.stroke_popover_open = false;
+        self.text_popover_open = false;
+        self.stamps_modal_open = false;
+    }
+
+    pub(crate) fn select_single_layer(&mut self, oid: ObjectId, lid: u32) {
+        self.selected_layers = Some((oid, vec![lid]));
+    }
+
+    pub(crate) fn select_layers(&mut self, oid: ObjectId, lids: Vec<u32>) {
+        let mut dedup = Vec::with_capacity(lids.len());
+        for lid in lids {
+            if !dedup.contains(&lid) {
+                dedup.push(lid);
+            }
+        }
+        if dedup.is_empty() {
+            self.selected_layers = None;
+        } else {
+            self.selected_layers = Some((oid, dedup));
+        }
+    }
+
+    pub(crate) fn toggle_layer(&mut self, oid: ObjectId, lid: u32) {
+        match &mut self.selected_layers {
+            Some((cur_oid, ids)) if *cur_oid == oid => {
+                if let Some(pos) = ids.iter().position(|&id| id == lid) {
+                    ids.remove(pos);
+                    if ids.is_empty() {
+                        self.selected_layers = None;
+                    }
+                } else {
+                    ids.push(lid);
+                }
+            }
+            _ => {
+                self.selected_layers = Some((oid, vec![lid]));
+            }
+        }
+    }
+
+    pub(crate) fn clear_selected_layers(&mut self) -> bool {
+        self.selected_layers.take().is_some()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn primary_selected_layer(&self) -> Option<(ObjectId, u32)> {
+        let (oid, ids) = self.selected_layers.as_ref()?;
+        ids.last().copied().map(|lid| (*oid, lid))
+    }
+
+    pub(crate) fn is_layer_selected(&self, oid: ObjectId, lid: u32) -> bool {
+        self.selected_layers
+            .as_ref()
+            .is_some_and(|(cur_oid, ids)| *cur_oid == oid && ids.contains(&lid))
+    }
+
+    pub(crate) fn selected_layer_ids_for(&self, oid: ObjectId) -> &[u32] {
+        self.selected_layers
+            .as_ref()
+            .filter(|(cur_oid, _)| *cur_oid == oid)
+            .map(|(_, ids)| ids.as_slice())
+            .unwrap_or(&[])
     }
 
     fn reset(&mut self) {
-        self.tool = AsciiEditTool::Pen;
-        self.style_popover_open = false;
+        self.tool = AsciiEditTool::Select;
+        self.transform_popover_open = false;
+        self.export_popover_open = false;
+        self.fill_popover_open = false;
+        self.fill_picker_mode = AsciiFillPickerMode::Solid;
+        self.fill_gradient_stop = 0;
+        self.last_solid_fill = AsciiFill::Char { ch: '░' };
+        self.last_gradient_fill = AsciiFill::default_gradient();
+        self.stroke_popover_open = false;
+        self.text_popover_open = false;
+        self.selected_layers = None;
+        self.layers_modal_open = false;
         self.hover_cell = None;
         self.selection = None;
         self.text_cursor = None;
-        self.char_picker_open = false;
+        self.stamps_modal_open = false;
+        self.image_modal = None;
     }
 }
 
@@ -1282,6 +1433,7 @@ pub struct Editor {
     pub(crate) flow: flow::FlowEditState,
     pub(crate) gradient_edit: gradient_edit::GradientEditState,
     pub(crate) place_search: place_search::PlaceSearchUi,
+    pub(crate) prompt_palette: prompt_palette::PromptPaletteState,
     /// Drag-in confirmation. Overlap alone never parents an object.
     /// Bumped when a frame-join question is superseded, so a late OS answer is ignored.
     frame_join_epoch: u64,
@@ -1298,6 +1450,8 @@ pub struct Editor {
     last_drag_sample: Option<(Point<Pixels>, GestureKeys)>,
     pub(crate) update: update::UpdateUiState,
     pub(crate) ai: ai_providers::AiProvidersUiState,
+    pub(crate) ai_nodes: ai_nodes::AiNodesRuntimeState,
+    pub(crate) ocr_nodes: ocr_nodes::OcrNodesRuntimeState,
     pub(crate) text_translate: text_translate::TextTranslateState,
     /// In-app message dialogs (replace OS prompts).
     pub(crate) dialogs: dialogs::DialogQueue,
@@ -1386,6 +1540,7 @@ impl Editor {
             flow: flow::FlowEditState::new(cx.focus_handle(), cx.focus_handle()),
             gradient_edit: gradient_edit::GradientEditState::default(),
             place_search: place_search::PlaceSearchUi::default(),
+            prompt_palette: prompt_palette::PromptPaletteState::default(),
             frame_join_epoch: 0,
             viewport_focus_restore: false,
             quick_look: None,
@@ -1397,6 +1552,8 @@ impl Editor {
             last_drag_sample: None,
             update: update::UpdateUiState::load(),
             ai,
+            ai_nodes: ai_nodes::AiNodesRuntimeState::default(),
+            ocr_nodes: ocr_nodes::OcrNodesRuntimeState::default(),
             text_translate: text_translate::TextTranslateState::default(),
             dialogs: dialogs::DialogQueue::default(),
             frame_sync: frame_sync::FrameSyncState::default(),
@@ -1642,9 +1799,11 @@ impl Editor {
         self.ascii.close_popovers();
         self.comic.close_popovers();
         self.nodes.close_popovers();
+        self.ai_nodes.close_popovers();
         self.flow.close_popovers();
         self.gradient_edit.close_popovers();
         self.place_search.close();
+        self.prompt_palette.close();
         self.custom_svg.close_popovers();
         self.custom_png.close_popovers();
         self.palette_library.close_popovers();
@@ -1681,6 +1840,7 @@ impl Editor {
         self.nodes.reset();
         self.node_group_ui.reset();
         self.place_search.close();
+        self.prompt_palette.close();
         self.frame_join_epoch = self.frame_join_epoch.wrapping_add(1);
         self.viewport_focus_restore = false;
         self.quick_look = None;
@@ -1701,6 +1861,9 @@ impl Editor {
         self.plugin_io.reset();
         self.plugin_ui.reset();
         self.text_translate.reset();
+        self.prompt_palette.reset();
+        self.ai_nodes.reset();
+        self.ocr_nodes.reset();
         self.snap.reset();
         self.group_layers.reset();
         self.package_recovery.reset();

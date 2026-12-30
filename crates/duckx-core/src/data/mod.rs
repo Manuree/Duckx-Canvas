@@ -1,6 +1,8 @@
 //! Document data: objects, payloads, assets, and node sockets.
 
 mod ascii_artboard;
+mod ascii_convert;
+mod ascii_scene;
 mod asset;
 mod bookmark;
 mod bool_nodes;
@@ -28,12 +30,24 @@ mod plugin_object;
 mod scheduled_tasks;
 mod spatial;
 mod state;
+mod text_nodes;
 mod todo;
 
 pub use ascii_artboard::{
-    AsciiArtboard, AsciiBoxStyle, draw_filled_rect, draw_line, draw_line_styled, draw_rect,
+    AsciiArtboard, AsciiBoxStyle, AsciiExportFormat, SHADE_RAMP, draw_arrow, draw_diamond,
+    draw_ellipse, draw_filled_rect, draw_line, draw_line_styled, draw_rect, draw_table_sized,
     draw_table_template, draw_tree_template, erase, erase_stroke, flood_fill, pen_stamp,
-    pen_stroke, pick, stamp_template, stamp_template_styled,
+    pen_stroke, pick, shade_stamp, shade_stroke, stamp_template, stamp_template_styled,
+};
+pub use ascii_convert::{
+    ALL_ASCII_UI_STAMPS, AsciiBannerFont, AsciiCharsetKind, AsciiDither, AsciiImageOptions,
+    AsciiUiStamp, apply_ascii_grid_to_board, compute_ascii_image_dims, decode_image_to_rgba,
+    find_ascii_ui_stamp, image_bytes_to_ascii_grid, prepare_ascii_proxy_image, render_ascii_banner,
+    rgba_image_to_ascii_grid, rgba_image_to_ascii_grid_cached, stamp_ascii_banner, stamp_ascii_ui,
+};
+pub use ascii_scene::{
+    AsciiFill, AsciiGradientDirection, AsciiLayer, AsciiLayerKind, AsciiStroke, AsciiTextAlign,
+    composite_layers,
 };
 pub use asset::{AssetStore, content_digest};
 pub use bookmark::Bookmark;
@@ -94,13 +108,13 @@ pub use node_group::{
 };
 pub(crate) use node_payload::sanitize_group_port_value_for_type;
 pub use node_payload::{
-    AxialFringe, BlankBackground, BlankGradient, BlankGradientAxis, BlankGradientStop, BlankUnit,
-    BlendLayer, BlendMode, BokehShape, ChannelMode, CustomNodeData, CustomNodeParamDef,
-    CustomParamKind, FilterMode, GroupPort, GroupPortNumberConfig, GroupPortValue,
-    ImageInputSource, LensEffects, MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS,
+    AiNodeParams, AiOutputMode, AxialFringe, BlankBackground, BlankGradient, BlankGradientAxis,
+    BlankGradientStop, BlankUnit, BlendLayer, BlendMode, BokehShape, ChannelMode, CustomNodeData,
+    CustomNodeParamDef, CustomParamKind, FilterMode, GroupPort, GroupPortNumberConfig,
+    GroupPortValue, ImageInputSource, LensEffects, MAX_BLEND_LAYER_NAME_LEN, MAX_BLEND_LAYERS,
     MAX_CUSTOM_CHANNEL_NAME_LEN, MAX_CUSTOM_CHANNELS, NodeCategory, NodeGroupData,
     NodeKind, NodeParams, NodePayload, NodeSubcategory, OutputImageFormat, OutputSettings,
-    PreviewResolution,
+    PreviewResolution, PromptAttachment,
     RASTER_SCALE_DEFAULT, RASTER_SCALE_MAX, RASTER_SCALE_MIN, ResizeFilter, ResizeFit,
     TILE_COUNT_MAX, TILE_COUNT_MIN, TILE_MAX_EDGE, TileSizeMode, VectorXyMode,
     default_blend_layer_name, default_custom_channel_name, next_blend_layer_name,
@@ -120,6 +134,17 @@ pub use paint::{
     ConicGradient, DEFAULT_FREEFORM_FALLOFF, DiamondGradient, FreeformGradient, FreeformPoint,
     GradientSpread, GradientStop, LinearGradient, MAX_FREEFORM_FALLOFF, MAX_FREEFORM_POINTS,
     MIN_FREEFORM_FALLOFF, MIN_FREEFORM_POINTS, Paint, RadialGradient,
+};
+pub use text_nodes::{
+    DEFAULT_TEMPLATE_SLOTS, DEFAULT_TEXT_WRAP_WIDTH, ImageToTextParams, MAX_TEMPLATE_SLOTS,
+    MAX_TEXT_DECIMALS, MAX_TEXT_IMAGE_DIM, MAX_TEXT_IMAGE_PADDING, MAX_TEXT_IMAGE_RADIUS,
+    MAX_TEXT_IMAGE_SIZE, MAX_TEXT_PAD_WIDTH, MAX_TEXT_WRAP_WIDTH, MIN_TEXT_IMAGE_DIM,
+    MIN_TEXT_IMAGE_SIZE, OcrNodeEngine, OcrNodeOutputMode, ParseTextTarget, SliceSplitMode,
+    TextMatchOp, TextToImageParams, TextTransformOp, ToTextColorFormat, ToTextDataType,
+    eval_join_text, eval_parse_bool, eval_parse_color, eval_parse_number, eval_replace_text,
+    eval_slice_split, eval_template, eval_text_info, eval_text_match, eval_text_transform,
+    eval_to_text_bool, eval_to_text_color, eval_to_text_number, eval_to_text_vec2,
+    ascii_artboard_image_dims, ascii_grid_image_dims,
 };
 pub use payload::{
     AnimatedImage, DimensionAxes, Draw, DrawStroke, Image, Line, PathPoint, Payload, PipState,
